@@ -1,0 +1,14 @@
+{
+  "name": "longship-tests",
+  "private": true,
+  "description": "Browser tests for the longship UI (Playwright). The app itself is Rust; this only pins the test runner.",
+  "scripts": {
+    "test": "sh scripts/test-all.sh",
+    "test:smoke": "node scripts/ui-smoke.cjs",
+    "test:states": "node scripts/ui-states.cjs",
+    "test:live": "sh scripts/regtest-stack.sh up && node scripts/e2e-regtest.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.62.0"
+  }
+}

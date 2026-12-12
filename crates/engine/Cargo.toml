@@ -1,0 +1,25 @@
+[package]
+name = "engine"
+description = "Migration engine: drives the per-UTXO state machine over store/wallet/chain/planner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+store.workspace = true
+wallet.workspace = true
+chain.workspace = true
+planner.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+rand_chacha = "0.3"
+hex.workspace = true
+bdk_wallet.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "trezor"
+description = "Trezor hardware-wallet service: xpub/descriptor fetch + PSBT signing over USB"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+trezor-client.workspace = true
+rusb.workspace = true
+bitcoin.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

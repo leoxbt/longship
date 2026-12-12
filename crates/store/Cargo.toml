@@ -1,0 +1,23 @@
+[package]
+name = "store"
+description = "Encrypted (SQLCipher) SQLite store for the seed-migration tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+argon2.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# D56: per-tx amounts are derived from the PSBT blob (witness_utxo / non_witness_utxo)
+# both at build time and by the v12 backfill, so the parser lives here.
+bitcoin.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

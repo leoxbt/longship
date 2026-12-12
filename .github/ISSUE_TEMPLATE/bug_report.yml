@@ -1,0 +1,62 @@
+name: Bug report
+description: Report a bug or unexpected behaviour in longship
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerabilities:** do not report them here. Use [GitHub Private Vulnerability Reporting](https://github.com/leoxbt/longship/security/advisories/new) instead.
+
+        Before submitting, strip real xpubs, addresses, transaction IDs, and vault passphrases from logs or screenshots.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: A clear description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected to happen
+      description: What should have happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps or commands to trigger the issue.
+      placeholder: |
+        1. Start longship with ...
+        2. Open ...
+        3. Click ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Relevant details about your setup.
+      placeholder: |
+        - longship version / commit:
+        - OS / deployment (source build, Start9, etc.):
+        - Network (bitcoin, testnet, signet, regtest):
+        - Transport (Tor, local Electrum, broadcast pool):
+        - Signer (Trezor model + USB/WebUSB, or external PSBT):
+        - Browser (if UI issue):
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or diagnostic output
+      description: Relevant sanitized log lines or error messages.
+      render: text
+    validations:
+      required: false

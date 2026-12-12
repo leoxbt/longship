@@ -1,0 +1,713 @@
+From 88ca219feef41a88f5edc1bc95ef5fc0bad8c327 Mon Sep 17 00:00:00 2001
+From: leoxbt <leoxbt@users.noreply.github.com>
+Date: Thu, 27 Aug 2026 19:10:58 +0300
+Subject: [PATCH] bhwi-wasm: Trezor over WebUSB; host passphrase; passphrase
+ toggle; richer get_info; stale-report resync
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Add a WebUSB channel (interface 0, interrupt endpoint 1, 64-byte packets — the
+same interface bhwi-cli's native WebUsbChannel claims) and a Device::Trezor
+variant built on TrezorTransport<WebUsbDevice>, exposed to JS as
+Client.connect_trezor(network, on_close_cb, passphrase?). Covers the Model T,
+Safe 3/5 and a Model One on firmware >= 1.8; the HID-only older Model One
+firmware is not covered. PIN and passphrase are entered on the device where it
+can take them.
+
+Trezor::set_passphrase (bhwi-async) / Client.set_trezor_passphrase (wasm) supply
+a host passphrase after unlock, for a device that asks the host for it
+(Info.needs_passphrase_sent); on-device entry stays the default.
+
+Client.toggle_passphrase exposes the existing HWI::toggle_passphrase to JS
+(Trezor ApplySettings / BitBox02): flip hidden-wallet protection on the device,
+confirmed on its screen, so a web UI can offer it without a vendor app.
+
+Client.get_info also returns initialized, label, on_device_passphrase_entry,
+needs_pin_sent, needs_passphrase_sent and a new Info.passphrase_protection
+(Some(bool) from the Trezor adapter, None elsewhere), so a UI can explain why no
+passphrase prompt appears.
+
+TrezorTransport (v1 framing) resyncs on stale reports: while waiting for a
+frame start, reports that are not one — leftovers of an exchange nobody
+finished reading (host gave up mid-reply, page navigated away, the user
+answered a device prompt after the host was gone) — are dropped, up to 64,
+instead of failing the first exchange of the next session with "missing trezor
+frame magic". Interrupt reports cannot be drained on open over WebUSB
+(transfers have no cancel). Unit-tested with a mock channel.
+
+Enables the trezor feature on bhwi / bhwi-async for the wasm build and the
+web-sys Usb* bindings (unstable APIs, already enabled by .cargo/config.toml).
+Errors surface the JS Error.message rather than a JsValue(...) debug dump.
+---
+ bhwi-async/src/transport/trezor/mod.rs |  65 +++++++-
+ bhwi-async/src/trezor.rs               |   7 +
+ bhwi-wasm/Cargo.toml                   |  13 +-
+ bhwi-wasm/src/lib.rs                   | 131 +++++++++++++++-
+ bhwi-wasm/src/webusb.rs                | 207 +++++++++++++++++++++++++
+ bhwi/src/common.rs                     |   4 +
+ bhwi/src/common/adapters/bitbox.rs     |   1 +
+ bhwi/src/common/adapters/coldcard.rs   |   1 +
+ bhwi/src/common/adapters/jade.rs       |   1 +
+ bhwi/src/common/adapters/ledger.rs     |   1 +
+ bhwi/src/common/adapters/trezor.rs     |   1 +
+ 11 files changed, 422 insertions(+), 10 deletions(-)
+ create mode 100644 bhwi-wasm/src/webusb.rs
+
+diff --git a/bhwi-async/src/transport/trezor/mod.rs b/bhwi-async/src/transport/trezor/mod.rs
+index c097d27..5395745 100644
+--- a/bhwi-async/src/transport/trezor/mod.rs
++++ b/bhwi-async/src/transport/trezor/mod.rs
+@@ -6,6 +6,9 @@ const CHUNK_SIZE: usize = 63;
+ const REPORT_PREFIX: u8 = 0x3f;
+ const HEADER_LEN: usize = 8;
+ const MAGIC: [u8; 2] = *b"##";
++/// Reports that are not a frame start are dropped while waiting for one — leftovers of an
++/// exchange nobody finished reading — up to this many (4 KB), then the exchange fails.
++const MAX_STALE_REPORTS: usize = 64;
+ 
+ #[derive(Debug, thiserror::Error)]
+ pub enum TrezorTransportError {
+@@ -44,19 +47,31 @@ impl<C: Channel> Transport for TrezorTransport<C> {
+ 
+         let mut data: Vec<u8> = Vec::new();
+         let mut total: Option<usize> = None;
++        let mut stale = 0usize;
+         loop {
+             let read = self.channel.receive(&mut report).await?;
+             if read != REPORT_SIZE {
+                 return Err(TrezorTransportError::Comm("could not read whole report"));
+             }
++            if total.is_none()
++                && (report[0] != REPORT_PREFIX || report[1..1 + MAGIC.len()] != MAGIC)
++            {
++                // Not a frame start while we wait for one: a leftover of an exchange nobody
++                // finished reading — the host gave up mid-reply, the page navigated away, the
++                // user answered a prompt on the device after the host was gone. Interrupt
++                // reports cannot be drained on open (WebUSB transfers have no cancel, and a
++                // dangling read would eat the first real reply), so resync here instead.
++                stale += 1;
++                if stale > MAX_STALE_REPORTS {
++                    return Err(TrezorTransportError::Comm("missing trezor frame magic"));
++                }
++                continue;
++            }
+             if report[0] != REPORT_PREFIX {
+                 return Err(TrezorTransportError::Comm("unexpected report prefix"));
+             }
+             data.extend_from_slice(&report[1..REPORT_SIZE]);
+             if total.is_none() && data.len() >= HEADER_LEN {
+-                if data[0..2] != MAGIC {
+-                    return Err(TrezorTransportError::Comm("missing trezor frame magic"));
+-                }
+                 let len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+                 total = Some(HEADER_LEN + len);
+             }
+@@ -168,15 +183,51 @@ mod tests {
+         assert_eq!(out.unwrap(), reply);
+     }
+ 
++    /// Leftovers of an exchange nobody finished reading — continuation chunks of an old
++    /// multi-report reply, a report with a bad prefix — are dropped until a frame start
++    /// arrives; the reply is then reassembled as usual.
++    #[test]
++    fn stale_reports_before_the_frame_are_skipped() {
++        let reply = v1_frame(12, &vec![0xabu8; 200]);
++        let mut reports = VecDeque::new();
++        let mut continuation = [0x5au8; REPORT_SIZE];
++        continuation[0] = REPORT_PREFIX;
++        reports.push_back(continuation);
++        reports.push_back(continuation);
++        reports.push_back([0x00u8; REPORT_SIZE]);
++        reports.extend(reports_of(&reply));
++        let mut transport = TrezorTransport::new(MockChannel {
++            sent: RefCell::new(Vec::new()),
++            to_receive: RefCell::new(reports),
++        });
++        let out = futures::executor::block_on(transport.exchange(&v1_frame(11, b""), false));
++        assert_eq!(out.unwrap(), reply);
++    }
++
++    /// A continuation report inside a frame being reassembled is data, never resynced on.
++    #[test]
++    fn continuation_reports_inside_a_frame_are_data() {
++        let payload: Vec<u8> = (0..200u32).map(|i| (i % 251) as u8).collect();
++        let reply = v1_frame(12, &payload);
++        let (_, out) = run(&v1_frame(11, b""), &reply);
++        assert_eq!(out.unwrap(), reply);
++    }
++
+     #[test]
+-    fn bad_report_prefix_errors() {
+-        let mut bad = reports_of(&v1_frame(30, b"x"));
+-        bad[0][0] = 0x00;
++    fn stale_reports_are_skipped_only_up_to_a_limit() {
++        let mut bad = VecDeque::new();
++        for _ in 0..=MAX_STALE_REPORTS {
++            bad.push_back([0x00u8; REPORT_SIZE]);
++        }
++        bad.extend(reports_of(&v1_frame(30, b"x")));
+         let mut transport = TrezorTransport::new(MockChannel {
+             sent: RefCell::new(Vec::new()),
+             to_receive: RefCell::new(bad),
+         });
+         let out = futures::executor::block_on(transport.exchange(&v1_frame(29, b""), false));
+-        assert!(matches!(out, Err(TrezorTransportError::Comm(_))));
++        assert!(matches!(
++            out,
++            Err(TrezorTransportError::Comm("missing trezor frame magic"))
++        ));
+     }
+ }
+diff --git a/bhwi-async/src/trezor.rs b/bhwi-async/src/trezor.rs
+index b03e16d..6cc47d4 100644
+--- a/bhwi-async/src/trezor.rs
++++ b/bhwi-async/src/trezor.rs
+@@ -36,6 +36,13 @@ impl<T> Trezor<T> {
+         self
+     }
+ 
++    /// Set or clear the host-supplied passphrase after construction — for a UI that learns
++    /// from `get_info` (`needs_passphrase_sent`) that the device expects it from the host
++    /// and asks the user then, without reconnecting.
++    pub fn set_passphrase(&mut self, passphrase: Option<HostPassphrase>) {
++        self.passphrase = passphrase;
++    }
++
+     /// Emulators report the on-device passphrase capability but have no way to take one,
+     /// so the host supplies it regardless.
+     pub fn with_emulator(mut self, is_emulated: bool) -> Self {
+diff --git a/bhwi-wasm/Cargo.toml b/bhwi-wasm/Cargo.toml
+index e15d225..c24e1dc 100644
+--- a/bhwi-wasm/Cargo.toml
++++ b/bhwi-wasm/Cargo.toml
+@@ -14,9 +14,9 @@ crate-type = ["cdylib", "rlib"]
+ [dependencies]
+ async-trait.workspace = true
+ bitcoin = { workspace = true, features = ["secp-lowmemory", "base64"] }
+-bhwi = { workspace = true, features = ["bitbox"] }
++bhwi = { workspace = true, features = ["bitbox", "trezor"] }
+ hex.workspace = true
+-bhwi-async = { workspace = true, features = ["bitbox"] }
++bhwi-async = { workspace = true, features = ["bitbox", "trezor"] }
+ futures.workspace = true
+ log.workspace = true
+ rand_core.workspace = true
+@@ -46,6 +46,15 @@ web-sys = { version = "=0.3.98", features = [
+     "SerialOptions",
+     "SerialPort",
+     "SerialPortRequestOptions",
++    "Usb",
++    "UsbConfiguration",
++    "UsbConnectionEvent",
++    "UsbDevice",
++    "UsbDeviceFilter",
++    "UsbDeviceRequestOptions",
++    "UsbInTransferResult",
++    "UsbOutTransferResult",
++    "UsbTransferStatus",
+     "Window",
+     "WritableStream",
+     "WritableStreamDefaultWriter"
+diff --git a/bhwi-wasm/src/lib.rs b/bhwi-wasm/src/lib.rs
+index cff579f..4bd7258 100644
+--- a/bhwi-wasm/src/lib.rs
++++ b/bhwi-wasm/src/lib.rs
+@@ -2,6 +2,7 @@ pub mod ledger;
+ pub mod pinserver;
+ pub mod webhid;
+ pub mod webserial;
++pub mod webusb;
+ 
+ use std::str::FromStr;
+ 
+@@ -9,11 +10,13 @@ use async_trait::async_trait;
+ use bhwi::bitbox::{BITBOX02_PID, BITBOX02_VID};
+ use bhwi::ledger::{LedgerWalletPolicy, Version};
+ use bhwi::miniscript::descriptor::WalletPolicy;
++use bhwi::trezor::{HostPassphrase, TREZOR_PID, TREZOR_VID};
+ use bhwi::{coldcard::COLDCARD_DEVICE_ID, ledger::LEDGER_DEVICE_ID};
+ use bhwi_async::{
+-    DeviceContext, DisplayAddress, HWI as AsyncHWI, Jade, Ledger, WalletRegistration,
++    DeviceContext, DisplayAddress, HWI as AsyncHWI, Jade, Ledger, Trezor, WalletRegistration,
+     bitbox::BitBox, coldcard::Coldcard, transport::bitbox::hid::BitBoxTransportHID,
+     transport::coldcard::hid::ColdcardTransportHID, transport::ledger::hid::LedgerTransportHID,
++    transport::trezor::TrezorTransport,
+ };
+ use bitcoin::{
+     Network,
+@@ -27,6 +30,11 @@ use pinserver::PinServer;
+ use wasm_bindgen::prelude::*;
+ use webhid::WebHidDevice;
+ use webserial::WebSerialDevice;
++use webusb::WebUsbDevice;
++
++/// The Trezor v1 wire protocol runs on interface 0, interrupt endpoint 1 (both directions).
++const TREZOR_USB_INTERFACE: u8 = 0;
++const TREZOR_USB_ENDPOINT: u8 = 1;
+ 
+ #[wasm_bindgen]
+ pub fn initialize_logging(level: &str) {
+@@ -74,6 +82,7 @@ pub trait HWI {
+     ) -> Result<Psbt, JsValue>;
+     async fn sign_message(&mut self, message: &str, path: &str) -> Result<String, JsValue>;
+     async fn get_info(&mut self) -> Result<JsValue, JsValue>;
++    async fn toggle_passphrase(&mut self) -> Result<bool, JsValue>;
+ }
+ 
+ #[async_trait(?Send)]
+@@ -166,8 +175,56 @@ impl<T: AsyncHWI> HWI for T {
+             },
+         )
+         .unwrap();
++        // Device state a UI needs to drive PIN / passphrase entry (null when the device
++        // does not report it): initialized, label, whether the passphrase is entered on the
++        // device's own screen, and whether the device is waiting for a PIN / passphrase
++        // from the host right now.
++        let opt_bool = |v: Option<bool>| match v {
++            Some(b) => JsValue::from_bool(b),
++            None => JsValue::NULL,
++        };
++        js_sys::Reflect::set(&obj, &"initialized".into(), &opt_bool(info.initialized)).unwrap();
++        js_sys::Reflect::set(
++            &obj,
++            &"label".into(),
++            &match &info.label {
++                Some(l) => JsValue::from_str(l),
++                None => JsValue::NULL,
++            },
++        )
++        .unwrap();
++        js_sys::Reflect::set(
++            &obj,
++            &"on_device_passphrase_entry".into(),
++            &opt_bool(info.on_device_passphrase_entry),
++        )
++        .unwrap();
++        js_sys::Reflect::set(
++            &obj,
++            &"needs_pin_sent".into(),
++            &opt_bool(info.needs_pin_sent),
++        )
++        .unwrap();
++        js_sys::Reflect::set(
++            &obj,
++            &"needs_passphrase_sent".into(),
++            &opt_bool(info.needs_passphrase_sent),
++        )
++        .unwrap();
++        js_sys::Reflect::set(
++            &obj,
++            &"passphrase_protection".into(),
++            &opt_bool(info.passphrase_protection),
++        )
++        .unwrap();
+         Ok(obj.into())
+     }
++
++    async fn toggle_passphrase(&mut self) -> Result<bool, JsValue> {
++        AsyncHWI::toggle_passphrase(self)
++            .await
++            .map_err(|e| JsValue::from_str(&format!("Failed to toggle passphrase: {:?}", e)))
++    }
+ }
+ 
+ #[allow(clippy::large_enum_variant)]
+@@ -176,6 +233,7 @@ pub enum Device {
+     Coldcard(Coldcard<ColdcardTransportHID<webhid::WebHidDevice>>),
+     Jade(Jade<WebSerialDevice, PinServer>),
+     BitBox(BitBox<BitBoxTransportHID<webhid::WebHidDevice>>),
++    Trezor(Trezor<TrezorTransport<WebUsbDevice>>),
+ }
+ 
+ impl<'a> AsRef<dyn HWI + 'a> for Device {
+@@ -185,6 +243,7 @@ impl<'a> AsRef<dyn HWI + 'a> for Device {
+             Device::Ledger(l) => l,
+             Device::Jade(j) => j,
+             Device::BitBox(b) => b,
++            Device::Trezor(t) => t,
+         }
+     }
+ }
+@@ -196,6 +255,7 @@ impl<'a> AsMut<dyn HWI + 'a> for Device {
+             Device::Ledger(l) => l,
+             Device::Jade(j) => j,
+             Device::BitBox(b) => b,
++            Device::Trezor(t) => t,
+         }
+     }
+ }
+@@ -279,6 +339,61 @@ impl Client {
+         Ok(())
+     }
+ 
++    /// Connect a Trezor over WebUSB (Model T, Safe 3/5, and a Model One on firmware ≥ 1.8;
++    /// older Model One firmware speaks HID and is not covered). The browser shows its device
++    /// picker; the user must close Trezor Suite / trezord first, as they hold the interface.
++    /// Call `unlock` next. PIN and passphrase are entered on the device itself where the
++    /// device supports it (Model T / Safe); `passphrase` is only used for a device that
++    /// expects it from the host (`get_info().needs_passphrase_sent`) — see
++    /// `set_trezor_passphrase` to supply it after `unlock` instead.
++    #[wasm_bindgen]
++    pub async fn connect_trezor(
++        &mut self,
++        network: &str,
++        on_close_cb: JsValue,
++        passphrase: Option<String>,
++    ) -> Result<(), JsValue> {
++        let network = Network::from_str(network).map_err(|e| JsValue::from_str(&e.to_string()))?;
++        let device = WebUsbDevice::get_webusb_device(
++            &[(TREZOR_VID, Some(TREZOR_PID))],
++            TREZOR_USB_INTERFACE,
++            TREZOR_USB_ENDPOINT,
++            on_close_cb,
++        )
++        .await
++        .map_err(|e| {
++            JsValue::from_str(&format!(
++                "Failed to connect to trezor: {}",
++                webusb::js_error_string(&e)
++            ))
++        })?;
++        self.device = Some(Device::Trezor(
++            Trezor::new(TrezorTransport::new(device))
++                .with_network(network)
++                .with_passphrase(passphrase.map(HostPassphrase::new)),
++        ));
++        Ok(())
++    }
++
++    /// Set or clear the host-supplied BIP39 passphrase of a connected Trezor. Only consulted
++    /// when the device asks the host for it (a Model One, or a device configured that way);
++    /// a Model T / Safe asks on its own screen. `None` / empty = the standard wallet.
++    #[wasm_bindgen]
++    pub fn set_trezor_passphrase(&mut self, passphrase: Option<String>) -> Result<(), JsValue> {
++        match &mut self.device {
++            Some(Device::Trezor(t)) => {
++                t.set_passphrase(
++                    passphrase
++                        .filter(|p| !p.is_empty())
++                        .map(HostPassphrase::new),
++                );
++                Ok(())
++            }
++            Some(_) => Err(JsValue::from_str("not a Trezor")),
++            None => Err(JsValue::from_str("Device not connected")),
++        }
++    }
++
+     #[wasm_bindgen]
+     pub async fn unlock(&mut self, network: &str) -> Result<(), JsValue> {
+         match &mut self.device {
+@@ -303,6 +418,20 @@ impl Client {
+         }
+     }
+ 
++    /// Flip hidden-wallet (BIP39 passphrase) protection on the connected device — a Trezor
++    /// (`ApplySettings`) or a BitBox02; the device asks the user to confirm on its own
++    /// screen, and a locked Trezor asks for its PIN first. Resolves once the device reports
++    /// success; read `get_info().passphrase_protection` for the new state. Call `unlock`
++    /// again before the next key operation: a Trezor session keeps the keys it derived
++    /// before the change (`Initialize` without a session id starts a fresh one).
++    #[wasm_bindgen]
++    pub async fn toggle_passphrase(&mut self) -> Result<bool, JsValue> {
++        match &mut self.device {
++            Some(d) => d.as_mut().toggle_passphrase().await,
++            None => Err(JsValue::from_str("Device not connected")),
++        }
++    }
++
+     #[wasm_bindgen]
+     pub async fn get_extended_pubkey(
+         &mut self,
+diff --git a/bhwi-wasm/src/webusb.rs b/bhwi-wasm/src/webusb.rs
+new file mode 100644
+index 0000000..5a0c0e3
+--- /dev/null
++++ b/bhwi-wasm/src/webusb.rs
+@@ -0,0 +1,207 @@
++//! WebUSB channel: the browser transport of the Trezor Model T / Safe family (and a Model
++//! One on firmware ≥ 1.8). Interrupt endpoint 1 on interface 0, 64-byte packets — the same
++//! interface `bhwi-cli`'s native `WebUsbChannel` claims.
++//!
++//! WebUSB exists only in Chromium-based browsers, and only in a secure context (HTTPS or
++//! localhost). A device already claimed by another program (Trezor Suite, trezord) cannot
++//! be opened until that program releases it.
++
++use std::io;
++
++use async_trait::async_trait;
++use bhwi_async::transport::Channel;
++use js_sys::Uint8Array;
++use wasm_bindgen::prelude::*;
++use wasm_bindgen_futures::JsFuture;
++use web_sys::{
++    UsbDevice, UsbDeviceFilter, UsbDeviceRequestOptions, UsbInTransferResult, UsbOutTransferResult,
++    UsbTransferStatus,
++};
++
++/// Largest packet the Trezor v1 wire protocol uses (one interrupt transfer).
++const PACKET_SIZE: u32 = 64;
++
++/// A `(vendor_id, product_id)` pair for the WebUSB device picker; `None` matches any
++/// product of the vendor.
++pub type UsbFilter = (u16, Option<u16>);
++
++pub struct WebUsbDevice {
++    device: UsbDevice,
++    interface_number: u8,
++    endpoint: u8,
++    on_close_cb: JsValue,
++}
++
++/// A JS error as text: a string as is, an `Error` by its `message`, anything else by debug form.
++pub(crate) fn js_error_string(value: &JsValue) -> String {
++    value
++        .as_string()
++        .or_else(|| {
++            js_sys::Reflect::get(value, &"message".into())
++                .ok()
++                .and_then(|m| m.as_string())
++        })
++        .unwrap_or_else(|| format!("{value:?}"))
++}
++
++fn io_error(value: JsValue) -> io::Error {
++    io::Error::other(js_error_string(&value))
++}
++
++fn call_close_cb(cb: &JsValue) {
++    if !cb.is_undefined()
++        && !cb.is_null()
++        && let Ok(f) = cb.clone().dyn_into::<js_sys::Function>()
++    {
++        let _ = f.call0(&JsValue::NULL);
++    }
++}
++
++impl WebUsbDevice {
++    /// Prompt the user for a device matching one of `filters`, open it, select
++    /// configuration 1 if none is active, and claim `interface_number`. `endpoint` is the
++    /// interrupt endpoint number (without the direction bit) used for both directions.
++    /// `on_close_cb` is invoked when the device is unplugged or `close` completes.
++    pub async fn get_webusb_device(
++        filters: &[UsbFilter],
++        interface_number: u8,
++        endpoint: u8,
++        on_close_cb: JsValue,
++    ) -> Result<WebUsbDevice, JsValue> {
++        let navigator = web_sys::window()
++            .ok_or_else(|| JsValue::from_str("no window object"))?
++            .navigator();
++        if !js_sys::Reflect::has(&navigator, &"usb".into())? {
++            return Err(JsValue::from_str(
++                "WebUSB is not available in this browser: use a Chromium-based browser over \
++                 HTTPS or localhost",
++            ));
++        }
++        let usb = navigator.usb();
++
++        let js_filters: Vec<UsbDeviceFilter> = filters
++            .iter()
++            .map(|(vendor_id, product_id)| {
++                let filter = UsbDeviceFilter::new();
++                filter.set_vendor_id(*vendor_id);
++                if let Some(product_id) = product_id {
++                    filter.set_product_id(*product_id);
++                }
++                filter
++            })
++            .collect();
++        let options = UsbDeviceRequestOptions::new(&js_filters);
++        let device: UsbDevice = JsFuture::from(usb.request_device(&options))
++            .await?
++            .dyn_into()?;
++
++        log::info!(
++            "found usb device: {} ({:04x}:{:04x})",
++            device.product_name().unwrap_or_default(),
++            device.vendor_id(),
++            device.product_id()
++        );
++
++        JsFuture::from(device.open()).await?;
++        if device.configuration().is_none() {
++            JsFuture::from(device.select_configuration(1)).await?;
++        }
++        JsFuture::from(device.claim_interface(interface_number)).await?;
++
++        // Unplug notification: WebUSB fires `disconnect` on `navigator.usb` with the device
++        // object; the same object is reused for the same physical device, so identity
++        // comparison is enough.
++        let on_disconnect_closure = {
++            let device = device.clone();
++            let on_close_cb = on_close_cb.clone();
++            Closure::wrap(Box::new(move |event: web_sys::UsbConnectionEvent| {
++                if js_sys::Object::is(&event.device(), &device) {
++                    call_close_cb(&on_close_cb);
++                }
++            }) as Box<dyn FnMut(_)>)
++        };
++        usb.add_event_listener_with_callback(
++            "disconnect",
++            on_disconnect_closure.as_ref().unchecked_ref(),
++        )?;
++        on_disconnect_closure.forget();
++
++        Ok(Self {
++            device,
++            interface_number,
++            endpoint,
++            on_close_cb,
++        })
++    }
++
++    /// One interrupt IN transfer of up to [`PACKET_SIZE`] bytes.
++    pub async fn read(&self) -> Result<Vec<u8>, JsValue> {
++        let result: UsbInTransferResult =
++            JsFuture::from(self.device.transfer_in(self.endpoint, PACKET_SIZE))
++                .await?
++                .dyn_into()?;
++        if result.status() != UsbTransferStatus::Ok {
++            return Err(JsValue::from_str(&format!(
++                "USB IN transfer failed: {:?}",
++                result.status()
++            )));
++        }
++        let data = result
++            .data()
++            .ok_or_else(|| JsValue::from_str("USB IN transfer returned no data"))?;
++        let bytes = Uint8Array::new_with_byte_offset_and_length(
++            &data.buffer(),
++            data.byte_offset() as u32,
++            data.byte_length() as u32,
++        );
++        Ok(bytes.to_vec())
++    }
++
++    /// One interrupt OUT transfer; returns the number of bytes the controller accepted.
++    pub async fn write(&self, data: &[u8]) -> Result<usize, JsValue> {
++        let array = Uint8Array::from(data);
++        let result: UsbOutTransferResult = JsFuture::from(
++            self.device
++                .transfer_out_with_u8_array(self.endpoint, &array)?,
++        )
++        .await?
++        .dyn_into()?;
++        if result.status() != UsbTransferStatus::Ok {
++            return Err(JsValue::from_str(&format!(
++                "USB OUT transfer failed: {:?}",
++                result.status()
++            )));
++        }
++        Ok(result.bytes_written() as usize)
++    }
++
++    /// Release the interface and close the device; `on_close_cb` fires when done.
++    pub fn close(&mut self) {
++        let device = self.device.clone();
++        let interface_number = self.interface_number;
++        let on_close_cb = self.on_close_cb.clone();
++        wasm_bindgen_futures::spawn_local(async move {
++            let _ = JsFuture::from(device.release_interface(interface_number)).await;
++            let _ = JsFuture::from(device.close()).await;
++            call_close_cb(&on_close_cb);
++        });
++    }
++
++    pub fn valid(&self) -> bool {
++        self.device.opened()
++    }
++}
++
++#[async_trait(?Send)]
++impl Channel for WebUsbDevice {
++    async fn send(&self, data: &[u8]) -> Result<usize, io::Error> {
++        self.write(data).await.map_err(io_error)
++    }
++
++    async fn receive(&mut self, data: &mut [u8]) -> Result<usize, io::Error> {
++        let packet = self.read().await.map_err(io_error)?;
++        let n = packet.len().min(data.len());
++        data[..n].copy_from_slice(&packet[..n]);
++        Ok(n)
++    }
++}
+diff --git a/bhwi/src/common.rs b/bhwi/src/common.rs
+index d7835a6..fa3fea8 100644
+--- a/bhwi/src/common.rs
++++ b/bhwi/src/common.rs
+@@ -186,6 +186,10 @@ pub struct Info {
+     pub needs_pin_sent: Option<bool>,
+     /// Whether the device expects the BIP39 passphrase from the host rather than its own screen.
+     pub needs_passphrase_sent: Option<bool>,
++    /// Whether passphrase (hidden wallet) protection is ENABLED on the device, when it reports
++    /// the setting. `Some(false)` = the device will never ask for a passphrase — the standard
++    /// wallet is the only wallet — until the user enables the feature in its settings.
++    pub passphrase_protection: Option<bool>,
+ }
+ 
+ pub enum Recipient {
+diff --git a/bhwi/src/common/adapters/bitbox.rs b/bhwi/src/common/adapters/bitbox.rs
+index d2498bd..16af5a4 100644
+--- a/bhwi/src/common/adapters/bitbox.rs
++++ b/bhwi/src/common/adapters/bitbox.rs
+@@ -182,6 +182,7 @@ impl From<BitBoxResponse> for Response {
+                 on_device_passphrase_entry: None,
+                 needs_pin_sent: None,
+                 needs_passphrase_sent: None,
++                passphrase_protection: None,
+             }),
+             BitBoxResponse::MasterFingerprint(fingerprint) => Self::MasterFingerprint(fingerprint),
+             BitBoxResponse::Xpub(xpub) => Self::Xpub(xpub),
+diff --git a/bhwi/src/common/adapters/coldcard.rs b/bhwi/src/common/adapters/coldcard.rs
+index 1fd157d..c896c53 100644
+--- a/bhwi/src/common/adapters/coldcard.rs
++++ b/bhwi/src/common/adapters/coldcard.rs
+@@ -287,6 +287,7 @@ impl From<ColdcardResponse> for Response {
+                 on_device_passphrase_entry: None,
+                 needs_pin_sent: None,
+                 needs_passphrase_sent: None,
++                passphrase_protection: None,
+             }),
+             ColdcardResponse::MyPub { encryption_key, .. } => Self::EncryptionKey(encryption_key),
+             ColdcardResponse::Signature(header, signature) => Self::Signature(header, signature),
+diff --git a/bhwi/src/common/adapters/jade.rs b/bhwi/src/common/adapters/jade.rs
+index 63d0ab9..6533654 100644
+--- a/bhwi/src/common/adapters/jade.rs
++++ b/bhwi/src/common/adapters/jade.rs
+@@ -169,6 +169,7 @@ impl From<JadeResponse> for Response {
+                 on_device_passphrase_entry: None,
+                 needs_pin_sent: None,
+                 needs_passphrase_sent: None,
++                passphrase_protection: None,
+             }),
+             JadeResponse::Address(address) => Self::Address(address),
+             JadeResponse::RegisteredDescriptor => {
+diff --git a/bhwi/src/common/adapters/ledger.rs b/bhwi/src/common/adapters/ledger.rs
+index cbe4329..f415b87 100644
+--- a/bhwi/src/common/adapters/ledger.rs
++++ b/bhwi/src/common/adapters/ledger.rs
+@@ -112,6 +112,7 @@ impl From<LedgerResponse> for Response {
+                     on_device_passphrase_entry: None,
+                     needs_pin_sent: None,
+                     needs_passphrase_sent: None,
++                    passphrase_protection: None,
+                 })
+             }
+             LedgerResponse::Signature(header, signature) => Self::Signature(header, signature),
+diff --git a/bhwi/src/common/adapters/trezor.rs b/bhwi/src/common/adapters/trezor.rs
+index d6ca2c9..cccd945 100644
+--- a/bhwi/src/common/adapters/trezor.rs
++++ b/bhwi/src/common/adapters/trezor.rs
+@@ -170,6 +170,7 @@ fn device_info(info: TrezorDeviceInfo) -> Info {
+         on_device_passphrase_entry: Some(info.on_device_passphrase_entry),
+         needs_pin_sent: Some(info.needs_pin_sent),
+         needs_passphrase_sent: Some(is_model_one && info.passphrase_protection),
++        passphrase_protection: Some(info.passphrase_protection),
+     }
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,31 @@
+[package]
+name = "chain"
+description = "Chain service: electrum-over-Tor (and regtest) sync, fee estimation, broadcast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bdk_wallet.workspace = true
+bdk_electrum.workspace = true
+electrum-client.workspace = true
+wallet.workspace = true
+store.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Random SOCKS5 credentials per broadcast connection (Tor stream isolation, D60).
+rand.workspace = true
+# TLS for the on-demand Tor-proof probe (check.torproject.org:443 is TLS-only). native-tls is
+# already in the dependency graph (reqwest dev-dep); used here so the badge is truthful — plain
+# HTTP to :443 returns 400 and would report a working Tor as red.
+native-tls = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+# Test-only: derive a regtest account xpub from a known test mnemonic so we can fund a
+# watch-only wallet and assert sync/UTXO-listing end-to-end. Never used in production code —
+# the tool is xpub-only; this exists solely to manufacture test fixtures.
+bdk_wallet = { workspace = true, features = ["keys-bip39"] }

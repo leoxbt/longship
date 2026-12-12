@@ -1,0 +1,46 @@
+name: test
+
+# The hermetic layers of the suite (see CONTRIBUTING.md): lint, the Rust
+# workspace tests, the browser smoke journey and the UI state matrix. The live regtest
+# layer needs bitcoind and Docker and is run locally (`scripts/test-all.sh --live`).
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: tests
+        run: cargo test --workspace --no-fail-fast
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: smoke journey
+        run: UI_SCREENSHOTS=target/ui-smoke node scripts/ui-smoke.cjs
+      - name: state matrix
+        run: node scripts/ui-states.cjs
+      - name: screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots
+          path: |
+            target/ui-smoke
+            target/ui-states
+          if-no-files-found: ignore

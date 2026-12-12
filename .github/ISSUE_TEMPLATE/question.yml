@@ -1,0 +1,26 @@
+name: Question
+description: Ask a question about using, building, or running longship
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerabilities:** do not ask about them in a public issue. Use [GitHub Private Vulnerability Reporting](https://github.com/leoxbt/longship/security/advisories/new) instead.
+
+        Note: pull requests are not taken yet — see `CONTRIBUTING.md`.
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: What would you like to know?
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: What you are trying to do, and what you already checked in README.md or docs/.
+    validations:
+      required: false

@@ -1,0 +1,327 @@
+//! `server` — the local Axum API + browser UI for the seed-migration tool.
+//!
+//! Binds to `127.0.0.1` only. Every API route (except `/health` and the UI assets) requires a
+//! per-run auth token in the `X-Longship-Token` header (spec §5). The UI is a single-page app
+//! served inline; it reads the token from the URL fragment the CLI prints at startup.
+
+mod address_check;
+mod auth;
+mod broadcast_port;
+pub mod detect;
+mod diagnostics;
+mod error;
+mod pace_card;
+mod password;
+mod prepare;
+#[cfg(test)]
+mod pretend_network;
+mod resume;
+mod routes;
+mod send_attempt;
+pub mod scheduler;
+mod state;
+pub mod trail;
+mod ui;
+mod vault;
+/// Re-exported for the CLI `secure-erase` guard (D51): is a migration in flight in this vault?
+pub use resume::resume_after_restart;
+pub use vault::migration_in_flight;
+
+use std::io::IsTerminal;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::middleware;
+use axum::routing::{get, post};
+use axum::Router;
+
+pub use state::{AppState, ChainSettings, FoundServer};
+/// The local-node locality rule (D58), re-exported so the binary can refuse `--electrum-local`
+/// for a public or named host at parse time without a direct `chain` dependency.
+pub use chain::{
+    check_broadcast_electrum_url, check_broadcast_electrum_url_for, check_local_electrum_url,
+    default_pool as default_broadcast_pool, parse_pool as parse_broadcast_pool,
+};
+/// The Trezor explorer scan with its device boundary injectable (tests stub the device).
+pub use routes::{
+    cosigner_key_with, import_wallet_trezor_with, trezor_passphrase_get_with,
+    trezor_passphrase_set_with, verify_multisig_address_with, xpub_scan_trezor_with,
+    AccountDiscovery, CapturedDescriptor, CosignerKeyReq, CosignerKeyResp, CosignerReq,
+    CosignerSummary, DeviceAccount, DevicePassphraseReq, DevicePassphraseResp,
+    DevicePassphraseSetting, DeviceXpubSource, ImportMultisigReq, ImportResp, ImportXpubReq,
+    MultisigSummary, VerifyAddressReq, VerifyAddressResp, XpubScanTrezorReq, XpubScanTrezorResp,
+    ACCOUNT_CAP,
+};
+pub use error::ApiError;
+
+/// Build the application router.
+pub fn build_router(state: Arc<AppState>) -> Router {
+    // Authenticated API routes.
+    let api = Router::new()
+        .route("/wallets/{role}/import", post(routes::import_wallet))
+        .route("/wallets/{role}/import-trezor", post(routes::import_wallet_trezor))
+        // D59: the same import with the device driven from the browser (/hw/ module).
+        .route("/wallets/{role}/import-device", post(routes::import_wallet_device))
+        .route("/wallets/{role}/discover", post(routes::discover_accounts))
+        // Decision #16: a P2WSH multisig destination — imported by descriptor or cosigner
+        // form, its cosigner key fetched from a Trezor, its addresses shown on the device
+        // and listed offline for comparison with the coordinator.
+        .route("/wallets/new/import-multisig", post(routes::import_multisig))
+        // Decision #20 (D118): a P2WSH multisig SOURCE, signed in the coordinator.
+        .route("/wallets/old/import-multisig", post(routes::import_multisig_source))
+        .route("/wallets/cosigner-key", post(routes::cosigner_key))
+        .route("/wallets/new/verify-address", post(routes::verify_multisig_address))
+        .route("/wallets/new/addresses", get(routes::destination_addresses))
+        .route("/wallets", get(routes::list_wallets))
+        .route("/wallets/old/utxos", get(routes::list_old_utxos))
+        .route("/wallets/old/sync", post(routes::sync_old_wallet))
+        .route("/plan/generate", post(routes::generate_plan))
+        .route("/plan", get(routes::get_plan))
+        .route("/plan/detail", get(routes::plan_detail))
+        // D104: the Timeline page — the plan, each transaction's lifecycle, the sends.
+        .route("/plan/journey", get(routes::plan_journey))
+        // D66: BIP-329 labels for the destination wallet (one opaque tag per old coin).
+        .route("/plan/labels", get(routes::plan_labels))
+        // D98: the Review step records that it was read; approval is on the device.
+        .route("/plan/review", post(routes::review_plan))
+        .route("/plan/reset", post(routes::reset_plan))
+        .route("/plan/regenerate", post(routes::regenerate_plan))
+        .route("/plan/complete", post(routes::complete_plan))
+        .route("/plan/reschedule", post(routes::reschedule_plan))
+        // D126: change the pace of a started plan (preview writes nothing).
+        .route("/plan/pace", get(routes::pace_preview).post(routes::pace_change))
+        // D55: the dial preview (pure planner dry run, no side effects) and explicit Start.
+        .route("/plan/preview", post(routes::plan_preview))
+        .route("/plan/start", post(routes::plan_start))
+        .route("/txs", get(routes::list_txs))
+        .route("/txs/{id}/build", post(routes::build_tx))
+        .route("/txs/{id}/psbt", get(routes::get_psbt))
+        .route("/txs/{id}/sign-trezor", post(routes::sign_tx_trezor))
+        .route("/txs/{id}/submit-signed", post(routes::submit_signed))
+        .route("/txs/{id}/confirm", post(routes::confirm_tx))
+        .route("/txs/{id}/retry", post(routes::retry_tx))
+        .route("/txs/{id}/send-anyway", post(routes::send_anyway))
+        .route("/txs/{id}/dont-send", post(routes::dont_send))
+        // D121: POST runs one batch (a second caller joins it); GET is its progress, no I/O.
+        .route("/txs/build-all", get(routes::build_all_status).post(routes::build_all))
+        .route("/txs/awaiting", get(routes::list_awaiting))
+        .route("/txs/submit-batch", post(routes::submit_batch))
+        .route("/engine/tick", post(routes::engine_tick))
+        .route("/engine/status", get(routes::engine_status))
+        .route("/setup/status", get(routes::setup_status))
+        .route("/events", get(routes::list_events))
+        // D92: the per-send route report and the full-log download.
+        .route("/events/sends", get(routes::list_sends))
+        .route("/events/export", get(routes::export_events))
+        .route("/events/export/diagnostic", get(routes::export_diagnostics))
+        // D93: what went wrong on the page itself (a device error, a script error).
+        .route("/events/client", post(routes::client_event))
+        .route("/engine/pause", post(routes::engine_pause))
+        .route("/engine/resume", post(routes::engine_resume))
+        // Chain node + Tor status (custom node, live Tor proof on demand).
+        .route("/chain/status", get(routes::chain_status))
+        .route("/chain/detect", post(routes::chain_detect))
+        .route("/chain/fee", get(routes::chain_fee))
+        .route("/chain/node", post(routes::set_chain_node))
+        .route("/chain/pool-defaults", get(routes::chain_pool_defaults))
+        .route("/chain/pool-discover", get(routes::pool_discover_status).post(routes::pool_discover_start))
+        .route("/settings/explorer", get(routes::get_explorer_setting).post(routes::set_explorer_setting))
+        .route("/settings/onboarding", get(routes::get_onboarding_setting).post(routes::set_onboarding_setting))
+        .route("/settings/landfall", get(routes::get_landfall_setting).post(routes::set_landfall_setting))
+        // D110: dollar values (off by default; a typed price, or a public price over Tor).
+        .route("/settings/price", get(routes::get_price_setting).post(routes::set_price_setting))
+        .route("/price", get(routes::get_price))
+        // Tools (read-only utilities; nothing persisted). Xpub explorer: derive + balance-scan.
+        .route("/tools/xpub-scan", post(routes::xpub_scan))
+        .route("/tools/xpub-scan/trezor", post(routes::xpub_scan_trezor))
+        .route("/tools/xpub-scan/device", post(routes::xpub_scan_device))
+        .route(
+            "/tools/trezor/passphrase-protection",
+            get(routes::trezor_passphrase_get).post(routes::trezor_passphrase_set),
+        )
+        // Vault lifecycle: reachable while NO vault is open (welcome-screen path), unlike the
+        // routes above which return "no vault open" via with_store/store_guard when locked.
+        .route("/vault/status", get(vault::status))
+        .route("/vault/list", get(vault::list))
+        .route("/vault/open", post(vault::open))
+        .route("/vault/create", post(vault::create))
+        .route("/vault/lock", post(vault::lock))
+        .route("/vault/erase", post(vault::erase))
+        // D122: pause the vault sending in the background and close it (no password).
+        .route("/vault/pause-close", post(vault::pause_close))
+        // D93: the request log. Added BEFORE the token gate, so it sits inside it — only a
+        // request that carried the token can leave a row in the vault.
+        .route_layer(middleware::from_fn_with_state(state.clone(), audit_api))
+        // D122: the locked screen. Between the token check (outside) and the request log
+        // (inside): a refused request from a stale tab never reaches the vault's trail.
+        .route_layer(middleware::from_fn_with_state(state.clone(), screen_gate))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_token,
+        ))
+        // Outermost layer so EVERY /api response (auth rejections included) carries it:
+        // API bodies hold xpubs, PSBTs, and plan linkage — none of it may land in a
+        // browser or proxy cache.
+        .layer(middleware::from_fn(no_store));
+
+    Router::new()
+        .route("/health", get(routes::health))
+        .route("/", get(ui::index))
+        // D59: the browser hardware-wallet module, same origin (CSP stays 'self'). No token:
+        // it is static code, like the SPA itself.
+        .route("/hw/bhwi_wasm.js", get(ui::hw_js))
+        .route("/hw/bhwi_wasm_bg.wasm", get(ui::hw_wasm))
+        // Bundled typefaces served from this origin with no-store (CSP font-src 'self').
+        .route("/fonts/space-grotesk-500.woff2", get(ui::font_space_grotesk_500))
+        .route("/fonts/dm-sans.woff2", get(ui::font_dm_sans))
+        .route("/fonts/ibm-plex-mono-400.woff2", get(ui::font_ibm_plex_mono_400))
+        // Brand favicon served from this origin with no-store (CSP img-src 'self').
+        .route("/brand/favicon.svg", get(ui::brand_favicon_svg))
+        .route("/favicon.svg", get(ui::brand_favicon_svg))
+        .nest("/api", api)
+        .with_state(state)
+}
+
+/// Middleware: record what the API answered to every request that changes something, and
+/// to any request the server failed (D93, [`trail::note_api`]).
+async fn audit_api(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let started = std::time::Instant::now();
+    let res = next.run(req).await;
+    trail::note_api(&state, &method, &path, &res, started.elapsed());
+    res
+}
+
+/// The API routes a locked screen still answers (D122): the vault list and its lifecycle —
+/// `/vault/open` checks the password of the vault sending in the background, `/vault/create`
+/// and `/vault/erase` refuse with a reason — the new pause-and-close, and `/chain/status`,
+/// which the StartOS health check reads every minute (node status only). Everything else —
+/// the plan, its transactions, wallets, exports, the device — waits for the password.
+fn open_while_screen_locked(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    matches!(
+        (method, path),
+        (&Method::GET, "/vault/status")
+            | (&Method::GET, "/vault/list")
+            | (&Method::POST, "/vault/open")
+            | (&Method::POST, "/vault/create")
+            | (&Method::POST, "/vault/lock")
+            | (&Method::POST, "/vault/erase")
+            | (&Method::POST, "/vault/pause-close")
+            | (&Method::GET, "/chain/status")
+    )
+}
+
+/// Middleware (D122): while the open vault's screen is locked — its plan sending in the
+/// background — every vault route answers 423 until the password is given again. The
+/// scheduler is not behind this gate (it never goes through the router), so sending,
+/// confirming and completing carry on.
+async fn screen_gate(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if state.is_screen_locked() && !open_while_screen_locked(req.method(), req.uri().path()) {
+        return (
+            axum::http::StatusCode::LOCKED,
+            axum::Json(serde_json::json!({
+                "error": "the vault is locked — its plan keeps sending in the background; open it with its password to see it",
+                "screen_locked": true,
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// Middleware: stamp `Cache-Control: no-store` on every /api response.
+async fn no_store(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    res
+}
+
+/// Run the server on `bind:port`. Blocks until shutdown.
+///
+/// The token URL is printed ONLY when stdout is a terminal. Redirected stdout (a launcher's
+/// log file, a process manager's journal) persists with the capturer's permissions and
+/// outlives the run the token was minted for — the audit's N9/§7.43 leak. Headless runs get
+/// the token from `--token-file` (created 0600) instead; `run.sh` uses exactly that.
+///
+/// `bind` is `127.0.0.1` in every interactive setup. A non-loopback bind exists ONLY for
+/// running behind a trusted TLS/Tor reverse proxy (e.g. StartOS, which terminates HTTPS/Tor
+/// in front of the container) — the warning below is printed because raw LAN HTTP would
+/// expose the token and every API call in cleartext.
+///
+/// If `tick` is `Some(interval)`, also spawn the scheduler heartbeat — the background loop that
+/// broadcasts due signed txs, confirms landed ones, and prunes spent UTXOs. `interval` is the
+/// MEAN beat gap: every gap is a fresh draw in `[0.5·B, 1.5·B]` (R5, `scheduler::beat_gap`),
+/// so send instants never sit on a grid. The CLI arms it by default (`--tick-secs 60`, D44);
+/// `None` (`--tick-secs 0`) disarms it, in which case the tool never broadcasts on its own.
+pub async fn run(
+    state: Arc<AppState>,
+    bind: std::net::IpAddr,
+    port: u16,
+    tick: Option<Duration>,
+) -> std::io::Result<()> {
+    if let Some(interval) = tick {
+        scheduler::spawn(state.clone(), interval);
+        println!(
+            "  scheduler: ON (a beat every {:.0}–{:.0}s, randomized around {}s)",
+            scheduler::min_beat_gap(interval).as_secs_f64(),
+            scheduler::max_beat_gap(interval).as_secs_f64(),
+            interval.as_secs()
+        );
+    } else {
+        println!("  scheduler: OFF (--tick-secs 0; pass --tick-secs N to arm the broadcast scheduler)");
+    }
+    // The `--db` boot path already has a vault open: its session starts here, once the
+    // scheduler setup it reports is known (D92). A vault opened from the welcome screen
+    // logs the same line when it is installed.
+    if state.is_unlocked() {
+        state.log_vault_opened();
+    }
+    // D123: the vault whose plan was sending when the process last stopped opens by itself,
+    // screen-locked, BEFORE the listener exists — no request ever sees it unlocked.
+    resume::resume_after_restart(&state).await;
+    let app = build_router(state.clone());
+    let addr = SocketAddr::from((bind, port));
+    if !bind.is_loopback() {
+        eprintln!(
+            "\n  ⚠ WARNING: binding {bind} (not localhost). Do this ONLY behind a TLS/Tor \
+             reverse proxy (e.g. StartOS) — raw LAN HTTP exposes the auth token and every \
+             API call in cleartext.\n"
+        );
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let host = if bind.is_loopback() { "127.0.0.1".to_string() } else { bind.to_string() };
+    tracing::info!(%addr, "longship server listening");
+    // The fragment token is the ONLY gate on this API — print it only where a human is
+    // watching. A non-terminal stdout is being captured to a file that outlives the run
+    // and bypasses the 0600 discipline of --token-file (audit N9 / §7 note 43).
+    if std::io::stdout().is_terminal() {
+        let url = format!("http://{host}:{port}/#token={}", state.auth_token);
+        println!("\n  longship is running. Open this URL in your browser:\n\n    {url}\n");
+        println!("  (The URL carries your per-run auth token in the fragment. Keep it private.)\n");
+    } else {
+        println!("\n  longship is running on http://{host}:{port}/");
+        println!(
+            "  (stdout is not a terminal, so the auth token is NOT printed here — pass \
+             --token-file PATH to get it, or run from a terminal.)\n"
+        );
+    }
+    axum::serve(listener, app).await
+}

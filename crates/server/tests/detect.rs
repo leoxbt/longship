@@ -1,0 +1,609 @@
+//! Interface tests for `server::detect` (local/LAN-only node detection).
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use server::detect::{
+    build_targets, detect_targets, is_private_ip, parse_electrum_version_response,
+    parse_mempool_tip_height, verify_resolved_private_addrs, CandidateKind, CandidatePreset,
+    DetectConfig, DetectTarget, DetectedCandidate, TriedTarget, DEFAULT_PROBE_TIMEOUT,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use wallet::Network;
+
+#[test]
+fn private_ip_guard_accepts_local_and_private_ranges_and_rejects_public_ips() {
+    let accepted = [
+        "127.0.0.1",
+        "127.0.0.5",
+        "10.0.3.1",
+        "10.255.255.254",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.50",
+        "169.254.1.10",
+        "::1",
+        "fc00::1",
+        "fd12:3456:789a::5",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:192.168.1.50",
+    ];
+    for raw in accepted {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(is_private_ip(ip), "{raw} should be accepted as private/local");
+    }
+
+    let rejected = [
+        "1.1.1.1",
+        "8.8.8.8",
+        "9.9.9.9",
+        "172.15.255.255",
+        "172.32.0.1",
+        "100.64.0.1",
+        "0.0.0.0",
+        "255.255.255.255",
+        "224.0.0.1",
+        "::",
+        "2606:4700::1111",
+        "2001:4860:4860::8888",
+        "::ffff:1.1.1.1",
+        "::ffff:8.8.8.8",
+    ];
+    for raw in rejected {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(!is_private_ip(ip), "{raw} must be rejected as non-private");
+    }
+}
+
+#[test]
+fn post_dns_guard_rejects_public_ips_poisoned_dns_and_onion_hosts() {
+    let private_addrs: Vec<SocketAddr> = vec![
+        "192.168.1.50:50001".parse().unwrap(),
+        "[fd12:3456::1]:50001".parse().unwrap(),
+    ];
+    assert_eq!(
+        verify_resolved_private_addrs("umbrel.local", &private_addrs).unwrap(),
+        private_addrs
+    );
+
+    let loopback: Vec<SocketAddr> = vec!["127.0.0.1:50001".parse().unwrap()];
+    assert_eq!(
+        verify_resolved_private_addrs("127.0.0.1", &loopback).unwrap(),
+        loopback
+    );
+
+    let startos: Vec<SocketAddr> = vec!["10.0.3.1:50001".parse().unwrap()];
+    assert_eq!(
+        verify_resolved_private_addrs("10.0.3.1", &startos).unwrap(),
+        startos
+    );
+
+    // Public IPs rejected even if presented directly.
+    assert!(verify_resolved_private_addrs("1.1.1.1", &["1.1.1.1:50001".parse().unwrap()]).is_err());
+    assert!(verify_resolved_private_addrs("8.8.8.8", &["8.8.8.8:50001".parse().unwrap()]).is_err());
+
+    // Poisoned DNS (even mixed with a valid private IP) rejects ALL addresses.
+    let mixed: Vec<SocketAddr> = vec![
+        "192.168.1.50:50001".parse().unwrap(),
+        "1.1.1.1:50001".parse().unwrap(),
+    ];
+    assert!(verify_resolved_private_addrs("umbrel.local", &mixed).is_err());
+
+    // `.onion` hosts are rejected unconditionally even if synthetic private addrs are supplied.
+    assert!(verify_resolved_private_addrs("abcdef123456.onion", &loopback).is_err());
+    assert!(verify_resolved_private_addrs("ABCDEF.ONION.", &loopback).is_err());
+
+    // Empty resolution rejected.
+    assert!(verify_resolved_private_addrs("umbrel.local", &[]).is_err());
+}
+
+#[test]
+fn electrum_version_parser_extracts_server_banner_and_rejects_non_electrum() {
+    assert_eq!(
+        parse_electrum_version_response(r#"{"jsonrpc":"2.0","id":1,"result":["electrs/0.10.0","1.4"]}"#)
+            .unwrap(),
+        "electrs/0.10.0"
+    );
+    assert_eq!(
+        parse_electrum_version_response(r#"{"id":1,"result":["Fulcrum 1.11.0","1.4"]}"#).unwrap(),
+        "Fulcrum 1.11.0"
+    );
+    assert!(parse_electrum_version_response(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"not found"}}"#).is_err());
+    assert!(parse_electrum_version_response(r#"{"jsonrpc":"2.0","id":1,"result":null}"#).is_err());
+    assert!(parse_electrum_version_response(r#"{"jsonrpc":"2.0","id":1,"result":[]}"#).is_err());
+    assert!(parse_electrum_version_response("HTTP/1.1 400 Bad Request\r\n").is_err());
+    assert!(parse_electrum_version_response("").is_err());
+}
+
+#[test]
+fn mempool_tip_height_parser_accepts_http_200_integer_and_rejects_invalid_responses() {
+    assert_eq!(
+        parse_mempool_tip_height("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n875420\n")
+            .unwrap(),
+        875420
+    );
+    assert_eq!(
+        parse_mempool_tip_height("HTTP/1.0 200 OK\r\n\r\n0").unwrap(),
+        0
+    );
+    assert_eq!(
+        parse_mempool_tip_height(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n875421\r\n0\r\n\r\n"
+        )
+        .unwrap(),
+        875421
+    );
+    assert!(parse_mempool_tip_height("HTTP/1.1 404 Not Found\r\n\r\n875420").is_err());
+    assert!(parse_mempool_tip_height("HTTP/1.1 200 OK\r\n\r\n<html>mempool</html>").is_err());
+    assert!(parse_mempool_tip_height("HTTP/1.1 200 OK\r\n\r\n-1").is_err());
+    assert!(parse_mempool_tip_height("HTTP/1.1 200 OK\r\n\r\n").is_err());
+    assert!(parse_mempool_tip_height("not http").is_err());
+}
+
+#[test]
+fn build_targets_covers_startos_network_ports_umbrel_and_private_host_hint() {
+    // StartOS configured local node + mainnet + distinct private host_hint.
+    let targets = build_targets(&DetectConfig {
+        network: Network::Bitcoin,
+        electrum_local: true,
+        electrum_url: Some("tcp://10.0.3.1:49517".into()),
+        host_hint: Some("192.168.1.50".into()),
+        timeout: DEFAULT_PROBE_TIMEOUT,
+    });
+    assert_eq!(
+        targets,
+        vec![
+            DetectTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Startos,
+                label: "StartOS".into(),
+                host: "10.0.3.1".into(),
+                port: 49517,
+            },
+            DetectTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Localhost,
+                label: "This machine".into(),
+                host: "127.0.0.1".into(),
+                port: 50001,
+            },
+            DetectTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Umbrel,
+                label: "Umbrel".into(),
+                host: "umbrel.local".into(),
+                port: 50001,
+            },
+            DetectTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Lan,
+                label: "This machine".into(),
+                host: "192.168.1.50".into(),
+                port: 50001,
+            },
+            DetectTarget {
+                kind: CandidateKind::Explorer,
+                preset: CandidatePreset::Umbrel,
+                label: "Umbrel mempool".into(),
+                host: "umbrel.local".into(),
+                port: 3006,
+            },
+            DetectTarget {
+                kind: CandidateKind::Explorer,
+                preset: CandidatePreset::Localhost,
+                label: "Local mempool".into(),
+                host: "127.0.0.1".into(),
+                port: 3006,
+            },
+            DetectTarget {
+                kind: CandidateKind::Explorer,
+                preset: CandidatePreset::Localhost,
+                label: "Local mempool".into(),
+                host: "127.0.0.1".into(),
+                port: 4080,
+            },
+            DetectTarget {
+                kind: CandidateKind::Explorer,
+                preset: CandidatePreset::Lan,
+                label: "Local mempool".into(),
+                host: "192.168.1.50".into(),
+                port: 3006,
+            },
+            DetectTarget {
+                kind: CandidateKind::Explorer,
+                preset: CandidatePreset::Lan,
+                label: "Local mempool".into(),
+                host: "192.168.1.50".into(),
+                port: 4080,
+            },
+        ]
+    );
+
+    // Saved own node at a non-StartOS private address is labelled "Your node";
+    // a distinct loopback host hint (::1) is labelled "This machine" / "Local mempool".
+    let own_node = build_targets(&DetectConfig {
+        network: Network::Bitcoin,
+        electrum_local: true,
+        electrum_url: Some("tcp://192.168.1.50:50001".into()),
+        host_hint: Some("::1".into()),
+        timeout: DEFAULT_PROBE_TIMEOUT,
+    });
+    assert_eq!(
+        own_node[0],
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Localhost,
+            label: "Your node".into(),
+            host: "192.168.1.50".into(),
+            port: 50001,
+        }
+    );
+    assert_eq!(
+        own_node[3],
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Localhost,
+            label: "This machine".into(),
+            host: "::1".into(),
+            port: 50001,
+        }
+    );
+    assert_eq!(
+        own_node[7],
+        DetectTarget {
+            kind: CandidateKind::Explorer,
+            preset: CandidatePreset::Localhost,
+            label: "Local mempool".into(),
+            host: "::1".into(),
+            port: 3006,
+        }
+    );
+
+    // Network-matched localhost Electrum ports: Signet 60601, Regtest 60401, Testnet 50001.
+    for (network, want_port) in [
+        (Network::Signet, 60601u16),
+        (Network::Regtest, 60401),
+        (Network::Testnet, 50001),
+    ] {
+        let ts = build_targets(&DetectConfig {
+            network,
+            electrum_local: false,
+            electrum_url: None,
+            host_hint: None,
+            timeout: DEFAULT_PROBE_TIMEOUT,
+        });
+        assert_eq!(ts[0].host, "127.0.0.1");
+        assert_eq!(ts[0].port, want_port);
+    }
+
+    // Public IP, `.onion`, and duplicate `127.0.0.1` / `umbrel.local` host hints are ignored.
+    for ignored in ["1.1.1.1", "8.8.8.8", "abc123.onion", "127.0.0.1", "localhost", "umbrel.local"] {
+        let ts = build_targets(&DetectConfig {
+            network: Network::Bitcoin,
+            electrum_local: false,
+            electrum_url: None,
+            host_hint: Some(ignored.into()),
+            timeout: DEFAULT_PROBE_TIMEOUT,
+        });
+        assert_eq!(ts.len(), 5, "host_hint={ignored} should add zero extra targets");
+        assert!(ts.iter().all(|t| t.host != "1.1.1.1" && t.host != "8.8.8.8" && !t.host.ends_with(".onion")));
+    }
+}
+
+#[tokio::test]
+async fn detect_targets_probes_mock_electrum_and_mempool_dedups_and_enforces_timeout() {
+    // 1. Mock Electrum server on an ephemeral loopback port; capture the raw wire line
+    //    to verify zero wallet data is sent.
+    let electrum_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let electrum_port = electrum_listener.local_addr().unwrap().port();
+    let (wire_tx, mut wire_rx) = tokio::sync::mpsc::channel::<String>(4);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = electrum_listener.accept().await {
+            let tx = wire_tx.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.is_ok() {
+                    let _ = tx.send(line).await;
+                    let _ = write_half
+                        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[\"electrs/0.10.5\",\"1.4\"]}\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    // 2. Mock Mempool/Esplora HTTP server on an ephemeral loopback port.
+    let mempool_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mempool_port = mempool_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = mempool_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /api/blocks/tip/height HTTP/") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n875420")
+                        .await;
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n").await;
+                }
+            });
+        }
+    });
+
+    // 3. Stalling tarpit listener: accepts TCP and never writes back.
+    let tarpit_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tarpit_port = tarpit_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((_stream, _)) = tarpit_listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+
+    let targets = vec![
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Localhost,
+            label: "Your node".into(),
+            host: "127.0.0.1".into(),
+            port: electrum_port,
+        },
+        // Duplicate of the same Electrum server via "localhost" — must be answered in `tried`
+        // and deduplicated to 1 candidate.
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Localhost,
+            label: "This machine".into(),
+            host: "localhost".into(),
+            port: electrum_port,
+        },
+        DetectTarget {
+            kind: CandidateKind::Explorer,
+            preset: CandidatePreset::Localhost,
+            label: "Local mempool".into(),
+            host: "127.0.0.1".into(),
+            port: mempool_port,
+        },
+        // Tarpit must time out quickly without hanging, reported as answered: false.
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Localhost,
+            label: "This machine".into(),
+            host: "127.0.0.1".into(),
+            port: tarpit_port,
+        },
+        // Public IP and `.onion` must be rejected cleanly before connecting (in neither list).
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Lan,
+            label: "This machine".into(),
+            host: "1.1.1.1".into(),
+            port: 50001,
+        },
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Lan,
+            label: "This machine".into(),
+            host: "example123456.onion".into(),
+            port: 50001,
+        },
+    ];
+
+    let started = Instant::now();
+    let report = detect_targets(targets, Duration::from_millis(250)).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "tarpit should be bounded by timeout, took {elapsed:?}"
+    );
+    assert_eq!(
+        report.candidates,
+        vec![
+            DetectedCandidate {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Localhost,
+                label: "Your node".into(),
+                url: format!("tcp://127.0.0.1:{electrum_port}"),
+                local: true,
+                note: "electrs/0.10.5".into(),
+            },
+            DetectedCandidate {
+                kind: CandidateKind::Explorer,
+                preset: CandidatePreset::Localhost,
+                label: "Local mempool".into(),
+                url: format!("http://127.0.0.1:{mempool_port}"),
+                local: true,
+                note: "block 875,420".into(),
+            },
+        ]
+    );
+    assert_eq!(
+        report.tried,
+        vec![
+            TriedTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Localhost,
+                label: "Your node".into(),
+                address: format!("127.0.0.1:{electrum_port}"),
+                answered: true,
+            },
+            TriedTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Localhost,
+                label: "This machine".into(),
+                address: format!("localhost:{electrum_port}"),
+                answered: true,
+            },
+            TriedTarget {
+                kind: CandidateKind::Explorer,
+                preset: CandidatePreset::Localhost,
+                label: "Local mempool".into(),
+                address: format!("127.0.0.1:{mempool_port}"),
+                answered: true,
+            },
+            TriedTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Localhost,
+                label: "This machine".into(),
+                address: format!("127.0.0.1:{tarpit_port}"),
+                answered: false,
+            },
+        ]
+    );
+
+    // Wire check: Electrum received ONLY a server.version handshake (zero wallet data).
+    let wire_line = wire_rx.recv().await.expect("electrum probe sent a request");
+    let parsed: serde_json::Value = serde_json::from_str(wire_line.trim()).unwrap();
+    assert_eq!(parsed["method"], "server.version");
+    assert_eq!(parsed["params"], serde_json::json!(["longship", "1.4"]));
+}
+
+#[tokio::test]
+async fn detect_targets_formats_resolved_name_note_ipv6_address_and_other_no_answers() {
+    // Mock Electrum server answering with a banner.
+    let electrum_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let electrum_port = electrum_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = electrum_listener.accept().await {
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.is_ok() {
+                    let _ = write_half
+                        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[\"electrs 0.10.5\",\"1.4\"]}\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    // Listener that replies with a wrong answer (HTTP 404) for both Electrum and Explorer probes.
+    let wrong_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wrong_port = wrong_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = wrong_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n").await;
+            });
+        }
+    });
+
+    // Closed ephemeral IPv6 loopback port (refused connection).
+    let ipv6_closed_port = {
+        let l = TcpListener::bind("[::1]:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let targets = vec![
+        // Resolved from a name (other than literal "localhost") -> note appends ` · <host>`.
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Umbrel,
+            label: "Umbrel".into(),
+            host: "localhost.".into(),
+            port: electrum_port,
+        },
+        // Wrong answer on Electrum and Explorer ports -> tried, answered: false.
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Localhost,
+            label: "This machine".into(),
+            host: "127.0.0.1".into(),
+            port: wrong_port,
+        },
+        DetectTarget {
+            kind: CandidateKind::Explorer,
+            preset: CandidatePreset::Localhost,
+            label: "Local mempool".into(),
+            host: "127.0.0.1".into(),
+            port: wrong_port,
+        },
+        // IPv6 host appears bracketed in `tried.address` and is answered: false on refusal.
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Localhost,
+            label: "This machine".into(),
+            host: "::1".into(),
+            port: ipv6_closed_port,
+        },
+        // Unresolved name -> tried, answered: false.
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Umbrel,
+            label: "Umbrel".into(),
+            host: "does-not-exist.invalid".into(),
+            port: 50001,
+        },
+        // Public IPv6 address -> refused before any connection, in neither list.
+        DetectTarget {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Lan,
+            label: "This machine".into(),
+            host: "2606:4700::1111".into(),
+            port: 50001,
+        },
+    ];
+
+    let report = detect_targets(targets, Duration::from_millis(500)).await;
+
+    assert_eq!(
+        report.candidates,
+        vec![DetectedCandidate {
+            kind: CandidateKind::Electrum,
+            preset: CandidatePreset::Umbrel,
+            label: "Umbrel".into(),
+            url: format!("tcp://127.0.0.1:{electrum_port}"),
+            local: true,
+            note: "electrs 0.10.5 · localhost.".into(),
+        }]
+    );
+    assert_eq!(
+        report.tried,
+        vec![
+            TriedTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Umbrel,
+                label: "Umbrel".into(),
+                address: format!("localhost.:{electrum_port}"),
+                answered: true,
+            },
+            TriedTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Localhost,
+                label: "This machine".into(),
+                address: format!("127.0.0.1:{wrong_port}"),
+                answered: false,
+            },
+            TriedTarget {
+                kind: CandidateKind::Explorer,
+                preset: CandidatePreset::Localhost,
+                label: "Local mempool".into(),
+                address: format!("127.0.0.1:{wrong_port}"),
+                answered: false,
+            },
+            TriedTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Localhost,
+                label: "This machine".into(),
+                address: format!("[::1]:{ipv6_closed_port}"),
+                answered: false,
+            },
+            TriedTarget {
+                kind: CandidateKind::Electrum,
+                preset: CandidatePreset::Umbrel,
+                label: "Umbrel".into(),
+                address: "does-not-exist.invalid:50001".into(),
+                answered: false,
+            },
+        ]
+    );
+}

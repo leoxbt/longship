@@ -1,0 +1,3428 @@
+From 5d804289ec19be63f2ee12adff1c87df8b3657a8 Mon Sep 17 00:00:00 2001
+From: leoxbt <leoxbt@users.noreply.github.com>
+Date: Mon, 5 Oct 2026 03:04:15 +0300
+Subject: [PATCH] =?UTF-8?q?bhwi:=20Trezor=20Host=20Protocol=20(THP)=20?=
+ =?UTF-8?q?=E2=80=94=20Trezor=20Safe=207?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The Safe 7 (T3W1) does not speak codec v1: it answers every v1 message with
+Failure_InvalidProtocol (17) and expects THP, an encrypted and paired
+transport. This adds a THP host to the Trezor support.
+
+- bhwi (sans-IO): `trezor::thp` — the cryptography backend for Trezor's
+  `trezor-thp` crate (packets, CRC, alternating-bit acknowledgements, Noise
+  XX: the code the firmware runs), the protobuf messages of the pairing,
+  credential and session phases, CPace over X25519 with Elligator 2 for
+  code-entry pairing (checked against trezorlib's and the firmware's
+  vectors), and the host's pairing credentials (`CredentialStore`).
+- bhwi-async: `transport::trezor::thp::TrezorThpTransport`, a `Transport`
+  the Trezor interpreter uses unchanged. It exchanges codec v1 frames with
+  the interpreter and carries them on a THP channel. `Initialize`, which a
+  THP device does not know, is answered here: open the channel if needed
+  (allocation, handshake, code-entry pairing or the connection prompt),
+  start a session with `ThpCreateNewSession` — the passphrase is entered on
+  the device when hidden-wallet protection is on — and return `Features`.
+  Unacknowledged messages are retransmitted on trezor-thp's schedule;
+  received messages are acknowledged at once.
+  `TrezorWire::detect` picks codec v1 or THP from the device's answer to
+  `Initialize`. `TimedChannel` adds a read with a timeout to `Channel`.
+- bhwi-wasm: `connect_trezor(network, on_close_cb, passphrase, thp)` takes
+  an options object for THP (pairing-code prompt, device-prompt
+  notifications, credentials in and out) and detects the protocol;
+  `trezor_protocol()` reports it. `WebUsbDevice` implements `TimedChannel`:
+  a read that timed out stays in flight on the `USBDevice` object and is
+  picked up by the next read, as WebUSB transfers cannot be cancelled.
+
+Pairing is code entry only (the one method released firmware offers); the
+code is accepted as the device displays it ("123 456"). The credential
+requested carries no autoconnect: the device asks its user to confirm a
+connection made with it, unless it still holds an earlier channel of the
+same host key. USB only.
+
+Tests: unit tests for CPace/Elligator 2, X25519, credential lookup, pairing
+code and the messages; `bhwi-async/tests/trezor_thp.rs` runs the transport
+against a device built on the device half of trezor-thp — first pairing,
+reconnect by credential, wrong and cancelled codes, refusals on the device,
+passphrase on device, lost packets, timeouts, a forgotten channel, protocol
+detection — on protocol 2.0 and 2.1.
+
+Run against the Trezor T3W1 emulator (firmware 2.12.5, THP 2.1) through
+the built bhwi-wasm module, with WebUSB replaced by the emulator's UDP
+port: pairing by code, reconnect by credential with and without the
+connection prompt, wrong and cancelled code, pairing refused on the
+device, PIN entered on the device during the handshake, passphrase on the
+device (standard and hidden wallet), xpub display, and a P2WPKH SignTx
+whose signature verifies — also with a lost packet and with a user who
+takes 40 s at each prompt.
+---
+ Cargo.lock                             |   92 +++
+ bhwi-async/src/transport/mod.rs        |   14 +
+ bhwi-async/src/transport/trezor/mod.rs |   60 +-
+ bhwi-async/src/transport/trezor/thp.rs |  669 ++++++++++++++++
+ bhwi-async/tests/trezor_thp.rs         | 1025 ++++++++++++++++++++++++
+ bhwi-wasm/src/lib.rs                   |   40 +-
+ bhwi-wasm/src/thp.rs                   |  150 ++++
+ bhwi-wasm/src/webusb.rs                |   76 +-
+ bhwi/Cargo.toml                        |    9 +
+ bhwi/src/trezor/mod.rs                 |    1 +
+ bhwi/src/trezor/thp/cpace.rs           |  292 +++++++
+ bhwi/src/trezor/thp/mod.rs             |  456 +++++++++++
+ bhwi/src/trezor/thp/proto.rs           |  210 +++++
+ 13 files changed, 3082 insertions(+), 12 deletions(-)
+ create mode 100644 bhwi-async/src/transport/trezor/thp.rs
+ create mode 100644 bhwi-async/tests/trezor_thp.rs
+ create mode 100644 bhwi-wasm/src/thp.rs
+ create mode 100644 bhwi/src/trezor/thp/cpace.rs
+ create mode 100644 bhwi/src/trezor/thp/mod.rs
+ create mode 100644 bhwi/src/trezor/thp/proto.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 3ae7e32..bbe4d07 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -38,6 +38,20 @@ dependencies = [
+  "cpufeatures 0.2.17",
+ ]
+ 
++[[package]]
++name = "aes-gcm"
++version = "0.10.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1"
++dependencies = [
++ "aead",
++ "aes",
++ "cipher",
++ "ctr",
++ "ghash",
++ "subtle",
++]
++
+ [[package]]
+ name = "android_system_properties"
+ version = "0.1.5"
+@@ -256,6 +270,7 @@ dependencies = [
+  "base64ct",
+  "bitcoin",
+  "byteorder",
++ "crypto-bigint",
+  "ctr",
+  "either",
+  "getrandom 0.2.16",
+@@ -273,6 +288,8 @@ dependencies = [
+  "serde_cbor",
+  "serde_json",
+  "thiserror 1.0.69",
++ "trezor-noise-rust-crypto",
++ "trezor-thp",
+  "unicode-normalization",
+  "zeroize",
+  "zeroize_derive",
+@@ -1156,6 +1173,16 @@ dependencies = [
+  "wasm-bindgen",
+ ]
+ 
++[[package]]
++name = "ghash"
++version = "0.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
++dependencies = [
++ "opaque-debug",
++ "polyval",
++]
++
+ [[package]]
+ name = "gimli"
+ version = "0.31.1"
+@@ -1198,12 +1225,32 @@ version = "1.8.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1b43ede17f21864e81be2fa654110bf1e793774238d86ef8555c37e6519c0403"
+ 
++[[package]]
++name = "hash32"
++version = "0.3.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
++dependencies = [
++ "byteorder",
++]
++
+ [[package]]
+ name = "hashbrown"
+ version = "0.16.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
+ 
++[[package]]
++name = "heapless"
++version = "0.9.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "25ba4bd83f9415b58b4ed8dc5714c76e626a105be4646c02630ad730ad3b5aa4"
++dependencies = [
++ "hash32",
++ "stable_deref_trait",
++ "zeroize",
++]
++
+ [[package]]
+ name = "heck"
+ version = "0.5.0"
+@@ -1949,6 +1996,18 @@ dependencies = [
+  "universal-hash",
+ ]
+ 
++[[package]]
++name = "polyval"
++version = "0.6.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9d1fe60d06143b2430aa532c94cfe9e29783047f06c0d7fd359a9a51b729fa25"
++dependencies = [
++ "cfg-if",
++ "cpufeatures 0.2.17",
++ "opaque-debug",
++ "universal-hash",
++]
++
+ [[package]]
+ name = "potential_utf"
+ version = "0.1.4"
+@@ -2826,6 +2885,39 @@ dependencies = [
+  "once_cell",
+ ]
+ 
++[[package]]
++name = "trezor-noise-protocol"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d23e260001c4bb916c2710f5c80af007f4a760bce38302c2176dbb2053f051a5"
++dependencies = [
++ "heapless",
++]
++
++[[package]]
++name = "trezor-noise-rust-crypto"
++version = "0.6.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "494b0b105a9adfbda1f44aadb927b1e9e73ed95c8786b5b142d1a1030406df9a"
++dependencies = [
++ "aes-gcm",
++ "sha2",
++ "trezor-noise-protocol",
++ "x25519-dalek",
++ "zeroize",
++]
++
++[[package]]
++name = "trezor-thp"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b288a0c463371ef65f122b222e3445742b47d1d0a3f1b2cd6b192797a5583651"
++dependencies = [
++ "heapless",
++ "log",
++ "trezor-noise-protocol",
++]
++
+ [[package]]
+ name = "try-lock"
+ version = "0.2.5"
+diff --git a/bhwi-async/src/transport/mod.rs b/bhwi-async/src/transport/mod.rs
+index 9fe9a98..a48b3c3 100644
+--- a/bhwi-async/src/transport/mod.rs
++++ b/bhwi-async/src/transport/mod.rs
+@@ -15,3 +15,17 @@ pub trait Channel {
+     async fn send(&self, data: &[u8]) -> Result<usize, std::io::Error>;
+     async fn receive(&mut self, data: &mut [u8]) -> Result<usize, std::io::Error>;
+ }
++
++/// A channel whose read can give up. Trezor's THP needs it: a message the device did not
++/// acknowledge in time is sent again.
++#[async_trait(?Send)]
++pub trait TimedChannel: Channel {
++    /// Like [`Channel::receive`], but `Ok(None)` when nothing arrived within `timeout_ms`.
++    /// A read that timed out is not lost: the next `receive` or `receive_timeout` gets
++    /// what it would have returned.
++    async fn receive_timeout(
++        &mut self,
++        data: &mut [u8],
++        timeout_ms: u32,
++    ) -> Result<Option<usize>, std::io::Error>;
++}
+diff --git a/bhwi-async/src/transport/trezor/mod.rs b/bhwi-async/src/transport/trezor/mod.rs
+index 5395745..267982c 100644
+--- a/bhwi-async/src/transport/trezor/mod.rs
++++ b/bhwi-async/src/transport/trezor/mod.rs
+@@ -1,5 +1,12 @@
+-use crate::{Transport, transport::Channel};
++pub mod thp;
++
++use crate::{
++    Transport,
++    transport::{Channel, TimedChannel},
++};
+ use async_trait::async_trait;
++use bhwi::trezor::api;
++use thp::{ThpHost, TrezorThpError, TrezorThpTransport};
+ 
+ const REPORT_SIZE: usize = 64;
+ const CHUNK_SIZE: usize = 63;
+@@ -27,6 +34,57 @@ impl<C> TrezorTransport<C> {
+     pub fn new(channel: C) -> Self {
+         Self { channel }
+     }
++
++    pub fn into_channel(self) -> C {
++        self.channel
++    }
++}
++
++/// A Trezor on whichever wire protocol it speaks: codec v1 (Model One, Model T, Safe 3,
++/// Safe 5) or THP (Safe 7).
++#[allow(clippy::large_enum_variant)]
++pub enum TrezorWire<C, H> {
++    V1(TrezorTransport<C>),
++    Thp(TrezorThpTransport<C, H>),
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum TrezorWireError {
++    #[error(transparent)]
++    V1(#[from] TrezorTransportError),
++    #[error(transparent)]
++    Thp(#[from] TrezorThpError),
++}
++
++impl<C: TimedChannel, H: ThpHost> TrezorWire<C, H> {
++    /// Find out which protocol the device speaks, by asking in codec v1: a THP device
++    /// answers any codec v1 message with `Failure_InvalidProtocol`. The message is
++    /// `Initialize`, the one every codec v1 session starts with anyway.
++    pub async fn detect(channel: C, host: H) -> Result<Self, TrezorWireError> {
++        let mut v1 = TrezorTransport::new(channel);
++        let reply = v1.exchange(&api::initialize(), false).await?;
++        Ok(if bhwi::trezor::thp::is_invalid_protocol(&reply) {
++            Self::Thp(TrezorThpTransport::new(v1.into_channel(), host))
++        } else {
++            Self::V1(v1)
++        })
++    }
++
++    pub fn is_thp(&self) -> bool {
++        matches!(self, Self::Thp(_))
++    }
++}
++
++#[async_trait(?Send)]
++impl<C: TimedChannel, H: ThpHost> Transport for TrezorWire<C, H> {
++    type Error = TrezorWireError;
++
++    async fn exchange(&mut self, request: &[u8], encrypted: bool) -> Result<Vec<u8>, Self::Error> {
++        Ok(match self {
++            Self::V1(v1) => v1.exchange(request, encrypted).await?,
++            Self::Thp(thp) => thp.exchange(request, encrypted).await?,
++        })
++    }
+ }
+ 
+ #[async_trait(?Send)]
+diff --git a/bhwi-async/src/transport/trezor/thp.rs b/bhwi-async/src/transport/trezor/thp.rs
+new file mode 100644
+index 0000000..f6853a9
+--- /dev/null
++++ b/bhwi-async/src/transport/trezor/thp.rs
+@@ -0,0 +1,669 @@
++//! Trezor Host Protocol (THP) as a [`Transport`]: what a Trezor Safe 7 speaks instead of
++//! codec v1.
++//!
++//! The Trezor interpreter is left as it is. It hands this transport codec v1 frames
++//! (`##`, type, length, protobuf) and gets codec v1 frames back; underneath, each message
++//! travels encrypted on a THP channel. Two things have no codec v1 counterpart and happen
++//! here:
++//!
++//! - **Opening the channel** — allocation, the Noise handshake, and on first contact the
++//!   pairing: the device shows six digits, [`ThpHost::pairing_code`] returns what the user
++//!   read there. A completed pairing leaves a credential ([`ThpHost::store_credential`])
++//!   that skips the code on later connects.
++//! - **Sessions** — codec v1's `Initialize` does not exist on a THP device. This transport
++//!   answers it itself: it opens the channel if needed, starts a fresh session
++//!   (`ThpCreateNewSession`, where THP also settles the passphrase) and returns the
++//!   device's `Features`, which is what `Initialize` returns on codec v1.
++//!
++//! Packets, checksums, acknowledgements and the handshake are Trezor's `trezor-thp` crate.
++
++use std::io;
++use std::rc::Rc;
++
++use async_trait::async_trait;
++use bhwi::trezor::api::{self, MessageType};
++use bhwi::trezor::thp::{
++    self, CredentialBook, HandshakeTrace, MANAGEMENT_SESSION, RustCrypto, ThpCredential, cpace,
++    proto,
++    trezor_thp::{
++        self, ChannelIO,
++        channel::{
++            PacketInResult, PairingState, Phase, buffered::Buffered, host, retransmit_after_ms,
++        },
++        credential::CredentialStore,
++    },
++};
++
++use crate::{Transport, transport::TimedChannel};
++
++/// USB (and the emulator's UDP) carry THP in 64-byte packets.
++const PACKET_LEN: usize = 64;
++/// Unacknowledged sends of one message before the device counts as gone (~30 s in all).
++const MAX_RETRANSMISSIONS: u8 = 25;
++/// A channel allocation request is not acknowledged; it is simply asked again.
++const ALLOCATION_TIMEOUT_MS: u32 = 1_000;
++const ALLOCATION_ATTEMPTS: usize = 5;
++/// Packets that are not the awaited allocation response before giving up on one attempt.
++const MAX_STRAY_PACKETS: usize = 64;
++/// `Failure_ActionCancelled`, `Failure_PinCancelled`: the user said no on the device.
++const FAILURE_ACTION_CANCELLED: i32 = 4;
++const FAILURE_PIN_CANCELLED: i32 = 6;
++/// `Failure_DataError`: how the device rejects a pairing tag made from the wrong code.
++const FAILURE_DATA_ERROR: i32 = 3;
++
++/// The moments the device waits for its user, for a UI to say so.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ThpPrompt {
++    /// The handshake started; a locked device shows its PIN keypad now.
++    Unlock,
++    /// First contact: the device asks whether to pair with this host.
++    ConfirmPairing,
++    /// A host the device knows: it asks whether to connect.
++    ConfirmConnection,
++    /// The device asks for the passphrase on its own screen.
++    Passphrase,
++}
++
++/// The application's side of a THP connection.
++#[async_trait(?Send)]
++pub trait ThpHost {
++    /// Named on the device's screen when it asks to pair or connect: "Allow `app_name` on
++    /// `host_name` to pair with this Trezor?". The device keeps 32 bytes of each.
++    fn host_name(&self) -> String;
++    fn app_name(&self) -> String;
++    /// Credentials kept from earlier pairings.
++    fn credentials(&self) -> Vec<ThpCredential>;
++    /// A pairing completed; keeping the credential skips the code on later connects.
++    fn store_credential(&mut self, credential: ThpCredential);
++    /// The device shows a six-digit code: return what the user read there, or `None` to
++    /// give up the pairing.
++    async fn pairing_code(&mut self) -> Option<String>;
++    fn prompt(&mut self, _prompt: ThpPrompt) {}
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum TrezorThpError {
++    #[error("IO error: {0}")]
++    Io(#[from] io::Error),
++    #[error("the device stopped answering")]
++    Timeout,
++    /// The device closed the channel (`TRANSPORT_ERROR`).
++    #[error("the device closed the connection: {0}")]
++    ChannelClosed(&'static str),
++    #[error("THP protocol error: {0}")]
++    Protocol(&'static str),
++    #[error("unsupported THP device: {0}")]
++    Unsupported(String),
++    #[error("no pairing code was entered")]
++    NoPairingCode,
++    #[error("the pairing code must be the six digits shown on the device")]
++    InvalidPairingCode,
++    #[error("wrong pairing code")]
++    WrongPairingCode,
++    #[error("the device failed to prove it showed the pairing code")]
++    PairingProofMismatch,
++    #[error("the device refused the operation")]
++    ActionCancelled,
++    #[error("device failure {0}: {1}")]
++    Failure(i32, String),
++    #[error("unexpected message {0} while {1}")]
++    UnexpectedMessage(u16, &'static str),
++    #[error("malformed message: {0}")]
++    Malformed(String),
++    #[error("not connected: unlock the device first")]
++    NotConnected,
++}
++
++impl TrezorThpError {
++    /// Whether the channel is unusable after this error. A refusal on the device is an
++    /// answer like any other; the channel carries on.
++    fn closes_channel(&self) -> bool {
++        !matches!(
++            self,
++            Self::ActionCancelled | Self::Failure(..) | Self::NotConnected
++        )
++    }
++}
++
++impl From<trezor_thp::Error> for TrezorThpError {
++    fn from(error: trezor_thp::Error) -> Self {
++        use trezor_thp::Error::*;
++        Self::Protocol(match error {
++            UnexpectedInput => "unexpected input",
++            NotReady => "channel not ready",
++            MalformedData => "malformed data",
++            InvalidChecksum => "invalid checksum",
++            InsufficientBuffer => "message too large",
++            CryptoError => "encryption failed",
++        })
++    }
++}
++
++impl From<bhwi::trezor::TrezorError> for TrezorThpError {
++    fn from(error: bhwi::trezor::TrezorError) -> Self {
++        Self::Malformed(error.to_string())
++    }
++}
++
++impl From<cpace::CpaceError> for TrezorThpError {
++    fn from(error: cpace::CpaceError) -> Self {
++        match error {
++            cpace::CpaceError::InvalidCode => Self::InvalidPairingCode,
++            cpace::CpaceError::InvalidPublicKey => {
++                Self::Protocol("the device sent an invalid pairing key")
++            }
++        }
++    }
++}
++
++type Result<T> = core::result::Result<T, TrezorThpError>;
++type Link = Buffered<host::Channel<RustCrypto>>;
++
++pub struct TrezorThpTransport<C, H> {
++    io: C,
++    host: H,
++    /// The open channel, past pairing: application messages flow.
++    link: Option<Link>,
++    /// The session of the last `Initialize`; the management session before any.
++    session: u8,
++}
++
++impl<C, H> TrezorThpTransport<C, H> {
++    pub fn new(io: C, host: H) -> Self {
++        Self {
++            io,
++            host,
++            link: None,
++            session: MANAGEMENT_SESSION,
++        }
++    }
++
++    pub fn host(&self) -> &H {
++        &self.host
++    }
++
++    pub fn host_mut(&mut self) -> &mut H {
++        &mut self.host
++    }
++}
++
++/// Whether a message is on its way that the device has not acknowledged, and how often it
++/// was sent again.
++trait Outstanding {
++    fn outstanding(&self) -> Option<u8>;
++}
++
++impl Outstanding for host::Channel<RustCrypto> {
++    fn outstanding(&self) -> Option<u8> {
++        self.sending_retry()
++    }
++}
++
++impl<S: CredentialStore> Outstanding for host::ChannelOpen<S, RustCrypto> {
++    fn outstanding(&self) -> Option<u8> {
++        self.sending_retry()
++    }
++}
++
++async fn flush<C, Ch>(io: &mut C, channel: &mut Buffered<Ch>) -> Result<()>
++where
++    C: TimedChannel,
++    Ch: ChannelIO,
++{
++    while channel.packet_out_ready() {
++        let packet = channel.packet_out()?;
++        if io.send(&packet).await? < packet.len() {
++            return Err(TrezorThpError::Protocol("could not send whole packet"));
++        }
++    }
++    Ok(())
++}
++
++/// Send what the channel has queued, then feed it one packet from the device — or, when a
++/// message of ours stays unacknowledged for too long, queue it again instead.
++async fn step<C, Ch>(io: &mut C, channel: &mut Buffered<Ch>) -> Result<()>
++where
++    C: TimedChannel,
++    Ch: ChannelIO + Outstanding,
++{
++    flush(io, channel).await?;
++    let mut packet = [0u8; PACKET_LEN];
++    let read = match channel.outstanding() {
++        Some(retry) if retry >= MAX_RETRANSMISSIONS => return Err(TrezorThpError::Timeout),
++        Some(retry) => {
++            match io
++                .receive_timeout(&mut packet, retransmit_after_ms(retry))
++                .await?
++            {
++                Some(read) => read,
++                None => {
++                    channel.message_retransmit()?;
++                    return Ok(());
++                }
++            }
++        }
++        // Nothing of ours is in flight: the device answers when its user is done.
++        None => io.receive(&mut packet).await?,
++    };
++    if read != PACKET_LEN {
++        return Err(TrezorThpError::Protocol("could not read whole packet"));
++    }
++    match channel.packet_in(&packet) {
++        // `TRANSPORT_BUSY` is the one recoverable error: the retransmission above retries.
++        PacketInResult::TransportError { error } if !error.is_recoverable() => {
++            return Err(TrezorThpError::ChannelClosed(error.as_str()));
++        }
++        PacketInResult::Failed { error } => return Err(error.into()),
++        // Damaged, duplicate or foreign packets are the channel's business to drop.
++        _ => {}
++    }
++    // An acknowledgement the packet called for goes out now, not with the next request:
++    // that may be a user's reading and typing away, and the device retransmits meanwhile.
++    flush(io, channel).await
++}
++
++async fn write<C: TimedChannel>(
++    io: &mut C,
++    link: &mut Link,
++    session: u8,
++    msg_type: u16,
++    payload: &[u8],
++) -> Result<()> {
++    link.message_in(session, msg_type, payload)?;
++    while link.outstanding().is_some() {
++        step(io, link).await?;
++    }
++    Ok(())
++}
++
++async fn read<C: TimedChannel>(io: &mut C, link: &mut Link, session: u8) -> Result<(u16, Vec<u8>)> {
++    loop {
++        while !link.message_out_ready() {
++            step(io, link).await?;
++        }
++        let (from_session, msg_type, payload) = link.message_out()?;
++        flush(io, link).await?;
++        if from_session == session {
++            return Ok((msg_type, payload));
++        }
++    }
++}
++
++fn device_failure(payload: &[u8]) -> TrezorThpError {
++    match thp::failure(payload) {
++        Ok((FAILURE_ACTION_CANCELLED | FAILURE_PIN_CANCELLED, _)) => {
++            TrezorThpError::ActionCancelled
++        }
++        Ok((code, message)) => TrezorThpError::Failure(code, message),
++        Err(error) => error.into(),
++    }
++}
++
++/// One request and its reply. Prompts the device raises on the way are acknowledged, as
++/// the interpreter does for the messages it drives; a `Failure` is an error.
++async fn call<C: TimedChannel>(
++    io: &mut C,
++    link: &mut Link,
++    session: u8,
++    msg_type: u16,
++    payload: &[u8],
++    expected: u16,
++    context: &'static str,
++) -> Result<Vec<u8>> {
++    write(io, link, session, msg_type, payload).await?;
++    loop {
++        let (reply_type, reply) = read(io, link, session).await?;
++        if reply_type == MessageType::ButtonRequest as u16 {
++            write(io, link, session, MessageType::ButtonAck as u16, &[]).await?;
++        } else if reply_type == MessageType::Failure as u16 {
++            return Err(device_failure(&reply));
++        } else if reply_type == expected {
++            return Ok(reply);
++        } else {
++            return Err(TrezorThpError::UnexpectedMessage(reply_type, context));
++        }
++    }
++}
++
++fn key32(bytes: &[u8], what: &'static str) -> Result<[u8; 32]> {
++    bytes.try_into().map_err(|_| TrezorThpError::Protocol(what))
++}
++
++impl<C: TimedChannel, H: ThpHost> TrezorThpTransport<C, H> {
++    /// Ask for a channel until the device answers. The request carries a nonce and the
++    /// response repeats it, so an answer to an earlier attempt is not mistaken for ours.
++    async fn allocate(&mut self) -> Result<Buffered<host::Mux<RustCrypto>>> {
++        let mut mux = Buffered::new(host::Mux::<RustCrypto>::new());
++        for _ in 0..ALLOCATION_ATTEMPTS {
++            // The device is asked to show its PIN keypad if it is locked.
++            mux.request_channel(true);
++            flush(&mut self.io, &mut mux).await?;
++            for _ in 0..MAX_STRAY_PACKETS {
++                let mut packet = [0u8; PACKET_LEN];
++                match self
++                    .io
++                    .receive_timeout(&mut packet, ALLOCATION_TIMEOUT_MS)
++                    .await?
++                {
++                    None => break,
++                    Some(PACKET_LEN) if mux.packet_in(&packet).got_channel() => return Ok(mux),
++                    Some(_) => {}
++                }
++            }
++        }
++        Err(TrezorThpError::Timeout)
++    }
++
++    /// Allocation, handshake and — as the device decides — pairing or the connection
++    /// prompt. The channel that comes back carries application messages.
++    async fn open(&mut self) -> Result<Link> {
++        let trace = Rc::new(HandshakeTrace::default());
++        let book = CredentialBook::new(self.host.credentials(), trace.clone());
++        let mux = self.allocate().await?;
++        let mut opening = mux.map(|mux| mux.complete(book))?;
++
++        let properties: proto::ThpDeviceProperties = thp::decode(opening.device_properties())?;
++        let major = properties.protocol_version_major.unwrap_or(0);
++        let minor = properties.protocol_version_minor.unwrap_or(0);
++        if major != 2 {
++            return Err(TrezorThpError::Unsupported(format!(
++                "THP version {major}.{minor} (this host speaks 2.x)"
++            )));
++        }
++        opening.set_device_protocol_version(2, minor.min(u32::from(u8::MAX)) as u8);
++
++        self.host.prompt(ThpPrompt::Unlock);
++        while !opening.handshake_done() {
++            if opening.handshake_failed() {
++                return Err(TrezorThpError::Protocol("handshake failed"));
++            }
++            step(&mut self.io, &mut opening).await?;
++        }
++        let mut link = opening.map(|opening| opening.complete())?;
++
++        let Phase::PairingCredential {
++            handshake_pairing_state,
++        } = link.phase()
++        else {
++            return Err(TrezorThpError::Protocol(
++                "channel skipped the pairing phase",
++            ));
++        };
++        match handshake_pairing_state {
++            PairingState::Unpaired => self.pair(&mut link, &properties, &trace).await?,
++            // Our credential carries no autoconnect: the device asks its user.
++            PairingState::Paired => self.host.prompt(ThpPrompt::ConfirmConnection),
++            PairingState::PairedAutoconnect => {}
++        }
++        call(
++            &mut self.io,
++            &mut link,
++            MANAGEMENT_SESSION,
++            proto::END_REQUEST,
++            &[],
++            proto::END_RESPONSE,
++            "ending the pairing phase",
++        )
++        .await?;
++        link.end_pairing();
++        Ok(link)
++    }
++
++    /// Code-entry pairing, then a credential for the next connect.
++    ///
++    /// The device commits to a secret, the host answers with a challenge, and the device
++    /// shows six digits derived from both and from the handshake — so neither side, and
++    /// nobody in between holding a different handshake, can steer the code. The user
++    /// carries the digits to the host; CPace turns them into proof for the device that the
++    /// host saw them, and the revealed secret proves to the host that the device showed
++    /// them.
++    async fn pair(
++        &mut self,
++        link: &mut Link,
++        properties: &proto::ThpDeviceProperties,
++        trace: &HandshakeTrace,
++    ) -> Result<()> {
++        if !properties
++            .pairing_methods
++            .contains(&proto::PAIRING_METHOD_CODE_ENTRY)
++        {
++            return Err(TrezorThpError::Unsupported(
++                "the device does not offer code-entry pairing".into(),
++            ));
++        }
++        let io = &mut self.io;
++        let session = MANAGEMENT_SESSION;
++
++        self.host.prompt(ThpPrompt::ConfirmPairing);
++        let request = thp::encode(&proto::ThpPairingRequest {
++            host_name: thp::display_name(&self.host.host_name()),
++            app_name: thp::display_name(&self.host.app_name()),
++        });
++        call(
++            io,
++            link,
++            session,
++            proto::PAIRING_REQUEST,
++            &request,
++            proto::PAIRING_REQUEST_APPROVED,
++            "asking to pair",
++        )
++        .await?;
++
++        let select = thp::encode(&proto::ThpSelectMethod {
++            selected_pairing_method: proto::PAIRING_METHOD_CODE_ENTRY,
++        });
++        let commitment: proto::ThpCodeEntryCommitment = thp::decode(
++            &call(
++                io,
++                link,
++                session,
++                proto::SELECT_METHOD,
++                &select,
++                proto::CODE_ENTRY_COMMITMENT,
++                "selecting code-entry pairing",
++            )
++            .await?,
++        )?;
++
++        let challenge = thp::random_bytes::<16>();
++        let cpace_trezor: proto::ThpCodeEntryCpaceTrezor = thp::decode(
++            &call(
++                io,
++                link,
++                session,
++                proto::CODE_ENTRY_CHALLENGE,
++                &thp::encode(&proto::ThpCodeEntryChallenge {
++                    challenge: challenge.to_vec(),
++                }),
++                proto::CODE_ENTRY_CPACE_TREZOR,
++                "sending the pairing challenge",
++            )
++            .await?,
++        )?;
++        let trezor_public_key = key32(
++            &cpace_trezor.cpace_trezor_public_key,
++            "pairing key of the wrong length",
++        )?;
++
++        // The device shows the digits in two groups ("123 456"): spaces are not part of
++        // the code.
++        let code: Option<String> = self
++            .host
++            .pairing_code()
++            .await
++            .map(|typed| typed.chars().filter(|c| !c.is_whitespace()).collect());
++        let handshake_hash = *link.handshake_hash();
++        let reply = code
++            .as_deref()
++            .ok_or(TrezorThpError::NoPairingCode)
++            .and_then(|code| {
++                cpace::host_reply(
++                    code,
++                    &handshake_hash,
++                    &trezor_public_key,
++                    thp::random_bytes::<32>(),
++                )
++                .map_err(TrezorThpError::from)
++            });
++        let (Some(code), Ok(reply)) = (code, &reply) else {
++            // No code, or nothing that could be one: take the code off the device's
++            // screen. Its answer is not waited for; the channel is given up either way.
++            if link
++                .message_in(session, MessageType::Cancel as u16, &[])
++                .is_ok()
++            {
++                let _ = flush(io, link).await;
++            }
++            return Err(reply.err().unwrap_or(TrezorThpError::NoPairingCode));
++        };
++        let tag = thp::encode(&proto::ThpCodeEntryCpaceHostTag {
++            cpace_host_public_key: reply.public_key.to_vec(),
++            tag: reply.tag.to_vec(),
++        });
++        let secret = match call(
++            io,
++            link,
++            session,
++            proto::CODE_ENTRY_CPACE_HOST_TAG,
++            &tag,
++            proto::CODE_ENTRY_SECRET,
++            "proving the pairing code",
++        )
++        .await
++        {
++            Err(TrezorThpError::Failure(FAILURE_DATA_ERROR, _)) => {
++                return Err(TrezorThpError::WrongPairingCode);
++            }
++            other => other?,
++        };
++        let secret: proto::ThpCodeEntrySecret = thp::decode(&secret)?;
++        if !thp::commitment_matches(&commitment.commitment, &secret.secret)
++            || thp::code_entry_code(&handshake_hash, &secret.secret, &challenge) != code
++        {
++            return Err(TrezorThpError::PairingProofMismatch);
++        }
++
++        // The credential is bound to a static key made for it; the key the handshake ran
++        // on stays inside trezor-thp and is never used again.
++        let host_static_privkey = thp::random_bytes::<32>();
++        let response: proto::ThpCredentialResponse = thp::decode(
++            &call(
++                io,
++                link,
++                session,
++                proto::CREDENTIAL_REQUEST,
++                &thp::encode(&proto::ThpCredentialRequest {
++                    host_static_public_key: thp::x25519_public_key(&host_static_privkey).to_vec(),
++                    autoconnect: Some(false),
++                    credential: None,
++                }),
++                proto::CREDENTIAL_RESPONSE,
++                "requesting a pairing credential",
++            )
++            .await?,
++        )?;
++        let trezor_static_pubkey = key32(
++            &response.trezor_static_public_key,
++            "device static key of the wrong length",
++        )?;
++        // The key the device names must be the one it used in this handshake, or the
++        // credential would never be found again.
++        if let Some((ephemeral, masked)) = trace.device_keys()
++            && thp::masked_static_pubkey(&trezor_static_pubkey, &ephemeral) != masked
++        {
++            return Err(TrezorThpError::Protocol(
++                "the credential names another device key than the handshake used",
++            ));
++        }
++        self.host.store_credential(ThpCredential {
++            trezor_static_pubkey,
++            host_static_privkey,
++            credential: response.credential,
++        });
++        Ok(())
++    }
++
++    async fn features(&mut self) -> Result<Vec<u8>> {
++        let link = self.link.as_mut().ok_or(TrezorThpError::NotConnected)?;
++        call(
++            &mut self.io,
++            link,
++            MANAGEMENT_SESSION,
++            MessageType::GetFeatures as u16,
++            &[],
++            MessageType::Features as u16,
++            "reading features",
++        )
++        .await
++    }
++
++    /// What `Initialize` means on a THP device: a channel if there is none, a new session
++    /// on it, and the device's features as the answer.
++    async fn initialize(&mut self) -> Result<Vec<u8>> {
++        let features = match self.features().await {
++            Ok(features) => features,
++            // No channel yet, or the device let an idle one go: open one.
++            Err(error) if error.closes_channel() || self.link.is_none() => {
++                self.link = None;
++                self.session = MANAGEMENT_SESSION;
++                self.link = Some(self.open().await?);
++                self.features().await?
++            }
++            Err(error) => return Err(error),
++        };
++        let facts = thp::session_facts(&features)?;
++        if facts.initialized {
++            let request = thp::create_session_request(facts);
++            if request.on_device == Some(true) {
++                self.host.prompt(ThpPrompt::Passphrase);
++            }
++            // Session ids are one byte and 0 is the management session.
++            let session = self.session % u8::MAX + 1;
++            let link = self.link.as_mut().ok_or(TrezorThpError::NotConnected)?;
++            call(
++                &mut self.io,
++                link,
++                session,
++                proto::CREATE_NEW_SESSION,
++                &thp::encode(&request),
++                MessageType::Success as u16,
++                "creating a session",
++            )
++            .await?;
++            self.session = session;
++        } else {
++            // No seed, no session: the management session still answers.
++            self.session = MANAGEMENT_SESSION;
++        }
++        Ok(api::frame(MessageType::Features as u16, &features))
++    }
++
++    async fn forward(&mut self, msg_type: u16, payload: &[u8]) -> Result<Vec<u8>> {
++        let link = self.link.as_mut().ok_or(TrezorThpError::NotConnected)?;
++        write(&mut self.io, link, self.session, msg_type, payload).await?;
++        let (reply_type, reply) = read(&mut self.io, link, self.session).await?;
++        Ok(api::frame(reply_type, &reply))
++    }
++}
++
++#[async_trait(?Send)]
++impl<C: TimedChannel, H: ThpHost> Transport for TrezorThpTransport<C, H> {
++    type Error = TrezorThpError;
++
++    async fn exchange(&mut self, request: &[u8], _encrypted: bool) -> Result<Vec<u8>> {
++        let (msg_type, payload) = api::parse_frame(request)?;
++        let result = if msg_type == MessageType::Initialize as u16 {
++            self.initialize().await
++        } else {
++            self.forward(msg_type, &payload).await
++        };
++        if let Err(error) = &result
++            && error.closes_channel()
++        {
++            self.link = None;
++            self.session = MANAGEMENT_SESSION;
++        }
++        result
++    }
++}
+diff --git a/bhwi-async/tests/trezor_thp.rs b/bhwi-async/tests/trezor_thp.rs
+new file mode 100644
+index 0000000..83ba364
+--- /dev/null
++++ b/bhwi-async/tests/trezor_thp.rs
+@@ -0,0 +1,1025 @@
++//! The THP transport against a Trezor Safe 7 stand-in.
++//!
++//! The stand-in's wire side is the device half of Trezor's `trezor-thp` crate — the code
++//! the firmware runs: packets, checksums, acknowledgements, the Noise responder, and the
++//! `Failure_InvalidProtocol` answer to codec v1. Its application side (pairing, credential
++//! and session messages) is written here after the firmware's `apps/thp/pairing.py` and
++//! `apps/base.py`.
++#![cfg(feature = "trezor")]
++
++use std::cell::RefCell;
++use std::collections::VecDeque;
++use std::rc::Rc;
++
++use async_trait::async_trait;
++use bhwi::bitcoin::hashes::{Hash, HashEngine, sha256};
++use bhwi::trezor::api::{self, MessageType};
++use bhwi::trezor::proto::{common as pb, management as mgmt};
++use bhwi::trezor::thp::{
++    self, RustCrypto, ThpCredential, cpace, proto,
++    trezor_thp::{
++        ChannelIO,
++        channel::{PacketInResult, PairingState, Phase, buffered::Buffered, device},
++        credential::CredentialVerifier,
++    },
++};
++use bhwi_async::Transport;
++use bhwi_async::transport::{
++    Channel, TimedChannel,
++    trezor::{
++        TrezorWire,
++        thp::{ThpHost, ThpPrompt, TrezorThpError, TrezorThpTransport},
++    },
++};
++
++const DEVICE_STATIC_KEY: [u8; 32] = [0x42; 32];
++const CREDENTIAL_KEY: [u8; 32] = [0x17; 32];
++const PACKET_LEN: usize = 64;
++/// A message type the stand-in echoes, to move payloads of any size.
++const ECHO: u16 = 9000;
++const FAILURE_UNEXPECTED_MESSAGE: i32 = 1;
++const FAILURE_DATA_ERROR: i32 = 3;
++const FAILURE_ACTION_CANCELLED: i32 = 4;
++const FAILURE_INVALID_SESSION: i32 = 14;
++
++fn device_properties(minor: u32) -> Vec<u8> {
++    thp::encode(&proto::ThpDeviceProperties {
++        internal_model: Some("T3W1".into()),
++        model_variant: Some(0),
++        protocol_version_major: Some(2),
++        protocol_version_minor: Some(minor),
++        pairing_methods: vec![proto::PAIRING_METHOD_CODE_ENTRY],
++    })
++}
++
++/// The stand-in's credential: opaque to the host, checkable by the device.
++fn issue_credential(host_static_pubkey: &[u8]) -> Vec<u8> {
++    let mut engine = sha256::Hash::engine();
++    engine.input(&CREDENTIAL_KEY);
++    engine.input(host_static_pubkey);
++    sha256::Hash::from_engine(engine).to_byte_array().to_vec()
++}
++
++struct Verifier;
++
++impl CredentialVerifier for Verifier {
++    fn verify(&self, remote_static_pubkey: &[u8], credential: &[u8]) -> PairingState {
++        let presented = thp::decode::<proto::ThpHandshakeCompletionReqNoisePayload>(credential)
++            .ok()
++            .and_then(|payload| payload.host_pairing_credential);
++        if presented == Some(issue_credential(remote_static_pubkey)) {
++            PairingState::Paired
++        } else {
++            PairingState::Unpaired
++        }
++    }
++}
++
++#[allow(clippy::large_enum_variant)]
++enum Stage {
++    Idle,
++    Opening(Buffered<device::ChannelOpen<Verifier, RustCrypto>>),
++    Open(Buffered<device::Channel<RustCrypto>>),
++}
++
++/// Where the device's application is in a conversation.
++enum App {
++    /// Unpaired: waiting for `ThpPairingRequest`.
++    AwaitPairingRequest,
++    /// "Allow … to pair?" is on screen; `ButtonRequest` sent.
++    ConfirmPairing,
++    AwaitSelectMethod,
++    AwaitChallenge {
++        secret: [u8; 16],
++    },
++    /// The code is on screen.
++    AwaitHostTag {
++        secret: [u8; 16],
++        private_key: [u8; 32],
++    },
++    /// Credential phase. A host that came with a credential is confirmed first.
++    Credential {
++        confirm_connection: bool,
++    },
++    /// "Allow … to connect?" is on screen; the message that triggered it waits.
++    ConfirmConnection {
++        deferred: (u16, Vec<u8>),
++    },
++    Transport,
++    /// The passphrase keyboard is on screen; `ButtonRequest` sent.
++    EnterPassphrase {
++        session: u8,
++    },
++}
++
++struct Safe7 {
++    mux: device::Mux<RustCrypto>,
++    stage: Stage,
++    app: App,
++    last_channel_id: u16,
++    to_host: VecDeque<[u8; PACKET_LEN]>,
++
++    // The device's settings.
++    initialized: bool,
++    passphrase_protection: bool,
++    /// The user presses cancel on the next confirmation.
++    reject_next_confirmation: bool,
++
++    // What the wire does to the host's packets.
++    /// Lose this many packets from the host.
++    lose_packets: usize,
++    /// Forget the open channel when the next packet arrives, as a device does that was
++    /// unplugged or reused its channel table.
++    forget_channel: bool,
++
++    // What happened.
++    screens: Vec<String>,
++    /// `(session, passphrase mode)` of each session created.
++    sessions: Vec<(u8, &'static str)>,
++    channels_opened: usize,
++    code: Option<String>,
++}
++
++impl Safe7 {
++    fn new(minor: u32) -> Self {
++        Self {
++            mux: device::Mux::new(&device_properties(minor)).unwrap(),
++            stage: Stage::Idle,
++            app: App::AwaitPairingRequest,
++            last_channel_id: 0x1000,
++            to_host: VecDeque::new(),
++            initialized: true,
++            passphrase_protection: false,
++            reject_next_confirmation: false,
++            lose_packets: 0,
++            forget_channel: false,
++            screens: Vec::new(),
++            sessions: Vec::new(),
++            channels_opened: 0,
++            code: None,
++        }
++    }
++
++    fn packet_from_host(&mut self, packet: &[u8]) {
++        assert_eq!(packet.len(), PACKET_LEN, "USB packets are 64 bytes");
++        if self.lose_packets > 0 {
++            self.lose_packets -= 1;
++            return;
++        }
++        if self.forget_channel {
++            self.forget_channel = false;
++            self.stage = Stage::Idle;
++        }
++        match self.mux.packet_in(packet, &mut []) {
++            PacketInResult::ChannelAllocation => {
++                self.last_channel_id += 1;
++                let opening = self
++                    .mux
++                    .channel_alloc(self.last_channel_id, Verifier)
++                    .unwrap();
++                self.stage = Stage::Opening(Buffered::new(opening));
++            }
++            PacketInResult::Route { channel_id, .. } => self.route(channel_id, packet),
++            _ => {}
++        }
++        self.send_queued();
++    }
++
++    fn route(&mut self, channel_id: u16, packet: &[u8]) {
++        match &mut self.stage {
++            Stage::Opening(opening) if opening.channel_id() == channel_id => {
++                if let PacketInResult::HandshakeKeyRequired { .. } = opening.packet_in(packet) {
++                    opening.set_static_key(&DEVICE_STATIC_KEY).unwrap();
++                }
++                if opening.handshake_done() {
++                    let Stage::Opening(opening) = std::mem::replace(&mut self.stage, Stage::Idle)
++                    else {
++                        unreachable!()
++                    };
++                    let channel = opening.map(|opening| opening.complete()).unwrap();
++                    let Phase::PairingCredential {
++                        handshake_pairing_state,
++                    } = channel.phase()
++                    else {
++                        unreachable!()
++                    };
++                    self.app = match handshake_pairing_state {
++                        PairingState::Unpaired => App::AwaitPairingRequest,
++                        _ => App::Credential {
++                            confirm_connection: true,
++                        },
++                    };
++                    self.channels_opened += 1;
++                    self.stage = Stage::Open(channel);
++                }
++            }
++            Stage::Open(channel) if channel.channel_id() == channel_id => {
++                if channel.packet_in(packet).got_message() {
++                    let (session, msg_type, payload) = channel.message_out().unwrap();
++                    self.message_from_host(session, msg_type, payload);
++                }
++            }
++            _ => self.mux.send_unallocated_channel(channel_id).unwrap(),
++        }
++    }
++
++    fn send_queued(&mut self) {
++        let mut packet = [0u8; PACKET_LEN];
++        while self.mux.packet_out_ready() {
++            self.mux.packet_out(&mut packet, &[]).unwrap();
++            self.to_host.push_back(packet);
++        }
++        loop {
++            let queued = match &mut self.stage {
++                Stage::Opening(opening) if opening.packet_out_ready() => opening.packet_out(),
++                Stage::Open(channel) if channel.packet_out_ready() => channel.packet_out(),
++                _ => break,
++            };
++            self.to_host
++                .push_back(queued.unwrap().try_into().expect("64-byte packet"));
++        }
++    }
++
++    fn reply(&mut self, session: u8, msg_type: u16, payload: &[u8]) {
++        let Stage::Open(channel) = &mut self.stage else {
++            panic!("no open channel to reply on");
++        };
++        channel.message_in(session, msg_type, payload).unwrap();
++    }
++
++    fn fail(&mut self, session: u8, code: i32, message: &str) {
++        let failure = thp::encode(&pb::Failure {
++            code: Some(code),
++            message: Some(message.into()),
++        });
++        self.reply(session, MessageType::Failure as u16, &failure);
++    }
++
++    fn button_request(&mut self, session: u8) {
++        let request = thp::encode(&pb::ButtonRequest::default());
++        self.reply(session, MessageType::ButtonRequest as u16, &request);
++    }
++
++    /// The user's answer to a confirmation on screen.
++    fn user_confirms(&mut self, screen: String) -> bool {
++        self.screens.push(screen);
++        !std::mem::take(&mut self.reject_next_confirmation)
++    }
++
++    fn handshake_hash(&self) -> [u8; 32] {
++        let Stage::Open(channel) = &self.stage else {
++            panic!("no open channel");
++        };
++        *channel.handshake_hash()
++    }
++
++    fn message_from_host(&mut self, session: u8, msg_type: u16, payload: Vec<u8>) {
++        let button_ack = MessageType::ButtonAck as u16;
++        match std::mem::replace(&mut self.app, App::Transport) {
++            App::AwaitPairingRequest if msg_type == proto::PAIRING_REQUEST => {
++                let request: proto::ThpPairingRequest = thp::decode(&payload).unwrap();
++                self.screens.push(format!(
++                    "pair with {} on {}?",
++                    request.app_name, request.host_name
++                ));
++                self.app = App::ConfirmPairing;
++                self.button_request(session);
++            }
++            App::ConfirmPairing if msg_type == button_ack => {
++                if std::mem::take(&mut self.reject_next_confirmation) {
++                    self.app = App::AwaitPairingRequest;
++                    self.fail(session, FAILURE_ACTION_CANCELLED, "Cancelled");
++                } else {
++                    self.app = App::AwaitSelectMethod;
++                    self.reply(session, proto::PAIRING_REQUEST_APPROVED, &[]);
++                }
++            }
++            App::AwaitSelectMethod if msg_type == proto::SELECT_METHOD => {
++                let select: proto::ThpSelectMethod = thp::decode(&payload).unwrap();
++                assert_eq!(
++                    select.selected_pairing_method,
++                    proto::PAIRING_METHOD_CODE_ENTRY
++                );
++                let secret = thp::random_bytes::<16>();
++                self.app = App::AwaitChallenge { secret };
++                let commitment = thp::encode(&proto::ThpCodeEntryCommitment {
++                    commitment: sha256::Hash::hash(&secret).to_byte_array().to_vec(),
++                });
++                self.reply(session, proto::CODE_ENTRY_COMMITMENT, &commitment);
++            }
++            App::AwaitChallenge { secret } if msg_type == proto::CODE_ENTRY_CHALLENGE => {
++                let challenge: proto::ThpCodeEntryChallenge = thp::decode(&payload).unwrap();
++                let handshake_hash = self.handshake_hash();
++                let code = thp::code_entry_code(&handshake_hash, &secret, &challenge.challenge);
++                let private_key = thp::random_bytes::<32>();
++                let generator = cpace::generator(code.as_bytes(), &handshake_hash, b"");
++                self.screens.push(format!("pairing code {code}"));
++                self.code = Some(code);
++                self.app = App::AwaitHostTag {
++                    secret,
++                    private_key,
++                };
++                let public_key = thp::encode(&proto::ThpCodeEntryCpaceTrezor {
++                    cpace_trezor_public_key: thp::x25519(&private_key, &generator).to_vec(),
++                });
++                self.reply(session, proto::CODE_ENTRY_CPACE_TREZOR, &public_key);
++            }
++            App::AwaitHostTag {
++                secret,
++                private_key,
++            } if msg_type == proto::CODE_ENTRY_CPACE_HOST_TAG => {
++                let tag: proto::ThpCodeEntryCpaceHostTag = thp::decode(&payload).unwrap();
++                let host_key: [u8; 32] = tag.cpace_host_public_key.as_slice().try_into().unwrap();
++                let shared = thp::x25519(&private_key, &host_key);
++                self.code = None;
++                if sha256::Hash::hash(&shared).to_byte_array().as_slice() == tag.tag {
++                    self.app = App::Credential {
++                        confirm_connection: false,
++                    };
++                    let revealed = thp::encode(&proto::ThpCodeEntrySecret {
++                        secret: secret.to_vec(),
++                    });
++                    self.reply(session, proto::CODE_ENTRY_SECRET, &revealed);
++                } else {
++                    self.app = App::AwaitPairingRequest;
++                    self.fail(session, FAILURE_DATA_ERROR, "Unexpected Code Entry Tag");
++                }
++            }
++            // The host gives up while the code is shown: the channel goes, without a reply.
++            App::AwaitHostTag { .. } if msg_type == MessageType::Cancel as u16 => {
++                self.code = None;
++                self.screens.push("pairing cancelled by host".into());
++                self.stage = Stage::Idle;
++            }
++            App::Credential {
++                confirm_connection: true,
++            } if matches!(msg_type, proto::CREDENTIAL_REQUEST | proto::END_REQUEST) => {
++                self.screens.push("connect?".into());
++                self.app = App::ConfirmConnection {
++                    deferred: (msg_type, payload),
++                };
++                self.button_request(session);
++            }
++            App::ConfirmConnection { deferred } if msg_type == button_ack => {
++                if std::mem::take(&mut self.reject_next_confirmation) {
++                    self.app = App::Credential {
++                        confirm_connection: true,
++                    };
++                    self.fail(session, FAILURE_ACTION_CANCELLED, "Cancelled");
++                } else {
++                    self.app = App::Credential {
++                        confirm_connection: false,
++                    };
++                    self.message_from_host(session, deferred.0, deferred.1);
++                }
++            }
++            App::Credential {
++                confirm_connection: false,
++            } if msg_type == proto::CREDENTIAL_REQUEST => {
++                let request: proto::ThpCredentialRequest = thp::decode(&payload).unwrap();
++                assert_ne!(
++                    request.autoconnect,
++                    Some(true),
++                    "no autoconnect is asked for"
++                );
++                self.app = App::Credential {
++                    confirm_connection: false,
++                };
++                let response = thp::encode(&proto::ThpCredentialResponse {
++                    trezor_static_public_key: thp::x25519_public_key(&DEVICE_STATIC_KEY).to_vec(),
++                    credential: issue_credential(&request.host_static_public_key),
++                });
++                self.reply(session, proto::CREDENTIAL_RESPONSE, &response);
++            }
++            App::Credential {
++                confirm_connection: false,
++            } if msg_type == proto::END_REQUEST => {
++                let Stage::Open(channel) = &mut self.stage else {
++                    unreachable!()
++                };
++                channel.end_pairing();
++                self.app = App::Transport;
++                self.reply(session, proto::END_RESPONSE, &[]);
++            }
++            App::Transport => self.application_message(session, msg_type, payload),
++            App::EnterPassphrase { session: creating } if msg_type == button_ack => {
++                if self.user_confirms("enter passphrase".into()) {
++                    self.sessions.push((creating, "on device"));
++                    self.reply(session, MessageType::Success as u16, &[]);
++                } else {
++                    self.fail(session, FAILURE_ACTION_CANCELLED, "Cancelled");
++                }
++            }
++            state => {
++                self.app = state;
++                self.fail(session, FAILURE_UNEXPECTED_MESSAGE, "Unexpected message");
++            }
++        }
++    }
++
++    fn application_message(&mut self, session: u8, msg_type: u16, payload: Vec<u8>) {
++        if msg_type == MessageType::GetFeatures as u16 {
++            let features = thp::encode(&mgmt::Features {
++                major_version: 2,
++                minor_version: 9,
++                patch_version: 3,
++                initialized: Some(self.initialized),
++                unlocked: Some(true),
++                passphrase_protection: Some(self.passphrase_protection),
++                capabilities: vec![mgmt::features::Capability::PassphraseEntry as i32],
++                model: Some("T3W1".into()),
++                ..Default::default()
++            });
++            self.reply(session, MessageType::Features as u16, &features);
++        } else if msg_type == proto::CREATE_NEW_SESSION {
++            let request: proto::ThpCreateNewSession = thp::decode(&payload).unwrap();
++            if !self.initialized {
++                self.fail(session, 11, "Device is not initialized");
++            } else if request.on_device == Some(true) {
++                assert_eq!(request.passphrase, None);
++                self.app = App::EnterPassphrase { session };
++                self.button_request(session);
++            } else {
++                assert_eq!(request.passphrase.as_deref(), Some(""));
++                self.sessions.push((session, "standard wallet"));
++                self.reply(session, MessageType::Success as u16, &[]);
++            }
++        } else if msg_type == ECHO {
++            if self.sessions.iter().any(|(created, _)| *created == session) {
++                self.reply(session, ECHO, &payload);
++            } else {
++                // A seedless session has no keys to answer with.
++                self.fail(session, FAILURE_INVALID_SESSION, "Invalid session");
++            }
++        } else {
++            // Codec v1's `Initialize` included: THP firmware registers no handler for it.
++            self.fail(session, FAILURE_UNEXPECTED_MESSAGE, "Unexpected message");
++        }
++    }
++}
++
++/// The cable: packets go straight into the stand-in; reading takes what it queued.
++#[derive(Clone)]
++struct Cable {
++    device: Rc<RefCell<Safe7>>,
++    timeouts: Rc<RefCell<usize>>,
++}
++
++#[async_trait(?Send)]
++impl Channel for Cable {
++    async fn send(&self, data: &[u8]) -> Result<usize, std::io::Error> {
++        self.device.borrow_mut().packet_from_host(data);
++        Ok(data.len())
++    }
++
++    async fn receive(&mut self, data: &mut [u8]) -> Result<usize, std::io::Error> {
++        // A read without a timeout is the host waiting for the user at the device. The
++        // stand-in's user answers at once, so an empty queue here is a host that would
++        // wait forever.
++        let packet = self
++            .device
++            .borrow_mut()
++            .to_host
++            .pop_front()
++            .expect("the host waits for a packet the device will never send");
++        data[..PACKET_LEN].copy_from_slice(&packet);
++        Ok(PACKET_LEN)
++    }
++}
++
++#[async_trait(?Send)]
++impl TimedChannel for Cable {
++    async fn receive_timeout(
++        &mut self,
++        data: &mut [u8],
++        _timeout_ms: u32,
++    ) -> Result<Option<usize>, std::io::Error> {
++        let Some(packet) = self.device.borrow_mut().to_host.pop_front() else {
++            *self.timeouts.borrow_mut() += 1;
++            return Ok(None);
++        };
++        data[..PACKET_LEN].copy_from_slice(&packet);
++        Ok(Some(PACKET_LEN))
++    }
++}
++
++/// How the user at the host answers the pairing-code prompt.
++#[derive(Clone, Copy, PartialEq)]
++enum Typing {
++    TheCodeShown,
++    AWrongCode,
++    Garbage,
++    Cancel,
++}
++
++#[derive(Clone)]
++struct Host {
++    device: Rc<RefCell<Safe7>>,
++    typing: Typing,
++    credentials: Rc<RefCell<Vec<ThpCredential>>>,
++    prompts: Rc<RefCell<Vec<ThpPrompt>>>,
++    codes_asked: Rc<RefCell<usize>>,
++}
++
++#[async_trait(?Send)]
++impl ThpHost for Host {
++    fn host_name(&self) -> String {
++        "Brave".into()
++    }
++
++    fn app_name(&self) -> String {
++        "longship".into()
++    }
++
++    fn credentials(&self) -> Vec<ThpCredential> {
++        self.credentials.borrow().clone()
++    }
++
++    fn store_credential(&mut self, credential: ThpCredential) {
++        self.credentials.borrow_mut().push(credential);
++    }
++
++    async fn pairing_code(&mut self) -> Option<String> {
++        *self.codes_asked.borrow_mut() += 1;
++        let shown = self
++            .device
++            .borrow()
++            .code
++            .clone()
++            .expect("the device shows a code when the host asks for it");
++        match self.typing {
++            // Typed as the device displays it, in two groups, with a stray newline.
++            Typing::TheCodeShown => Some(format!(" {} {}\n", &shown[..3], &shown[3..])),
++            Typing::AWrongCode => {
++                let wrong = (shown.parse::<u32>().unwrap() + 1) % 1_000_000;
++                Some(format!("{wrong:06}"))
++            }
++            Typing::Garbage => Some("12ab".into()),
++            Typing::Cancel => None,
++        }
++    }
++
++    fn prompt(&mut self, prompt: ThpPrompt) {
++        self.prompts.borrow_mut().push(prompt);
++    }
++}
++
++struct Bench {
++    device: Rc<RefCell<Safe7>>,
++    cable: Cable,
++    host: Host,
++}
++
++impl Bench {
++    fn new(minor: u32) -> Self {
++        let device = Rc::new(RefCell::new(Safe7::new(minor)));
++        let cable = Cable {
++            device: device.clone(),
++            timeouts: Rc::new(RefCell::new(0)),
++        };
++        let host = Host {
++            device: device.clone(),
++            typing: Typing::TheCodeShown,
++            credentials: Rc::new(RefCell::new(Vec::new())),
++            prompts: Rc::new(RefCell::new(Vec::new())),
++            codes_asked: Rc::new(RefCell::new(0)),
++        };
++        Self {
++            device,
++            cable,
++            host,
++        }
++    }
++
++    /// A transport as a fresh page or process makes it: same cable, same kept credentials.
++    fn transport(&self) -> TrezorThpTransport<Cable, Host> {
++        TrezorThpTransport::new(self.cable.clone(), self.host.clone())
++    }
++
++    fn screens(&self) -> Vec<String> {
++        self.device.borrow().screens.clone()
++    }
++
++    fn prompts(&self) -> Vec<ThpPrompt> {
++        self.host.prompts.borrow().clone()
++    }
++
++    fn timeouts(&self) -> usize {
++        *self.cable.timeouts.borrow()
++    }
++}
++
++fn run<F: std::future::Future>(future: F) -> F::Output {
++    futures::executor::block_on(future)
++}
++
++type Exchange = Result<(u16, Vec<u8>), TrezorThpError>;
++
++fn exchange<T: Transport<Error = TrezorThpError>>(
++    transport: &mut T,
++    msg_type: u16,
++    payload: &[u8],
++) -> Exchange {
++    let reply = run(transport.exchange(&api::frame(msg_type, payload), false))?;
++    Ok(api::parse_frame(&reply).expect("the transport answers in codec v1 frames"))
++}
++
++fn initialize<T: Transport<Error = TrezorThpError>>(transport: &mut T) -> Exchange {
++    exchange(transport, MessageType::Initialize as u16, &[])
++}
++
++#[test]
++fn first_contact_pairs_by_code_then_opens_a_session() {
++    for minor in [0, 1] {
++        let bench = Bench::new(minor);
++        let mut transport = bench.transport();
++
++        let (msg_type, payload) = initialize(&mut transport).unwrap();
++        assert_eq!(msg_type, MessageType::Features as u16, "protocol 2.{minor}");
++        let features: mgmt::Features = thp::decode(&payload).unwrap();
++        assert_eq!(features.model.as_deref(), Some("T3W1"));
++
++        let screens = bench.screens();
++        assert_eq!(screens[0], "pair with longship on Brave?");
++        assert!(screens[1].starts_with("pairing code "), "{screens:?}");
++        assert_eq!(
++            screens.len(),
++            2,
++            "pairing needs no connection prompt: {screens:?}"
++        );
++        assert_eq!(
++            bench.prompts(),
++            vec![ThpPrompt::Unlock, ThpPrompt::ConfirmPairing]
++        );
++        assert_eq!(bench.device.borrow().sessions, vec![(1, "standard wallet")]);
++        assert_eq!(bench.device.borrow().code, None, "the code left the screen");
++
++        let credentials = bench.host.credentials.borrow();
++        assert_eq!(credentials.len(), 1, "a credential was kept");
++        assert_eq!(
++            credentials[0].trezor_static_pubkey,
++            thp::x25519_public_key(&DEVICE_STATIC_KEY)
++        );
++        assert_eq!(
++            credentials[0].credential,
++            issue_credential(&thp::x25519_public_key(&credentials[0].host_static_privkey))
++        );
++    }
++}
++
++#[test]
++fn messages_travel_on_the_session_and_come_back_as_v1_frames() {
++    for minor in [0, 1] {
++        let bench = Bench::new(minor);
++        let mut transport = bench.transport();
++        initialize(&mut transport).unwrap();
++
++        // One packet, exactly two packets, many packets.
++        for len in [0usize, 5, 37, 38, 96, 97, 1000, 20_000] {
++            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
++            let (msg_type, echoed) = exchange(&mut transport, ECHO, &payload).unwrap();
++            assert_eq!(msg_type, ECHO);
++            assert_eq!(echoed, payload, "{len} bytes on protocol 2.{minor}");
++        }
++        assert_eq!(
++            bench.timeouts(),
++            0,
++            "nothing was lost, nothing is sent twice"
++        );
++    }
++}
++
++#[test]
++fn a_known_host_reconnects_without_a_code() {
++    let bench = Bench::new(1);
++    initialize(&mut bench.transport()).unwrap();
++    assert_eq!(*bench.host.codes_asked.borrow(), 1);
++    bench.device.borrow_mut().screens.clear();
++    bench.host.prompts.borrow_mut().clear();
++
++    // A later connect: a new channel, the kept credential.
++    let mut transport = bench.transport();
++    initialize(&mut transport).unwrap();
++    assert_eq!(*bench.host.codes_asked.borrow(), 1, "no second code");
++    assert_eq!(
++        bench.screens(),
++        vec!["connect?"],
++        "the device still asks its user"
++    );
++    assert_eq!(
++        bench.prompts(),
++        vec![ThpPrompt::Unlock, ThpPrompt::ConfirmConnection]
++    );
++    assert_eq!(
++        bench.host.credentials.borrow().len(),
++        1,
++        "no second credential"
++    );
++    assert_eq!(bench.device.borrow().channels_opened, 2);
++    let (_, echoed) = exchange(&mut transport, ECHO, b"still works").unwrap();
++    assert_eq!(echoed, b"still works");
++}
++
++#[test]
++fn a_credential_of_another_device_does_not_stop_pairing() {
++    let bench = Bench::new(1);
++    bench.host.credentials.borrow_mut().push(ThpCredential {
++        trezor_static_pubkey: thp::x25519_public_key(&[0x99; 32]),
++        host_static_privkey: [0x55; 32],
++        credential: vec![1, 2, 3],
++    });
++    initialize(&mut bench.transport()).unwrap();
++    assert_eq!(*bench.host.codes_asked.borrow(), 1);
++    assert_eq!(bench.host.credentials.borrow().len(), 2);
++}
++
++#[test]
++fn a_credential_the_device_no_longer_honours_falls_back_to_pairing() {
++    let bench = Bench::new(1);
++    // Right device, a credential it never issued (as after the device was wiped).
++    bench.host.credentials.borrow_mut().push(ThpCredential {
++        trezor_static_pubkey: thp::x25519_public_key(&DEVICE_STATIC_KEY),
++        host_static_privkey: [0x55; 32],
++        credential: vec![0xbd; 32],
++    });
++    initialize(&mut bench.transport()).unwrap();
++    assert_eq!(*bench.host.codes_asked.borrow(), 1, "paired again by code");
++    assert!(
++        bench
++            .screens()
++            .iter()
++            .any(|s| s.starts_with("pairing code"))
++    );
++}
++
++#[test]
++fn a_wrong_code_fails_the_pairing_and_keeps_no_credential() {
++    let mut bench = Bench::new(1);
++    bench.host.typing = Typing::AWrongCode;
++    let mut transport = bench.transport();
++    assert!(matches!(
++        initialize(&mut transport),
++        Err(TrezorThpError::WrongPairingCode)
++    ));
++    assert!(bench.host.credentials.borrow().is_empty());
++    assert!(bench.device.borrow().sessions.is_empty());
++
++    // The next attempt starts over on a new channel and can succeed.
++    transport.host_mut().typing = Typing::TheCodeShown;
++    initialize(&mut transport).unwrap();
++    assert_eq!(bench.device.borrow().channels_opened, 2);
++    assert_eq!(bench.host.credentials.borrow().len(), 1);
++}
++
++#[test]
++fn a_code_that_is_not_six_digits_never_reaches_the_device() {
++    let mut bench = Bench::new(1);
++    bench.host.typing = Typing::Garbage;
++    assert!(matches!(
++        initialize(&mut bench.transport()),
++        Err(TrezorThpError::InvalidPairingCode)
++    ));
++    assert!(bench.host.credentials.borrow().is_empty());
++    assert_eq!(bench.device.borrow().code, None, "the code left the screen");
++}
++
++#[test]
++fn giving_up_at_the_code_prompt_takes_the_code_off_the_device() {
++    let mut bench = Bench::new(1);
++    bench.host.typing = Typing::Cancel;
++    assert!(matches!(
++        initialize(&mut bench.transport()),
++        Err(TrezorThpError::NoPairingCode)
++    ));
++    assert_eq!(bench.device.borrow().code, None);
++    assert_eq!(bench.screens().last().unwrap(), "pairing cancelled by host");
++    assert!(bench.host.credentials.borrow().is_empty());
++}
++
++#[test]
++fn refusing_the_pairing_on_the_device_is_reported_as_a_refusal() {
++    let bench = Bench::new(1);
++    bench.device.borrow_mut().reject_next_confirmation = true;
++    assert!(matches!(
++        initialize(&mut bench.transport()),
++        Err(TrezorThpError::ActionCancelled)
++    ));
++    assert_eq!(
++        *bench.host.codes_asked.borrow(),
++        0,
++        "no code was ever shown"
++    );
++}
++
++#[test]
++fn refusing_the_connection_on_the_device_is_reported_as_a_refusal() {
++    let bench = Bench::new(1);
++    initialize(&mut bench.transport()).unwrap();
++    bench.device.borrow_mut().reject_next_confirmation = true;
++    assert!(matches!(
++        initialize(&mut bench.transport()),
++        Err(TrezorThpError::ActionCancelled)
++    ));
++}
++
++#[test]
++fn passphrase_protection_puts_the_passphrase_on_the_device() {
++    let bench = Bench::new(1);
++    bench.device.borrow_mut().passphrase_protection = true;
++    let mut transport = bench.transport();
++    initialize(&mut transport).unwrap();
++    assert_eq!(bench.device.borrow().sessions, vec![(1, "on device")]);
++    assert_eq!(bench.screens().last().unwrap(), "enter passphrase");
++    assert_eq!(bench.prompts().last(), Some(&ThpPrompt::Passphrase));
++}
++
++#[test]
++fn cancelling_the_passphrase_keeps_the_channel() {
++    let bench = Bench::new(1);
++    let mut transport = bench.transport();
++    initialize(&mut transport).unwrap();
++    {
++        let mut device = bench.device.borrow_mut();
++        device.passphrase_protection = true;
++        device.reject_next_confirmation = true;
++    }
++    assert!(matches!(
++        initialize(&mut transport),
++        Err(TrezorThpError::ActionCancelled)
++    ));
++    // The earlier session still answers, on the same channel.
++    let (_, echoed) = exchange(&mut transport, ECHO, b"x").unwrap();
++    assert_eq!(echoed, b"x");
++    assert_eq!(bench.device.borrow().channels_opened, 1);
++}
++
++#[test]
++fn every_initialize_is_a_fresh_session_on_the_same_channel() {
++    let bench = Bench::new(1);
++    let mut transport = bench.transport();
++    initialize(&mut transport).unwrap();
++    bench.device.borrow_mut().passphrase_protection = true;
++    initialize(&mut transport).unwrap();
++    assert_eq!(
++        bench.device.borrow().sessions,
++        vec![(1, "standard wallet"), (2, "on device")]
++    );
++    assert_eq!(bench.device.borrow().channels_opened, 1);
++    assert_eq!(*bench.host.codes_asked.borrow(), 1);
++}
++
++#[test]
++fn a_device_without_a_seed_answers_initialize_with_its_features() {
++    let bench = Bench::new(1);
++    bench.device.borrow_mut().initialized = false;
++    let mut transport = bench.transport();
++    let (msg_type, payload) = initialize(&mut transport).unwrap();
++    assert_eq!(msg_type, MessageType::Features as u16);
++    let features: mgmt::Features = thp::decode(&payload).unwrap();
++    assert_eq!(features.initialized, Some(false));
++    assert!(bench.device.borrow().sessions.is_empty());
++    // Nothing needing a seed works; the device's own failure comes through as a frame.
++    let (msg_type, _) = exchange(&mut transport, ECHO, b"x").unwrap();
++    assert_eq!(msg_type, MessageType::Failure as u16);
++}
++
++#[test]
++fn a_message_before_initialize_is_refused_without_touching_the_device() {
++    let bench = Bench::new(1);
++    assert!(matches!(
++        exchange(&mut bench.transport(), ECHO, b"x"),
++        Err(TrezorThpError::NotConnected)
++    ));
++    assert_eq!(bench.device.borrow().channels_opened, 0);
++}
++
++#[test]
++fn the_devices_own_failures_reach_the_interpreter_as_frames() {
++    let bench = Bench::new(1);
++    let mut transport = bench.transport();
++    initialize(&mut transport).unwrap();
++    let (msg_type, payload) = exchange(&mut transport, 12345, &[]).unwrap();
++    assert_eq!(msg_type, MessageType::Failure as u16);
++    assert_eq!(
++        thp::failure(&payload).unwrap(),
++        (FAILURE_UNEXPECTED_MESSAGE, "Unexpected message".into())
++    );
++    // …and the channel is still good.
++    assert!(exchange(&mut transport, ECHO, b"x").is_ok());
++}
++
++#[test]
++fn lost_packets_are_sent_again() {
++    for minor in [0, 1] {
++        let bench = Bench::new(minor);
++        let mut transport = bench.transport();
++        // The channel request, lost twice.
++        bench.device.borrow_mut().lose_packets = 2;
++        initialize(&mut transport).unwrap();
++        assert_eq!(bench.timeouts(), 2);
++
++        // A single-packet message, lost once.
++        bench.device.borrow_mut().lose_packets = 1;
++        let (_, echoed) = exchange(&mut transport, ECHO, b"once more").unwrap();
++        assert_eq!(echoed, b"once more");
++
++        // The first packet of a long message: the rest arrives without its beginning.
++        let long: Vec<u8> = (0..500).map(|i| (i % 7) as u8).collect();
++        bench.device.borrow_mut().lose_packets = 1;
++        let (_, echoed) = exchange(&mut transport, ECHO, &long).unwrap();
++        assert_eq!(echoed, long, "protocol 2.{minor}");
++        assert_eq!(bench.device.borrow().channels_opened, 1);
++    }
++}
++
++#[test]
++fn a_device_that_never_answers_times_out() {
++    let bench = Bench::new(1);
++    bench.device.borrow_mut().lose_packets = usize::MAX;
++    assert!(matches!(
++        initialize(&mut bench.transport()),
++        Err(TrezorThpError::Timeout)
++    ));
++
++    let bench = Bench::new(1);
++    let mut transport = bench.transport();
++    initialize(&mut transport).unwrap();
++    bench.device.borrow_mut().lose_packets = usize::MAX;
++    assert!(matches!(
++        exchange(&mut transport, ECHO, b"x"),
++        Err(TrezorThpError::Timeout)
++    ));
++    // The channel is given up: the next message needs a new unlock.
++    bench.device.borrow_mut().lose_packets = 0;
++    assert!(matches!(
++        exchange(&mut transport, ECHO, b"x"),
++        Err(TrezorThpError::NotConnected)
++    ));
++}
++
++#[test]
++fn a_channel_the_device_forgot_is_reopened_by_the_next_initialize() {
++    let bench = Bench::new(1);
++    let mut transport = bench.transport();
++    initialize(&mut transport).unwrap();
++
++    bench.device.borrow_mut().forget_channel = true;
++    assert!(matches!(
++        exchange(&mut transport, ECHO, b"x"),
++        Err(TrezorThpError::ChannelClosed("UNALLOCATED_CHANNEL"))
++    ));
++
++    initialize(&mut transport).unwrap();
++    assert_eq!(bench.device.borrow().channels_opened, 2);
++    assert_eq!(
++        *bench.host.codes_asked.borrow(),
++        1,
++        "the credential spares the code"
++    );
++    assert!(exchange(&mut transport, ECHO, b"x").is_ok());
++
++    // Forgotten while idle: `Initialize` itself notices and reopens.
++    bench.device.borrow_mut().forget_channel = true;
++    initialize(&mut transport).unwrap();
++    assert_eq!(bench.device.borrow().channels_opened, 3);
++}
++
++#[test]
++fn the_protocol_is_detected_by_the_devices_answer_to_codec_v1() {
++    let bench = Bench::new(1);
++    let wire = run(TrezorWire::detect(bench.cable.clone(), bench.host.clone())).unwrap();
++    assert!(wire.is_thp());
++    assert_eq!(
++        bench.device.borrow().channels_opened,
++        0,
++        "detection opens nothing"
++    );
++
++    // The detected transport then works end to end.
++    let TrezorWire::Thp(mut transport) = wire else {
++        unreachable!()
++    };
++    initialize(&mut transport).unwrap();
++    let (_, echoed) = exchange(&mut transport, ECHO, b"x").unwrap();
++    assert_eq!(echoed, b"x");
++}
++
++#[test]
++fn an_unknown_protocol_version_is_refused() {
++    let bench = Bench::new(1);
++    {
++        let mut device = bench.device.borrow_mut();
++        let properties = thp::encode(&proto::ThpDeviceProperties {
++            internal_model: Some("T4X1".into()),
++            model_variant: None,
++            protocol_version_major: Some(3),
++            protocol_version_minor: Some(0),
++            pairing_methods: vec![proto::PAIRING_METHOD_CODE_ENTRY],
++        });
++        device.mux = device::Mux::new(&properties).unwrap();
++    }
++    assert!(matches!(
++        initialize(&mut bench.transport()),
++        Err(TrezorThpError::Unsupported(_))
++    ));
++}
+diff --git a/bhwi-wasm/src/lib.rs b/bhwi-wasm/src/lib.rs
+index 4bd7258..888ed1a 100644
+--- a/bhwi-wasm/src/lib.rs
++++ b/bhwi-wasm/src/lib.rs
+@@ -1,5 +1,6 @@
+ pub mod ledger;
+ pub mod pinserver;
++pub mod thp;
+ pub mod webhid;
+ pub mod webserial;
+ pub mod webusb;
+@@ -16,7 +17,7 @@ use bhwi_async::{
+     DeviceContext, DisplayAddress, HWI as AsyncHWI, Jade, Ledger, Trezor, WalletRegistration,
+     bitbox::BitBox, coldcard::Coldcard, transport::bitbox::hid::BitBoxTransportHID,
+     transport::coldcard::hid::ColdcardTransportHID, transport::ledger::hid::LedgerTransportHID,
+-    transport::trezor::TrezorTransport,
++    transport::trezor::TrezorWire,
+ };
+ use bitcoin::{
+     Network,
+@@ -27,12 +28,13 @@ use bitcoin::{
+ };
+ use log::Level;
+ use pinserver::PinServer;
++use thp::JsThpHost;
+ use wasm_bindgen::prelude::*;
+ use webhid::WebHidDevice;
+ use webserial::WebSerialDevice;
+ use webusb::WebUsbDevice;
+ 
+-/// The Trezor v1 wire protocol runs on interface 0, interrupt endpoint 1 (both directions).
++/// Both Trezor wire protocols run on interface 0, interrupt endpoint 1 (both directions).
+ const TREZOR_USB_INTERFACE: u8 = 0;
+ const TREZOR_USB_ENDPOINT: u8 = 1;
+ 
+@@ -233,7 +235,7 @@ pub enum Device {
+     Coldcard(Coldcard<ColdcardTransportHID<webhid::WebHidDevice>>),
+     Jade(Jade<WebSerialDevice, PinServer>),
+     BitBox(BitBox<BitBoxTransportHID<webhid::WebHidDevice>>),
+-    Trezor(Trezor<TrezorTransport<WebUsbDevice>>),
++    Trezor(Trezor<TrezorWire<WebUsbDevice, JsThpHost>>),
+ }
+ 
+ impl<'a> AsRef<dyn HWI + 'a> for Device {
+@@ -339,19 +341,26 @@ impl Client {
+         Ok(())
+     }
+ 
+-    /// Connect a Trezor over WebUSB (Model T, Safe 3/5, and a Model One on firmware ≥ 1.8;
++    /// Connect a Trezor over WebUSB (Model T, Safe 3/5/7, and a Model One on firmware ≥ 1.8;
+     /// older Model One firmware speaks HID and is not covered). The browser shows its device
+     /// picker; the user must close Trezor Suite / trezord first, as they hold the interface.
+     /// Call `unlock` next. PIN and passphrase are entered on the device itself where the
+     /// device supports it (Model T / Safe); `passphrase` is only used for a device that
+     /// expects it from the host (`get_info().needs_passphrase_sent`) — see
+     /// `set_trezor_passphrase` to supply it after `unlock` instead.
++    ///
++    /// A Safe 7 speaks THP instead of codec v1; which of the two the device speaks is
++    /// detected here (`trezor_protocol`). On THP, `unlock` also pairs the page with the
++    /// device on first contact: the device shows six digits and `thp.on_pairing_code` must
++    /// return them. `thp` is an options object, see the `thp` module; it is ignored for a
++    /// codec v1 device.
+     #[wasm_bindgen]
+     pub async fn connect_trezor(
+         &mut self,
+         network: &str,
+         on_close_cb: JsValue,
+         passphrase: Option<String>,
++        thp: JsValue,
+     ) -> Result<(), JsValue> {
+         let network = Network::from_str(network).map_err(|e| JsValue::from_str(&e.to_string()))?;
+         let device = WebUsbDevice::get_webusb_device(
+@@ -367,17 +376,38 @@ impl Client {
+                 webusb::js_error_string(&e)
+             ))
+         })?;
++        let wire = TrezorWire::detect(device, JsThpHost::from_options(&thp))
++            .await
++            .map_err(|e| JsValue::from_str(&format!("Failed to connect to trezor: {e}")))?;
+         self.device = Some(Device::Trezor(
+-            Trezor::new(TrezorTransport::new(device))
++            Trezor::new(wire)
+                 .with_network(network)
+                 .with_passphrase(passphrase.map(HostPassphrase::new)),
+         ));
+         Ok(())
+     }
+ 
++    /// The wire protocol of the connected Trezor: `"thp"` (Safe 7) or `"v1"`; `undefined`
++    /// when no Trezor is connected.
++    #[wasm_bindgen]
++    pub fn trezor_protocol(&self) -> Option<String> {
++        match &self.device {
++            Some(Device::Trezor(trezor)) => Some(
++                if trezor.transport.is_thp() {
++                    "thp"
++                } else {
++                    "v1"
++                }
++                .to_string(),
++            ),
++            _ => None,
++        }
++    }
++
+     /// Set or clear the host-supplied BIP39 passphrase of a connected Trezor. Only consulted
+     /// when the device asks the host for it (a Model One, or a device configured that way);
+     /// a Model T / Safe asks on its own screen. `None` / empty = the standard wallet.
++    /// Without effect on a THP device, which takes the passphrase on its own screen.
+     #[wasm_bindgen]
+     pub fn set_trezor_passphrase(&mut self, passphrase: Option<String>) -> Result<(), JsValue> {
+         match &mut self.device {
+diff --git a/bhwi-wasm/src/thp.rs b/bhwi-wasm/src/thp.rs
+new file mode 100644
+index 0000000..c03269b
+--- /dev/null
++++ b/bhwi-wasm/src/thp.rs
+@@ -0,0 +1,150 @@
++//! The page's side of a THP connection (Trezor Safe 7): who asks the user for the pairing
++//! code, who is told what the device is waiting for, and where pairing credentials live.
++//! All of it comes from the options object passed to `Client.connect_trezor`:
++//!
++//! - `host_name`, `app_name` — strings the device shows when it asks to pair or connect
++//!   ("Allow `app_name` on `host_name` to pair with this Trezor?"); 32 bytes of each.
++//! - `on_pairing_code` — `async () => string | null`: the device shows six digits; resolve
++//!   with what the user typed, or `null` to give up. Without it a device that needs
++//!   pairing cannot be connected.
++//! - `credentials` — array of `{ trezor_static_pubkey, host_static_privkey, credential }`
++//!   (hex strings) from earlier pairings; a matching one skips the code.
++//! - `on_credential` — `(credential) => void`: a pairing completed; keep the object and
++//!   pass it in `credentials` next time. It lets its holder reconnect to the device
++//!   without the code — treat it as a secret. The device asks its user to confirm such a
++//!   connection, unless it still holds an earlier one from the same credential.
++//! - `on_prompt` — `(what) => void` with `"unlock"`, `"confirm_pairing"`,
++//!   `"confirm_connection"` or `"passphrase"`: the device now waits for its user.
++
++use async_trait::async_trait;
++use bhwi::trezor::thp::ThpCredential;
++use bhwi_async::transport::trezor::thp::{ThpHost, ThpPrompt};
++use wasm_bindgen::prelude::*;
++use wasm_bindgen_futures::JsFuture;
++
++pub struct JsThpHost {
++    host_name: String,
++    app_name: String,
++    credentials: Vec<ThpCredential>,
++    on_pairing_code: Option<js_sys::Function>,
++    on_credential: Option<js_sys::Function>,
++    on_prompt: Option<js_sys::Function>,
++}
++
++fn field(options: &JsValue, name: &str) -> JsValue {
++    if options.is_object() {
++        js_sys::Reflect::get(options, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
++    } else {
++        JsValue::UNDEFINED
++    }
++}
++
++fn hex_field<const N: usize>(object: &JsValue, name: &str) -> Option<[u8; N]> {
++    hex::decode(field(object, name).as_string()?)
++        .ok()?
++        .try_into()
++        .ok()
++}
++
++fn credential_from_js(object: &JsValue) -> Option<ThpCredential> {
++    Some(ThpCredential {
++        trezor_static_pubkey: hex_field(object, "trezor_static_pubkey")?,
++        host_static_privkey: hex_field(object, "host_static_privkey")?,
++        credential: hex::decode(field(object, "credential").as_string()?).ok()?,
++    })
++}
++
++fn credential_to_js(credential: &ThpCredential) -> JsValue {
++    let object = js_sys::Object::new();
++    for (name, bytes) in [
++        ("trezor_static_pubkey", &credential.trezor_static_pubkey[..]),
++        ("host_static_privkey", &credential.host_static_privkey[..]),
++        ("credential", &credential.credential[..]),
++    ] {
++        let _ = js_sys::Reflect::set(
++            &object,
++            &JsValue::from_str(name),
++            &JsValue::from_str(&hex::encode(bytes)),
++        );
++    }
++    object.into()
++}
++
++impl JsThpHost {
++    /// Read the options object; everything in it is optional, and so is the object.
++    pub fn from_options(options: &JsValue) -> Self {
++        let text = |name: &str, default: &str| {
++            field(options, name)
++                .as_string()
++                .filter(|value| !value.is_empty())
++                .unwrap_or_else(|| default.to_string())
++        };
++        let function = |name: &str| field(options, name).dyn_into::<js_sys::Function>().ok();
++        let mut credentials = Vec::new();
++        if let Ok(list) = field(options, "credentials").dyn_into::<js_sys::Array>() {
++            for entry in list.iter() {
++                match credential_from_js(&entry) {
++                    Some(credential) => credentials.push(credential),
++                    // A damaged entry costs a pairing code, not the connection.
++                    None => log::warn!("ignoring a malformed THP credential"),
++                }
++            }
++        }
++        Self {
++            host_name: text("host_name", "browser"),
++            app_name: text("app_name", "bhwi"),
++            credentials,
++            on_pairing_code: function("on_pairing_code"),
++            on_credential: function("on_credential"),
++            on_prompt: function("on_prompt"),
++        }
++    }
++}
++
++#[async_trait(?Send)]
++impl ThpHost for JsThpHost {
++    fn host_name(&self) -> String {
++        self.host_name.clone()
++    }
++
++    fn app_name(&self) -> String {
++        self.app_name.clone()
++    }
++
++    fn credentials(&self) -> Vec<ThpCredential> {
++        self.credentials.clone()
++    }
++
++    fn store_credential(&mut self, credential: ThpCredential) {
++        if let Some(callback) = &self.on_credential {
++            let _ = callback.call1(&JsValue::NULL, &credential_to_js(&credential));
++        }
++        // This connection reopens its channel with it, should the device drop one.
++        self.credentials.push(credential);
++    }
++
++    async fn pairing_code(&mut self) -> Option<String> {
++        let Some(callback) = &self.on_pairing_code else {
++            log::warn!("the Trezor asks for pairing and no on_pairing_code callback was given");
++            return None;
++        };
++        let answer = callback.call0(&JsValue::NULL).ok()?;
++        // A plain value and a promise of one are both fine.
++        let answer = JsFuture::from(js_sys::Promise::resolve(&answer))
++            .await
++            .ok()?;
++        answer.as_string().filter(|code| !code.trim().is_empty())
++    }
++
++    fn prompt(&mut self, prompt: ThpPrompt) {
++        if let Some(callback) = &self.on_prompt {
++            let what = match prompt {
++                ThpPrompt::Unlock => "unlock",
++                ThpPrompt::ConfirmPairing => "confirm_pairing",
++                ThpPrompt::ConfirmConnection => "confirm_connection",
++                ThpPrompt::Passphrase => "passphrase",
++            };
++            let _ = callback.call1(&JsValue::NULL, &JsValue::from_str(what));
++        }
++    }
++}
+diff --git a/bhwi-wasm/src/webusb.rs b/bhwi-wasm/src/webusb.rs
+index 5a0c0e3..23eb265 100644
+--- a/bhwi-wasm/src/webusb.rs
++++ b/bhwi-wasm/src/webusb.rs
+@@ -9,7 +9,7 @@
+ use std::io;
+ 
+ use async_trait::async_trait;
+-use bhwi_async::transport::Channel;
++use bhwi_async::transport::{Channel, TimedChannel};
+ use js_sys::Uint8Array;
+ use wasm_bindgen::prelude::*;
+ use wasm_bindgen_futures::JsFuture;
+@@ -18,9 +18,16 @@ use web_sys::{
+     UsbTransferStatus,
+ };
+ 
+-/// Largest packet the Trezor v1 wire protocol uses (one interrupt transfer).
++/// Largest packet the Trezor wire protocols use (one interrupt transfer).
+ const PACKET_SIZE: u32 = 64;
+ 
++/// Property of the `USBDevice` object under which a read that timed out is kept. WebUSB
++/// transfers cannot be cancelled, so the transfer stays in flight and would swallow the
++/// next packet if it were dropped. It is kept on the device object rather than in
++/// [`WebUsbDevice`] because the browser hands out the same object for the same device:
++/// a later `WebUsbDevice` on it picks the transfer up instead of losing a packet to it.
++const PENDING_IN: &str = "__bhwiPendingTransferIn";
++
+ /// A `(vendor_id, product_id)` pair for the WebUSB device picker; `None` matches any
+ /// product of the vendor.
+ pub type UsbFilter = (u16, Option<u16>);
+@@ -134,12 +141,53 @@ impl WebUsbDevice {
+         })
+     }
+ 
++    /// The IN transfer to wait on: one left in flight by a read that timed out, else a
++    /// new one.
++    fn transfer_in(&self) -> js_sys::Promise {
++        let key = JsValue::from_str(PENDING_IN);
++        let pending = js_sys::Reflect::get(&self.device, &key)
++            .ok()
++            .and_then(|value| value.dyn_into::<js_sys::Promise>().ok());
++        match pending {
++            Some(pending) => {
++                let _ = js_sys::Reflect::set(&self.device, &key, &JsValue::UNDEFINED);
++                pending
++            }
++            None => self
++                .device
++                .transfer_in(self.endpoint, PACKET_SIZE)
++                .unchecked_into(),
++        }
++    }
++
+     /// One interrupt IN transfer of up to [`PACKET_SIZE`] bytes.
+     pub async fn read(&self) -> Result<Vec<u8>, JsValue> {
+-        let result: UsbInTransferResult =
+-            JsFuture::from(self.device.transfer_in(self.endpoint, PACKET_SIZE))
+-                .await?
+-                .dyn_into()?;
++        Self::packet(JsFuture::from(self.transfer_in()).await?)
++    }
++
++    /// Like [`Self::read`], but `None` if nothing arrived within `timeout_ms`. The
++    /// transfer then stays in flight for the next read.
++    pub async fn read_timeout(&self, timeout_ms: u32) -> Result<Option<Vec<u8>>, JsValue> {
++        let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window object"))?;
++        let transfer = self.transfer_in();
++        // Resolves with `undefined`, which no transfer result is.
++        let timer = js_sys::Promise::new(&mut |resolve, _reject| {
++            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
++                &resolve,
++                timeout_ms.min(i32::MAX as u32) as i32,
++            );
++        });
++        let first = js_sys::Promise::race(&js_sys::Array::of2(&transfer, &timer));
++        let value = JsFuture::from(first).await?;
++        if value.is_undefined() {
++            js_sys::Reflect::set(&self.device, &JsValue::from_str(PENDING_IN), &transfer)?;
++            return Ok(None);
++        }
++        Self::packet(value).map(Some)
++    }
++
++    fn packet(result: JsValue) -> Result<Vec<u8>, JsValue> {
++        let result: UsbInTransferResult = result.dyn_into()?;
+         if result.status() != UsbTransferStatus::Ok {
+             return Err(JsValue::from_str(&format!(
+                 "USB IN transfer failed: {:?}",
+@@ -205,3 +253,19 @@ impl Channel for WebUsbDevice {
+         Ok(n)
+     }
+ }
++
++#[async_trait(?Send)]
++impl TimedChannel for WebUsbDevice {
++    async fn receive_timeout(
++        &mut self,
++        data: &mut [u8],
++        timeout_ms: u32,
++    ) -> Result<Option<usize>, io::Error> {
++        let Some(packet) = self.read_timeout(timeout_ms).await.map_err(io_error)? else {
++            return Ok(None);
++        };
++        let n = packet.len().min(data.len());
++        data[..n].copy_from_slice(&packet[..n]);
++        Ok(Some(n))
++    }
++}
+diff --git a/bhwi/Cargo.toml b/bhwi/Cargo.toml
+index 74903c0..503cfed 100644
+--- a/bhwi/Cargo.toml
++++ b/bhwi/Cargo.toml
+@@ -27,7 +27,11 @@ bitbox = [
+     "dep:zeroize_derive",
+ ]
+ trezor = [
++    "dep:crypto-bigint",
++    "dep:getrandom",
+     "dep:prost",
++    "dep:trezor-noise-rust-crypto",
++    "dep:trezor-thp",
+     "dep:unicode-normalization",
+     "dep:zeroize",
+     "dep:zeroize_derive",
+@@ -63,3 +67,8 @@ semver = { version = "=1.0.27", optional = true }
+ unicode-normalization = { version = "=0.1.24", optional = true }
+ zeroize = { version = "=1.8.1", optional = true }
+ zeroize_derive = { version = "=1.4.3", optional = true }
++
++# trezor: THP (Trezor Host Protocol), the encrypted transport of the Safe 7
++crypto-bigint = { version = "=0.5.5", optional = true, default-features = false }
++trezor-thp = { version = "=0.1.1", optional = true, features = ["use_std"] }
++trezor-noise-rust-crypto = { version = "=0.6.2", optional = true, default-features = false, features = ["use-x25519", "use-aes-256-gcm", "use-sha2"] }
+diff --git a/bhwi/src/trezor/mod.rs b/bhwi/src/trezor/mod.rs
+index e575daa..28f19dd 100644
+--- a/bhwi/src/trezor/mod.rs
++++ b/bhwi/src/trezor/mod.rs
+@@ -2,6 +2,7 @@ pub mod api;
+ pub mod error;
+ pub mod interpreter;
+ pub mod proto;
++pub mod thp;
+ 
+ use crate::device::DeviceId;
+ 
+diff --git a/bhwi/src/trezor/thp/cpace.rs b/bhwi/src/trezor/thp/cpace.rs
+new file mode 100644
+index 0000000..3fe4aa0
+--- /dev/null
++++ b/bhwi/src/trezor/thp/cpace.rs
+@@ -0,0 +1,292 @@
++//! CPace over X25519 with SHA-512, as THP's code-entry pairing uses it: the six digits the
++//! Trezor shows are the password, the Noise handshake hash is the channel identifier.
++//!
++//! Follows `python/src/trezorlib/thp/{cpace,curve25519}.py` and the firmware's
++//! `core/src/trezor/wire/thp/cpace.py` (trezor-firmware), and is checked against their
++//! test vectors.
++
++use bitcoin::hashes::{Hash, HashEngine, sha256, sha512};
++use crypto_bigint::{
++    Encoding, U256, impl_modulus,
++    modular::constant_mod::Residue,
++    subtle::{ConditionallySelectable, ConstantTimeEq},
++};
++
++use super::x25519;
++
++/// Domain separation identifier of CPace on Curve25519.
++const DSI: &[u8] = b"CPace255";
++/// Block size of SHA-512: the generator string is zero-padded so the password ends a block.
++const HASH_BLOCK_SIZE: usize = 128;
++/// Curve25519's Montgomery coefficient.
++const J: u64 = 486_662;
++
++impl_modulus!(
++    P25519,
++    U256,
++    "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"
++);
++type Fe = Residue<P25519, { U256::LIMBS }>;
++
++/// sqrt(-1) mod p.
++const SQRT_M1: U256 =
++    U256::from_be_hex("2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0");
++/// (p - 5) / 8.
++const P_MINUS_5_DIV_8: U256 =
++    U256::from_be_hex("0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd");
++
++#[derive(Debug, PartialEq, Eq, thiserror::Error)]
++pub enum CpaceError {
++    #[error("the pairing code must be six digits")]
++    InvalidCode,
++    #[error("the device sent an invalid pairing key")]
++    InvalidPublicKey,
++}
++
++/// decodeUCoordinate of RFC 7748: little endian, top bit ignored, reduced mod p.
++fn decode_coordinate(bytes: &[u8; 32]) -> Fe {
++    let mut bytes = *bytes;
++    bytes[31] &= 0x7f;
++    Fe::new(&U256::from_le_bytes(bytes))
++}
++
++/// `map_to_curve_elligator2_curve25519` of RFC 9380 (appendix G.2.1), returning the
++/// Montgomery u-coordinate only — what X25519 takes as a base point.
++pub fn elligator2(point: &[u8; 32]) -> [u8; 32] {
++    let j = Fe::new(&U256::from_u64(J));
++    let c3 = Fe::new(&SQRT_M1);
++
++    let u = decode_coordinate(point);
++    let mut tv1 = u * u;
++    tv1 += tv1;
++    let xd = tv1 + Fe::ONE;
++    let x1n = -j;
++    let mut tv2 = xd * xd;
++    let gxd = tv2 * xd;
++    let mut gx1 = j * tv1;
++    gx1 *= x1n;
++    gx1 += tv2;
++    gx1 *= x1n;
++    let mut tv3 = gxd * gxd;
++    tv2 = tv3 * tv3;
++    tv3 *= gxd;
++    tv3 *= gx1;
++    tv2 *= tv3;
++    let mut y11 = tv2.pow(&P_MINUS_5_DIV_8);
++    y11 *= tv3;
++    let y12 = y11 * c3;
++    tv2 = y11 * y11;
++    tv2 *= gxd;
++    let e1 = tv2.ct_eq(&gx1);
++    let y1 = Fe::conditional_select(&y12, &y11, e1);
++    let x2n = x1n * tv1;
++    tv2 = y1 * y1;
++    tv2 *= gxd;
++    let e3 = tv2.ct_eq(&gx1);
++    let xn = Fe::conditional_select(&x2n, &x1n, e3);
++    // xd = 2u² + 1 is never zero: -1/2 is not a square mod p.
++    let (xd_inv, _) = xd.invert();
++    (xn * xd_inv).retrieve().to_le_bytes()
++}
++
++fn push_len_prefixed(out: &mut Vec<u8>, data: &[u8]) {
++    // LEB128 of a length below 128 is the length itself; every field here is that short.
++    debug_assert!(data.len() < 0x80);
++    out.push(data.len() as u8);
++    out.extend_from_slice(data);
++}
++
++/// The CPace generator string: `lv(DSI) || lv(PRS) || lv(zero pad) || lv(CI) || lv(sid)`.
++fn generator_string(prs: &[u8], ci: &[u8], sid: &[u8]) -> Vec<u8> {
++    let zpad = HASH_BLOCK_SIZE.saturating_sub(1 + DSI.len() + 1 + prs.len() + 1);
++    let mut out = Vec::with_capacity(HASH_BLOCK_SIZE + ci.len() + sid.len() + 4);
++    push_len_prefixed(&mut out, DSI);
++    push_len_prefixed(&mut out, prs);
++    push_len_prefixed(&mut out, &vec![0u8; zpad]);
++    push_len_prefixed(&mut out, ci);
++    push_len_prefixed(&mut out, sid);
++    out
++}
++
++/// The base point both sides derive from the password (`prs`), the channel identifier
++/// (`ci`) and an optional session id.
++pub fn generator(prs: &[u8], ci: &[u8], sid: &[u8]) -> [u8; 32] {
++    let mut engine = sha512::Hash::engine();
++    engine.input(&generator_string(prs, ci, sid));
++    let digest = sha512::Hash::from_engine(engine).to_byte_array();
++    let mut pregenerator = [0u8; 32];
++    pregenerator.copy_from_slice(&digest[..32]);
++    elligator2(&pregenerator)
++}
++
++/// What the host sends after the user typed the code: its CPace public key and the tag
++/// proving it derived the same shared secret as the device.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct HostReply {
++    pub public_key: [u8; 32],
++    pub tag: [u8; 32],
++}
++
++/// The host's side of the exchange. `private_key` is 32 fresh random bytes.
++pub fn host_reply(
++    code: &str,
++    handshake_hash: &[u8],
++    trezor_public_key: &[u8; 32],
++    private_key: [u8; 32],
++) -> Result<HostReply, CpaceError> {
++    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
++        return Err(CpaceError::InvalidCode);
++    }
++    let generator = generator(code.as_bytes(), handshake_hash, b"");
++    let public_key = x25519(&private_key, &generator);
++    let shared_secret = x25519(&private_key, trezor_public_key);
++    // A low-order point from the device would make the secret independent of the code.
++    if shared_secret == [0u8; 32] {
++        return Err(CpaceError::InvalidPublicKey);
++    }
++    Ok(HostReply {
++        public_key,
++        tag: sha256::Hash::hash(&shared_secret).to_byte_array(),
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn hex32(s: &str) -> [u8; 32] {
++        let mut out = [0u8; 32];
++        for (i, byte) in out.iter_mut().enumerate() {
++            *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
++        }
++        out
++    }
++
++    fn unhex(s: &str) -> Vec<u8> {
++        (0..s.len() / 2)
++            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
++            .collect()
++    }
++
++    // python/tests/test_cpace.py (trezor-firmware): the draft's G_X25519 generator vector.
++    const PRS: &[u8] = b"Password";
++    const CI: &[u8] = b"oc\x0bB_responder\x0bA_initiator";
++    const SID: &str = "7e4b4791d6a8ef019b936c79fb7f2c57";
++    const GENERATOR: &str = "64e8099e3ea682cfdc5cb665c057ebb514d06bf23ebc9f743b51b82242327074";
++
++    #[test]
++    fn generator_string_matches_the_reference_vector() {
++        let expected = unhex(concat!(
++            "0843506163653235350850617373776f72646d000000000000000000",
++            "00000000000000000000000000000000000000000000000000000000",
++            "00000000000000000000000000000000000000000000000000000000",
++            "00000000000000000000000000000000000000000000000000000000",
++            "000000000000000000000000000000001a6f630b425f726573706f6e",
++            "6465720b415f696e69746961746f72107e4b4791d6a8ef019b936c79",
++            "fb7f2c57",
++        ));
++        assert_eq!(generator_string(PRS, CI, &unhex(SID)), expected);
++    }
++
++    #[test]
++    fn generator_matches_the_reference_vector() {
++        assert_eq!(generator(PRS, CI, &unhex(SID)), hex32(GENERATOR));
++    }
++
++    /// The firmware hashes fixed prefix and padding around the code (`cpace.py`): the
++    /// generic generator string must come out byte-identical for a six-digit code.
++    #[test]
++    fn generator_string_equals_the_firmware_layout_for_a_pairing_code() {
++        let handshake_hash = [0xa5u8; 32];
++        let mut firmware = b"\x08\x43\x50\x61\x63\x65\x32\x35\x35\x06".to_vec();
++        firmware.extend_from_slice(b"012345");
++        firmware.push(0x6f);
++        firmware.extend_from_slice(&[0u8; 111]);
++        firmware.push(0x20);
++        firmware.extend_from_slice(&handshake_hash);
++        firmware.push(0x00);
++        assert_eq!(generator_string(b"012345", &handshake_hash, b""), firmware);
++    }
++
++    /// Both sides derive the same secret from the same code, and different ones otherwise.
++    #[test]
++    fn exchange_agrees_only_on_the_same_code() {
++        let handshake_hash = [7u8; 32];
++        let trezor_private = [0x11u8; 32];
++        let host_private = [0x22u8; 32];
++        let trezor_public = x25519(&trezor_private, &generator(b"123456", &handshake_hash, b""));
++
++        let reply = host_reply("123456", &handshake_hash, &trezor_public, host_private).unwrap();
++        let trezor_secret = x25519(&trezor_private, &reply.public_key);
++        assert_eq!(
++            reply.tag,
++            sha256::Hash::hash(&trezor_secret).to_byte_array(),
++            "the device accepts the tag of the right code"
++        );
++
++        let wrong = host_reply("123457", &handshake_hash, &trezor_public, host_private).unwrap();
++        let trezor_secret = x25519(&trezor_private, &wrong.public_key);
++        assert_ne!(
++            wrong.tag,
++            sha256::Hash::hash(&trezor_secret).to_byte_array()
++        );
++    }
++
++    #[test]
++    fn code_must_be_six_digits() {
++        let key = [9u8; 32];
++        for code in ["", "12345", "1234567", "12345a", "１２３４５６"] {
++            assert_eq!(
++                host_reply(code, &[0u8; 32], &key, [1u8; 32]),
++                Err(CpaceError::InvalidCode),
++                "{code:?}"
++            );
++        }
++    }
++
++    // core/tests/test_trezor.wire.thp.cpace.py: the draft's low-order points, and the
++    // points that are only valid because X25519 ignores the top bit of the coordinate.
++    const SCALAR: &str = "af46e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449aff";
++
++    #[test]
++    fn low_order_device_keys_are_refused() {
++        for point in [
++            "0000000000000000000000000000000000000000000000000000000000000000",
++            "0100000000000000000000000000000000000000000000000000000000000000",
++            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
++            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
++            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
++            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
++            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
++            "0000000000000000000000000000000000000000000000000000000000000080",
++            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880",
++            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7",
++        ] {
++            assert_eq!(
++                host_reply("000000", &[0u8; 32], &hex32(point), hex32(SCALAR)),
++                Err(CpaceError::InvalidPublicKey),
++                "{point}"
++            );
++        }
++    }
++
++    #[test]
++    fn x25519_ignores_the_top_coordinate_bit() {
++        for (point, expected) in [
++            (
++                "daffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
++                "d8e2c776bbacd510d09fd9278b7edcd25fc5ae9adfba3b6e040e8d3b71b21806",
++            ),
++            (
++                "dbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
++                "c85c655ebe8be44ba9c0ffde69f2fe10194458d137f09bbff725ce58803cdb38",
++            ),
++            (
++                "cdeb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880",
++                "e062dcd5376d58297be2618c7498f55baa07d7e03184e8aada20bca28888bf7a",
++            ),
++        ] {
++            assert_eq!(x25519(&hex32(SCALAR), &hex32(point)), hex32(expected));
++        }
++    }
++}
+diff --git a/bhwi/src/trezor/thp/mod.rs b/bhwi/src/trezor/thp/mod.rs
+new file mode 100644
+index 0000000..55628eb
+--- /dev/null
++++ b/bhwi/src/trezor/thp/mod.rs
+@@ -0,0 +1,456 @@
++//! Trezor Host Protocol (THP): the encrypted, paired transport that replaces the plain
++//! "codec v1" framing on the Trezor Safe 7 (internal model T3W1). A THP device answers any
++//! v1 message with `Failure_InvalidProtocol`.
++//!
++//! Packets, checksums, the alternating-bit acknowledgements and the Noise XX handshake are
++//! Trezor's own `trezor-thp` crate — the code the firmware itself runs. This module holds
++//! what that crate leaves to the application and needs no I/O: the cryptography backend,
++//! the protobuf messages of the pairing, credential and session phases, CPace for the
++//! code-entry pairing, and the host's pairing credentials. The driver that moves packets
++//! is `bhwi_async::transport::trezor::thp`.
++//!
++//! Specification: <https://docs.trezor.io/trezor-firmware/common/thp/specification.html>.
++
++pub mod cpace;
++pub mod proto;
++
++pub use trezor_thp;
++
++use std::cell::Cell;
++use std::rc::Rc;
++
++use bitcoin::hashes::{Hash, HashEngine, sha256};
++use trezor_thp::channel::{Backend, DH, MAX_CREDENTIAL_LEN, PRIVKEY_LEN, U8Array};
++use trezor_thp::credential::{CredentialStore, FoundCredential};
++
++use crate::trezor::api::{self, MessageType};
++use crate::trezor::error::TrezorError;
++use crate::trezor::proto::{common as pb, management as mgmt};
++
++/// `Failure_InvalidProtocol`: what a THP device answers to a codec v1 message.
++pub const FAILURE_INVALID_PROTOCOL: i32 = 17;
++/// The device shows host and app name on its screen; it stores at most this many bytes.
++pub const MAX_NAME_LEN: usize = 32;
++/// Session 0 exists without a seed: features and settings, no keys.
++pub const MANAGEMENT_SESSION: u8 = 0;
++
++/// X25519, AES-256-GCM and SHA-256 from RustCrypto, as `Noise_XX_25519_AESGCM_SHA256` needs.
++pub struct RustCrypto;
++
++impl Backend for RustCrypto {
++    type DH = trezor_noise_rust_crypto::X25519;
++    type Cipher = trezor_noise_rust_crypto::Aes256Gcm;
++    type Hash = trezor_noise_rust_crypto::Sha256;
++
++    fn random_bytes(dest: &mut [u8]) {
++        getrandom::getrandom(dest).expect("the system random number generator is available");
++    }
++}
++
++type X25519 = <RustCrypto as Backend>::DH;
++
++pub fn random_bytes<const N: usize>() -> [u8; N] {
++    let mut out = [0u8; N];
++    RustCrypto::random_bytes(&mut out);
++    out
++}
++
++/// X25519 of RFC 7748 on an arbitrary point (the scalar is clamped, the top coordinate bit
++/// ignored).
++pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
++    let key = <<X25519 as DH>::Key as U8Array>::from_slice(scalar);
++    let shared = X25519::dh(&key, point).expect("X25519 has no failing inputs");
++    let mut out = [0u8; 32];
++    out.copy_from_slice(shared.as_slice());
++    out
++}
++
++pub fn x25519_public_key(scalar: &[u8; 32]) -> [u8; 32] {
++    X25519::pubkey(&<<X25519 as DH>::Key as U8Array>::from_slice(scalar))
++}
++
++/// The device never shows its static key in the handshake: it sends
++/// `X25519(SHA-256(static || ephemeral), static)`, which only a host that already knows the
++/// static key can recognise.
++pub fn masked_static_pubkey(trezor_static: &[u8; 32], trezor_ephemeral: &[u8; 32]) -> [u8; 32] {
++    let mut engine = sha256::Hash::engine();
++    engine.input(trezor_static);
++    engine.input(trezor_ephemeral);
++    let mask = sha256::Hash::from_engine(engine).to_byte_array();
++    x25519(&mask, trezor_static)
++}
++
++/// What a completed pairing leaves with the host: presenting `credential` in a handshake
++/// made with `host_static_privkey` skips the pairing code next time. No autoconnect is
++/// requested: the device asks its user to confirm the connection, unless it still holds an
++/// earlier channel of the same host key.
++#[derive(Clone, PartialEq, Eq, zeroize::Zeroize, zeroize_derive::ZeroizeOnDrop)]
++pub struct ThpCredential {
++    pub trezor_static_pubkey: [u8; 32],
++    pub host_static_privkey: [u8; 32],
++    /// Opaque to the host: the device authenticates it with a key of its own.
++    pub credential: Vec<u8>,
++}
++
++impl core::fmt::Debug for ThpCredential {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        f.write_str("ThpCredential(<redacted>)")
++    }
++}
++
++impl ThpCredential {
++    /// Whether this credential is for the device behind the keys of a handshake.
++    pub fn is_for(&self, trezor_ephemeral: &[u8; 32], trezor_masked_static: &[u8; 32]) -> bool {
++        masked_static_pubkey(&self.trezor_static_pubkey, trezor_ephemeral) == *trezor_masked_static
++    }
++}
++
++/// The device's keys as seen in the last handshake, kept to check the static key it later
++/// names in `ThpCredentialResponse` against the one it actually used.
++#[derive(Default)]
++pub struct HandshakeTrace {
++    keys: Cell<Option<([u8; 32], [u8; 32])>>,
++}
++
++impl HandshakeTrace {
++    /// `(ephemeral, masked static)` public keys of the device.
++    pub fn device_keys(&self) -> Option<([u8; 32], [u8; 32])> {
++        self.keys.get()
++    }
++}
++
++/// The host's credentials, as `trezor-thp` consults them in the middle of the handshake.
++pub struct CredentialBook {
++    credentials: Vec<ThpCredential>,
++    trace: Rc<HandshakeTrace>,
++}
++
++impl CredentialBook {
++    pub fn new(credentials: Vec<ThpCredential>, trace: Rc<HandshakeTrace>) -> Self {
++        Self { credentials, trace }
++    }
++}
++
++impl CredentialStore for CredentialBook {
++    fn lookup<'a>(
++        &self,
++        ephemeral_pubkey: &[u8],
++        masked_static_pubkey: &[u8],
++        dest: &'a mut [u8],
++    ) -> Option<FoundCredential<'a>> {
++        let ephemeral: [u8; 32] = ephemeral_pubkey.try_into().ok()?;
++        let masked: [u8; 32] = masked_static_pubkey.try_into().ok()?;
++        self.trace.keys.set(Some((ephemeral, masked)));
++
++        let found = self
++            .credentials
++            .iter()
++            .find(|credential| credential.is_for(&ephemeral, &masked))?;
++        // trezor-thp sends these bytes as the handshake payload as they are.
++        let payload = encode(&proto::ThpHandshakeCompletionReqNoisePayload {
++            host_pairing_credential: Some(found.credential.clone()),
++        });
++        if payload.len() > MAX_CREDENTIAL_LEN || dest.len() < PRIVKEY_LEN + payload.len() {
++            // Too long to present: connect unpaired and pair again.
++            return None;
++        }
++        let (key, rest) = dest.split_at_mut(PRIVKEY_LEN);
++        key.copy_from_slice(&found.host_static_privkey);
++        rest[..payload.len()].copy_from_slice(&payload);
++        let key: &'a [u8] = key;
++        let rest: &'a [u8] = rest;
++        Some(FoundCredential {
++            local_static_privkey: key.try_into().ok()?,
++            auth_credential: &rest[..payload.len()],
++        })
++    }
++}
++
++/// The six digits the device displays in code-entry pairing:
++/// `SHA-256(method || handshake hash || secret || challenge) mod 1 000 000`. The host
++/// recomputes them once the device reveals `secret`, which it committed to before the
++/// host chose `challenge`.
++pub fn code_entry_code(handshake_hash: &[u8], secret: &[u8], challenge: &[u8]) -> String {
++    let mut engine = sha256::Hash::engine();
++    engine.input(&[proto::PAIRING_METHOD_CODE_ENTRY as u8]);
++    engine.input(handshake_hash);
++    engine.input(secret);
++    engine.input(challenge);
++    let digest = sha256::Hash::from_engine(engine).to_byte_array();
++    let code = digest
++        .iter()
++        .fold(0u64, |acc, byte| (acc * 256 + u64::from(*byte)) % 1_000_000);
++    format!("{code:06}")
++}
++
++pub fn commitment_matches(commitment: &[u8], secret: &[u8]) -> bool {
++    sha256::Hash::hash(secret).to_byte_array().as_slice() == commitment
++}
++
++pub fn encode<M: prost::Message>(message: &M) -> Vec<u8> {
++    message.encode_to_vec()
++}
++
++pub fn decode<M: prost::Message + Default>(payload: &[u8]) -> Result<M, TrezorError> {
++    api::decode(payload)
++}
++
++/// Code and text of a `Failure` message.
++pub fn failure(payload: &[u8]) -> Result<(i32, String), TrezorError> {
++    let failure: pb::Failure = api::decode(payload)?;
++    Ok((
++        failure.code.unwrap_or(0),
++        failure.message.unwrap_or_default(),
++    ))
++}
++
++/// Whether a codec v1 reply is the device saying it does not speak codec v1.
++pub fn is_invalid_protocol(v1_frame: &[u8]) -> bool {
++    api::parse_frame(v1_frame).is_ok_and(|(msg_type, payload)| {
++        msg_type == MessageType::Failure as u16
++            && failure(&payload).is_ok_and(|(code, _)| code == FAILURE_INVALID_PROTOCOL)
++    })
++}
++
++/// What the driver needs from `Features` to open a session.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct SessionFacts {
++    /// A device without a seed has no session to open.
++    pub initialized: bool,
++    pub passphrase_protection: bool,
++    pub on_device_passphrase_entry: bool,
++}
++
++pub fn session_facts(features_payload: &[u8]) -> Result<SessionFacts, TrezorError> {
++    let features: mgmt::Features = api::decode(features_payload)?;
++    Ok(SessionFacts {
++        initialized: features.initialized.unwrap_or(false),
++        passphrase_protection: features.passphrase_protection.unwrap_or(false),
++        on_device_passphrase_entry: features
++            .capabilities
++            .contains(&(mgmt::features::Capability::PassphraseEntry as i32)),
++    })
++}
++
++/// The session request for a device in the state `facts` describes. THP has no
++/// `PassphraseRequest`: the passphrase belongs to the session and is chosen here. With
++/// hidden-wallet protection on, the user types it on the device (empty = the standard
++/// wallet); with it off the device must not ask at all.
++pub fn create_session_request(facts: SessionFacts) -> proto::ThpCreateNewSession {
++    if facts.passphrase_protection && facts.on_device_passphrase_entry {
++        proto::ThpCreateNewSession {
++            passphrase: None,
++            on_device: Some(true),
++            derive_cardano: None,
++        }
++    } else {
++        proto::ThpCreateNewSession {
++            passphrase: Some(String::new()),
++            on_device: None,
++            derive_cardano: None,
++        }
++    }
++}
++
++/// Cut a name to what the device keeps, on a character boundary.
++pub fn display_name(name: &str) -> String {
++    let mut end = name.len().min(MAX_NAME_LEN);
++    while !name.is_char_boundary(end) {
++        end -= 1;
++    }
++    name[..end].to_string()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn credential(trezor_static_private: u8, host_private: u8) -> ThpCredential {
++        ThpCredential {
++            trezor_static_pubkey: x25519_public_key(&[trezor_static_private; 32]),
++            host_static_privkey: [host_private; 32],
++            credential: vec![0xc0, 0xde, host_private],
++        }
++    }
++
++    /// RFC 7748 §6.1: Alice's and Bob's key pairs and their shared secret.
++    #[test]
++    fn x25519_matches_rfc_7748() {
++        let hex = |s: &str| -> [u8; 32] {
++            let mut out = [0u8; 32];
++            for (i, byte) in out.iter_mut().enumerate() {
++                *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
++            }
++            out
++        };
++        let alice = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
++        let alice_public = hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
++        let bob = hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
++        let bob_public = hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
++        let shared = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
++        assert_eq!(x25519_public_key(&alice), alice_public);
++        assert_eq!(x25519_public_key(&bob), bob_public);
++        assert_eq!(x25519(&alice, &bob_public), shared);
++        assert_eq!(x25519(&bob, &alice_public), shared);
++    }
++
++    #[test]
++    fn a_credential_recognises_its_device_behind_any_ephemeral_key() {
++        let ours = credential(1, 10);
++        let other = credential(2, 20);
++        for ephemeral_private in [3u8, 4, 5] {
++            let ephemeral = x25519_public_key(&[ephemeral_private; 32]);
++            let masked = masked_static_pubkey(&ours.trezor_static_pubkey, &ephemeral);
++            assert_ne!(
++                masked, ours.trezor_static_pubkey,
++                "the static key stays hidden"
++            );
++            assert!(ours.is_for(&ephemeral, &masked));
++            assert!(!other.is_for(&ephemeral, &masked));
++        }
++    }
++
++    #[test]
++    fn the_book_presents_the_matching_credential_and_records_the_device_keys() {
++        let trace = Rc::new(HandshakeTrace::default());
++        let book = CredentialBook::new(vec![credential(2, 20), credential(1, 10)], trace.clone());
++        let ephemeral = x25519_public_key(&[7u8; 32]);
++        let masked = masked_static_pubkey(&x25519_public_key(&[1u8; 32]), &ephemeral);
++
++        let mut dest = [0u8; PRIVKEY_LEN + MAX_CREDENTIAL_LEN];
++        let found = book
++            .lookup(&ephemeral, &masked, &mut dest)
++            .expect("known device");
++        assert_eq!(found.local_static_privkey, &[10u8; 32]);
++        let payload: proto::ThpHandshakeCompletionReqNoisePayload =
++            decode(found.auth_credential).unwrap();
++        assert_eq!(payload.host_pairing_credential, Some(vec![0xc0, 0xde, 10]));
++        assert_eq!(trace.device_keys(), Some((ephemeral, masked)));
++    }
++
++    #[test]
++    fn the_book_finds_nothing_for_an_unknown_device_but_still_records_its_keys() {
++        let trace = Rc::new(HandshakeTrace::default());
++        let book = CredentialBook::new(vec![credential(1, 10)], trace.clone());
++        let ephemeral = x25519_public_key(&[7u8; 32]);
++        let masked = masked_static_pubkey(&x25519_public_key(&[9u8; 32]), &ephemeral);
++        let mut dest = [0u8; PRIVKEY_LEN + MAX_CREDENTIAL_LEN];
++        assert!(book.lookup(&ephemeral, &masked, &mut dest).is_none());
++        assert_eq!(trace.device_keys(), Some((ephemeral, masked)));
++    }
++
++    #[test]
++    fn an_oversized_credential_is_not_presented() {
++        let mut big = credential(1, 10);
++        big.credential = vec![0u8; MAX_CREDENTIAL_LEN];
++        let book = CredentialBook::new(vec![big], Rc::new(HandshakeTrace::default()));
++        let ephemeral = x25519_public_key(&[7u8; 32]);
++        let masked = masked_static_pubkey(&x25519_public_key(&[1u8; 32]), &ephemeral);
++        let mut dest = [0u8; PRIVKEY_LEN + MAX_CREDENTIAL_LEN];
++        assert!(book.lookup(&ephemeral, &masked, &mut dest).is_none());
++    }
++
++    #[test]
++    fn pairing_code_is_six_digits_with_leading_zeros() {
++        // Search a challenge whose code starts with a zero: the padding must survive.
++        let code = (0u32..)
++            .map(|i| code_entry_code(&[1u8; 32], &[2u8; 16], &i.to_be_bytes()))
++            .find(|code| code.starts_with('0'))
++            .unwrap();
++        assert_eq!(code.len(), 6);
++        assert!(code.bytes().all(|b| b.is_ascii_digit()));
++    }
++
++    #[test]
++    fn pairing_code_depends_on_every_input() {
++        let base = code_entry_code(&[1u8; 32], &[2u8; 16], &[3u8; 16]);
++        assert_eq!(base, code_entry_code(&[1u8; 32], &[2u8; 16], &[3u8; 16]));
++        let others = [
++            code_entry_code(&[9u8; 32], &[2u8; 16], &[3u8; 16]),
++            code_entry_code(&[1u8; 32], &[9u8; 16], &[3u8; 16]),
++            code_entry_code(&[1u8; 32], &[2u8; 16], &[9u8; 16]),
++        ];
++        // Six digits can collide by chance; all three colliding would be a bug.
++        assert!(others.iter().any(|code| *code != base));
++    }
++
++    #[test]
++    fn commitment_is_the_hash_of_the_secret() {
++        let secret = [5u8; 16];
++        let commitment = sha256::Hash::hash(&secret).to_byte_array();
++        assert!(commitment_matches(&commitment, &secret));
++        assert!(!commitment_matches(&commitment, &[6u8; 16]));
++        assert!(!commitment_matches(&commitment[..31], &secret));
++    }
++
++    fn v1_failure(code: i32) -> Vec<u8> {
++        api::frame(
++            MessageType::Failure as u16,
++            &encode(&pb::Failure {
++                code: Some(code),
++                message: None,
++            }),
++        )
++    }
++
++    #[test]
++    fn only_invalid_protocol_marks_a_thp_device() {
++        assert!(is_invalid_protocol(&v1_failure(FAILURE_INVALID_PROTOCOL)));
++        assert!(!is_invalid_protocol(&v1_failure(4)));
++        assert!(!is_invalid_protocol(&api::frame(
++            MessageType::Features as u16,
++            &encode(&mgmt::Features::default())
++        )));
++        assert!(!is_invalid_protocol(b"garbage"));
++    }
++
++    fn facts(passphrase_protection: bool, on_device: bool) -> SessionFacts {
++        SessionFacts {
++            initialized: true,
++            passphrase_protection,
++            on_device_passphrase_entry: on_device,
++        }
++    }
++
++    #[test]
++    fn the_session_asks_for_the_passphrase_on_the_device_only_when_protection_is_on() {
++        let on = create_session_request(facts(true, true));
++        assert_eq!((on.on_device, on.passphrase), (Some(true), None));
++        // Protection off: the standard wallet, and no prompt on the device.
++        let off = create_session_request(facts(false, true));
++        assert_eq!((off.on_device, off.passphrase), (None, Some(String::new())));
++        let no_keyboard = create_session_request(facts(true, false));
++        assert_eq!(no_keyboard.on_device, None);
++    }
++
++    #[test]
++    fn session_facts_come_from_features() {
++        let features = mgmt::Features {
++            initialized: Some(true),
++            passphrase_protection: Some(true),
++            capabilities: vec![mgmt::features::Capability::PassphraseEntry as i32],
++            ..Default::default()
++        };
++        assert_eq!(
++            session_facts(&encode(&features)).unwrap(),
++            facts(true, true)
++        );
++        assert_eq!(
++            session_facts(&encode(&mgmt::Features::default())).unwrap(),
++            SessionFacts {
++                initialized: false,
++                passphrase_protection: false,
++                on_device_passphrase_entry: false,
++            }
++        );
++    }
++
++    #[test]
++    fn display_names_are_cut_on_a_character_boundary() {
++        assert_eq!(display_name("longship"), "longship");
++        let long = "é".repeat(20); // 40 bytes
++        let cut = display_name(&long);
++        assert_eq!(cut.len(), 32);
++        assert_eq!(cut, "é".repeat(16));
++    }
++}
+diff --git a/bhwi/src/trezor/thp/proto.rs b/bhwi/src/trezor/thp/proto.rs
+new file mode 100644
+index 0000000..9d6c30d
+--- /dev/null
++++ b/bhwi/src/trezor/thp/proto.rs
+@@ -0,0 +1,210 @@
++//! The THP messages a host exchanges with the device, after
++//! `common/protob/messages-thp.proto` (trezor-firmware). Written by hand: a dozen small
++//! messages, and the pairing credential is opaque to the host.
++#![allow(missing_docs)]
++
++use prost::Message;
++
++/// Wire types (`ThpMessageType`, and `MessageType_ThpCreateNewSession` of messages.proto).
++pub const CREATE_NEW_SESSION: u16 = 1000;
++pub const PAIRING_REQUEST: u16 = 1008;
++pub const PAIRING_REQUEST_APPROVED: u16 = 1009;
++pub const SELECT_METHOD: u16 = 1010;
++pub const PAIRING_PREPARATIONS_FINISHED: u16 = 1011;
++pub const CREDENTIAL_REQUEST: u16 = 1016;
++pub const CREDENTIAL_RESPONSE: u16 = 1017;
++pub const END_REQUEST: u16 = 1018;
++pub const END_RESPONSE: u16 = 1019;
++pub const CODE_ENTRY_COMMITMENT: u16 = 1024;
++pub const CODE_ENTRY_CHALLENGE: u16 = 1025;
++pub const CODE_ENTRY_CPACE_TREZOR: u16 = 1026;
++pub const CODE_ENTRY_CPACE_HOST_TAG: u16 = 1027;
++pub const CODE_ENTRY_SECRET: u16 = 1028;
++
++/// `ThpPairingMethod`.
++pub const PAIRING_METHOD_SKIP: i32 = 1;
++pub const PAIRING_METHOD_CODE_ENTRY: i32 = 2;
++pub const PAIRING_METHOD_QR_CODE: i32 = 3;
++pub const PAIRING_METHOD_NFC: i32 = 4;
++
++/// What the device says about itself in the channel allocation response. Its encoding is
++/// also the prologue of the Noise handshake.
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpDeviceProperties {
++    /// Internal model name, e.g. "T3W1" for the Safe 7.
++    #[prost(string, optional, tag = "1")]
++    pub internal_model: Option<String>,
++    #[prost(uint32, optional, tag = "2")]
++    pub model_variant: Option<u32>,
++    #[prost(uint32, optional, tag = "3")]
++    pub protocol_version_major: Option<u32>,
++    #[prost(uint32, optional, tag = "4")]
++    pub protocol_version_minor: Option<u32>,
++    #[prost(int32, repeated, packed = "false", tag = "5")]
++    pub pairing_methods: Vec<i32>,
++}
++
++/// Payload of the handshake completion request.
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpHandshakeCompletionReqNoisePayload {
++    #[prost(bytes = "vec", optional, tag = "1")]
++    pub host_pairing_credential: Option<Vec<u8>>,
++}
++
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpCreateNewSession {
++    #[prost(string, optional, tag = "1")]
++    pub passphrase: Option<String>,
++    /// The user enters the passphrase on the device.
++    #[prost(bool, optional, tag = "2")]
++    pub on_device: Option<bool>,
++    #[prost(bool, optional, tag = "3")]
++    pub derive_cardano: Option<bool>,
++}
++
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpPairingRequest {
++    #[prost(string, required, tag = "1")]
++    pub host_name: String,
++    #[prost(string, required, tag = "2")]
++    pub app_name: String,
++}
++
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpSelectMethod {
++    #[prost(int32, required, tag = "1")]
++    pub selected_pairing_method: i32,
++}
++
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpCodeEntryCommitment {
++    /// SHA-256 of the device's secret.
++    #[prost(bytes = "vec", required, tag = "1")]
++    pub commitment: Vec<u8>,
++}
++
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpCodeEntryChallenge {
++    #[prost(bytes = "vec", required, tag = "1")]
++    pub challenge: Vec<u8>,
++}
++
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpCodeEntryCpaceTrezor {
++    #[prost(bytes = "vec", required, tag = "1")]
++    pub cpace_trezor_public_key: Vec<u8>,
++}
++
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpCodeEntryCpaceHostTag {
++    #[prost(bytes = "vec", required, tag = "1")]
++    pub cpace_host_public_key: Vec<u8>,
++    /// SHA-256 of the shared secret.
++    #[prost(bytes = "vec", required, tag = "2")]
++    pub tag: Vec<u8>,
++}
++
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpCodeEntrySecret {
++    #[prost(bytes = "vec", required, tag = "1")]
++    pub secret: Vec<u8>,
++}
++
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpCredentialRequest {
++    /// The static key the credential is issued for.
++    #[prost(bytes = "vec", required, tag = "1")]
++    pub host_static_public_key: Vec<u8>,
++    #[prost(bool, optional, tag = "2")]
++    pub autoconnect: Option<bool>,
++    #[prost(bytes = "vec", optional, tag = "3")]
++    pub credential: Option<Vec<u8>>,
++}
++
++#[derive(Clone, PartialEq, Message)]
++pub struct ThpCredentialResponse {
++    #[prost(bytes = "vec", required, tag = "1")]
++    pub trezor_static_public_key: Vec<u8>,
++    #[prost(bytes = "vec", required, tag = "2")]
++    pub credential: Vec<u8>,
++}
++
++/// `ThpPairingRequestApproved`, `ThpPairingPreparationsFinished`, `ThpEndRequest`,
++/// `ThpEndResponse` and `ButtonAck` carry no fields.
++#[derive(Clone, PartialEq, Message)]
++pub struct Empty {}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The properties blob of trezor-thp's own tests: T2W1, variant 0, protocol 2.0,
++    /// pairing methods CodeEntry and SkipPairing.
++    #[test]
++    fn device_properties_decode() {
++        let bytes = b"\x0a\x04\x54\x32\x57\x31\x10\x00\x18\x02\x20\x00\x28\x02\x28\x01";
++        let props = ThpDeviceProperties::decode(&bytes[..]).unwrap();
++        assert_eq!(props.internal_model.as_deref(), Some("T2W1"));
++        assert_eq!(props.protocol_version_major, Some(2));
++        assert_eq!(props.protocol_version_minor, Some(0));
++        assert_eq!(
++            props.pairing_methods,
++            vec![PAIRING_METHOD_CODE_ENTRY, PAIRING_METHOD_SKIP]
++        );
++        assert_eq!(props.encode_to_vec(), bytes);
++    }
++
++    /// A device on firmware that packs the repeated enum is read the same.
++    #[test]
++    fn packed_pairing_methods_decode() {
++        let bytes = b"\x0a\x04\x54\x33\x57\x31\x18\x02\x20\x01\x2a\x01\x02";
++        let props = ThpDeviceProperties::decode(&bytes[..]).unwrap();
++        assert_eq!(props.pairing_methods, vec![PAIRING_METHOD_CODE_ENTRY]);
++    }
++
++    #[test]
++    fn requests_encode_as_proto2() {
++        assert_eq!(
++            ThpPairingRequest {
++                host_name: "Brave".into(),
++                app_name: "longship".into(),
++            }
++            .encode_to_vec(),
++            b"\x0a\x05Brave\x12\x08longship"
++        );
++        assert_eq!(
++            ThpSelectMethod {
++                selected_pairing_method: PAIRING_METHOD_CODE_ENTRY,
++            }
++            .encode_to_vec(),
++            b"\x08\x02"
++        );
++        assert_eq!(
++            ThpCreateNewSession {
++                passphrase: None,
++                on_device: Some(true),
++                derive_cardano: None,
++            }
++            .encode_to_vec(),
++            b"\x10\x01"
++        );
++        // The standard wallet is an explicit empty passphrase, not an absent one.
++        assert_eq!(
++            ThpCreateNewSession {
++                passphrase: Some(String::new()),
++                on_device: None,
++                derive_cardano: None,
++            }
++            .encode_to_vec(),
++            b"\x0a\x00"
++        );
++        assert!(Empty {}.encode_to_vec().is_empty());
++        assert!(
++            ThpHandshakeCompletionReqNoisePayload {
++                host_pairing_credential: None,
++            }
++            .encode_to_vec()
++            .is_empty()
++        );
++    }
++}
+-- 
+2.55.0
+

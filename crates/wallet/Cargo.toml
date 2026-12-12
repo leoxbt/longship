@@ -1,0 +1,21 @@
+[package]
+name = "wallet"
+description = "Watch-only BDK wallet service: descriptor import, multi-script derivation, UTXO listing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bdk_wallet.workspace = true
+store.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# test-utils: synthetic chain state (checkpoints, anchored txs) for unit tests — never
+# compiled into the library itself.
+bdk_wallet = { workspace = true, features = ["test-utils"] }
+tempfile = "3"

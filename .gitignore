@@ -1,0 +1,33 @@
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock.bak
+*.pdb
+
+# Dev / local
+.env
+.env.local
+*.local
+
+# App data (never commit live wallets/plans/exports
+/vaults)
+/data
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+/exports
+/vaults
+*.psbt
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.idea/
+.vscode/
+*.swp
+
+# browser test runner (npm install)
+node_modules/

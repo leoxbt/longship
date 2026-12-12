@@ -1,0 +1,14 @@
+target/
+vaults/
+data/
+.git/
+docs/
+*.md
+dev.sh
+run.sh
+scripts/
+*.db
+*.salt
+*.psbt
+*.log
+.claude/

@@ -1,0 +1,30 @@
+[package]
+name = "longship"
+description = "Private seed-to-seed Bitcoin migration tool (local server + browser UI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "longship"
+path = "src/main.rs"
+
+[dependencies]
+store.workspace = true
+server.workspace = true
+wallet.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+# Live crash-resume test (tests/live_crash_resume.rs, gated LONGSHIP_REGTEST=1): drives the
+# real binary over HTTP, signs with a test key, and inspects the vault between kills.
+reqwest = { version = "0.12", features = ["json"] }
+serde_json.workspace = true
+bdk_wallet.workspace = true
+hex.workspace = true
+rusqlite.workspace = true
