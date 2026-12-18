@@ -1669,6 +1669,62 @@ mod tests {
         assert_eq!(fresh, (None, None));
     }
 
+    /// The v16 migration path an EXISTING vault takes on open (first-box-run follow-ups
+    /// K4): the wallets imported before it have no recorded device, whatever their source
+    /// says, and everything else about them reads back as it was.
+    #[test]
+    fn v16_wallet_device_is_empty_on_every_row_of_an_existing_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v15.db");
+        {
+            let s = vault_at_version(&db, 15);
+            s.conn.execute(
+                "INSERT INTO wallets (role, descriptor, script_type, source) VALUES
+                 ('old', 'wpkh(a/<0;1>/*)', 'wpkh', 'trezor-usb'),
+                 ('old', 'tr(b/<0;1>/*)', 'tr', 'xpub'),
+                 ('new', 'wpkh(c/<0;1>/*)', 'wpkh', 'trezor-browser')",
+                [],
+            ).unwrap();
+        }
+        let s = Store::open(&db, "pw").unwrap();
+        assert_eq!(s.schema_version().unwrap(), LATEST_VERSION, "old vault migrates on open");
+        let rows: Vec<(String, String, Option<String>)> = s
+            .conn()
+            .prepare("SELECT descriptor, source, device FROM wallets ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let row = |d: &str, source: &str| (d.to_string(), source.to_string(), None);
+        assert_eq!(rows, [
+            row("wpkh(a/<0;1>/*)", "trezor-usb"),
+            row("tr(b/<0;1>/*)", "xpub"),
+            row("wpkh(c/<0;1>/*)", "trezor-browser"),
+        ]);
+    }
+
+    /// The v17 migration path an EXISTING vault takes on open (first-box-run follow-ups K3):
+    /// a plan made before it has no notes kept, and reads back as it was.
+    #[test]
+    fn v17_a_plan_of_an_existing_vault_has_no_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v16.db");
+        {
+            let s = vault_at_version(&db, 16);
+            s.conn.execute(
+                "INSERT INTO plans (dial, privacy_score, notes, status)
+                 VALUES (5, 0.5, 'One source coin per transaction.', 'approved')", [],
+            ).unwrap();
+        }
+        let s = Store::open(&db, "pw").unwrap();
+        assert_eq!(s.schema_version().unwrap(), LATEST_VERSION, "old vault migrates on open");
+        assert_eq!(s.plan_notes(1).unwrap(), None);
+        let row: (String, String) = s.conn()
+            .query_row("SELECT notes, status FROM plans WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(row, ("One source coin per transaction.".into(), "approved".into()));
+    }
+
     /// The v14 migration path an EXISTING vault takes on open (decision #14 / D74): every
     /// wallet row reads back as account 0 (the only account the pre-v14 import ever
     /// fetched), and the active-set index now keys on (role, script_type, account) — a

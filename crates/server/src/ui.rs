@@ -350,7 +350,11 @@ const SPA: &str = r##"<!DOCTYPE html>
   input,select,textarea { width:100%; background:var(--field); border:1px solid var(--edge); color:var(--ink);
          border-radius:var(--radius-chip); padding:var(--space-12); font:var(--type-small)/var(--lead-small) var(--font-mono); }
   button.btn { background:var(--accent); color:var(--on-accent); border:1px solid transparent; border-radius:var(--radius-btn); padding:var(--space-12) var(--space-20);
-         font-weight:500; cursor:pointer; margin-top:var(--space-12); }
+         font-weight:500; cursor:pointer; }
+  /* A button carries no margin of its own, so a row that centres its children centres it too.
+     The layouts below are the ones spaced by the 12 px every button used to have on top. */
+  :where(.c-actions, .done-foot-row, .done-next, #tool-results-card .ch, #plan-empty .sub, .plan-priv-more, #plan-estimate-rail, #dash-pace-foot,
+         .viz-empty, .viz-empty-copy, #resched-card, #complete-card) > button.btn { margin-top:var(--space-12); }
   button.ghost { background:transparent; border:1px solid var(--edge); color:var(--ink); }
   .row { display:flex; gap:var(--space-12); flex-wrap:wrap; }
   .row > * { flex:1; min-width:180px; }
@@ -506,7 +510,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .dash-loader { display:flex; align-items:center; justify-content:center; min-height:320px; padding:var(--space-24) 0; overflow:hidden; }
   .dash-loader > .ls-loader { width:100%; max-width:100%; min-width:0; }
   .ls-loader-words { font-family:var(--font-mono); font-size:12px; line-height:16px; color:var(--stone); text-align:center; }
-  #connect-apply[data-state="testing"] #connect-status-wrap > i { display:none; }
+  #connect-status-wrap:has(> .ls-wait) > i { display:none; }
   #phone-coins-sub:has(> .ls-wait), #track-sub:has(> .ls-wait), #activity-status:has(> .ls-wait) { display:inline-flex; align-items:center; gap:8px; }
   .pace-preview:has(> .ls-wait) { display:flex; align-items:center; gap:8px; }
   .banner.paused { background:var(--tint-failed); border:none; color:var(--failed); }
@@ -580,7 +584,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   #mig-sub:not(:empty)::before { content:"· "; color:var(--stone); }
   .vault-empty-status { font-size:12px; line-height:17px; color:var(--stone); display:inline-flex; align-items:center; gap:7px; }
   .vault-actions { display:flex; gap:6px; flex-wrap:nowrap; }
-  .vault-actions .btn { margin:0; min-height:32px; padding:0 10px; font-size:13px; border-radius:var(--radius-chip); gap:6px; }
+  .vault-actions .btn { min-height:32px; padding:0 10px; font-size:13px; border-radius:var(--radius-chip); gap:6px; }
   .vault-lock-btn { flex:1; }
   .vault-switch-btn { padding:0 9px !important; flex:none; }
   .side-nav { display:flex; flex-direction:column; gap:2px; }
@@ -816,7 +820,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   select:disabled { opacity:.6; cursor:not-allowed; }
   .field-help { color:var(--stone); font-size:12px; margin:7px 0 0; line-height:1.6; }
   .action-row { display:flex; flex-wrap:wrap; gap:10px; margin-top:20px; }
-  .action-row .btn { margin:0; }
   #dial-v { min-width:38px; text-align:center; padding:var(--space-4) var(--space-8); border:none; border-radius:var(--radius-chip); background:var(--field); color:var(--ink); font-variant-numeric:tabular-nums; }
   input[type=range] { width:100%; min-height:44px; cursor:pointer; }
   input[type=checkbox],input[type=radio] { width:17px; height:17px; margin-top:3px; }
@@ -854,7 +857,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   #modal-root { padding:16px; }
   #modal-root > .card { margin:0 !important; padding:28px; max-width:480px !important; background:var(--surface); }
   #modal-root .dialog-actions { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:10px; margin-top:24px; }
-  #modal-root .dialog-actions .btn { margin:0; flex:0 1 auto; min-width:96px; }
+  #modal-root .dialog-actions .btn { flex:0 1 auto; min-width:96px; }
   .flow-svg { display:block; width:100%; min-width:540px; height:auto; color:var(--ink); }
   .pill { line-height:1.6; vertical-align:middle; padding:3px 9px; }
   th { text-transform:none; letter-spacing:.01em; }
@@ -898,7 +901,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .directory-count:empty { display:none; }
   .directory-toolbar { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-top:16px; }
   .directory-tool { display:flex; flex-direction:column; gap:6px; min-width:0; }
-  .directory-tool .btn { margin:0; min-height:46px; }
+  .directory-tool .btn { min-height:46px; }
   .directory-tool .field-help { margin:0; }
   #directory-note { margin:16px 0 0; }
   .search-result { margin:var(--space-16) 0 0; padding:var(--space-12) var(--space-16); border:none; border-radius:var(--radius-chip); background:var(--field); font-size:var(--type-small); line-height:1.6; }
@@ -919,7 +922,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .server-details p { font-size:var(--type-label); margin:var(--space-8) 0; max-width:60ch; }
   .server-tags { display:flex; flex-wrap:wrap; gap:var(--space-4); margin:var(--space-4) 0; }
   .server-tags:empty { display:none; }
-  #directory-results .server-selected { background:var(--field); }
   #directory-results [aria-pressed=true] { background:var(--surface); outline:1.5px solid var(--ink); outline-offset:-1.5px; color:var(--ink); border:none; }
   .connect-status { margin-top:24px; padding-top:20px; border-top:1px solid var(--line); }
   .connect-status-main { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px 20px; }
@@ -950,7 +952,11 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
     #directory-results table, #directory-results tbody, #directory-results tr { display:block; }
     #directory-results tr { padding:12px; border-bottom:1px solid var(--line); }
     #directory-results tr:last-child { border-bottom:0; }
+    /* A server is a block here, so the chosen ones are highlighted as blocks, not cell by cell. */
+    #directory-results tr.server-selected { background:var(--hover); border-radius:var(--radius-chip); }
+    #directory-results tr.server-selected, #directory-results tr:has(+ .server-selected) { border-bottom-color:transparent; }
     #directory-results td { display:block; padding:0; border:0; }
+    #directory-results tbody tr td { background:none; border-radius:0; }
     #directory-results td + td { display:inline-block; vertical-align:middle; margin:10px 12px 0 0; }
     #directory-results td .field-help { display:inline; margin-left:6px; }
     #directory-results .copybtn { margin-left:0; min-height:36px; padding:6px 12px; }
@@ -969,9 +975,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .verification-note { color:var(--ink); background:var(--field); border:none; border-radius:var(--radius-chip); padding:var(--space-12) var(--space-16); font-size:var(--type-small); line-height:1.65; }
   .selection-summary .copybtn { margin:6px 0 0 8px; }
   .wallet-receipt .mono { display:block; margin:8px 0; }
-  .psbt-row { display:flex; gap:var(--space-12); align-items:center; padding:var(--space-12); border:none; background:var(--field); border-radius:var(--radius-chip); margin:var(--space-8) 0; }
-  .psbt-row input { flex:1; min-width:0; }
-  .psbt-row .copybtn { min-width:70px; }
   #dial-preview[aria-busy=true] { color:var(--stone); }
   #sign-progress:empty { display:none; }
   #batch-results:empty { display:none; }
@@ -982,7 +985,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
     .method-picker { flex-direction:column; }
     .method-choice { min-width:0; }
     .selection-summary .copybtn { margin-left:0; margin-right:6px; }
-    .psbt-row { flex-wrap:wrap; }
   }
 
 
@@ -1138,6 +1140,23 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .c-sec-h h2 { margin:0; font-family:var(--font-display); font-size:var(--type-title); font-weight:500; letter-spacing:-0.02em; }
   .c-sec-h .sub { color:var(--stone); font-size:var(--type-small); margin-left:var(--space-8); font-weight:400; }
   .c-hint { margin:var(--space-12) 0 0; color:var(--stone); font-size:var(--type-small); }
+  /* first-box-run 07: what the device will ask (before the click) and the import step list
+     (after it). In-flight lines are neutral; green is for a finished step and a final result. */
+  .note-line { color:var(--stone); font-size:var(--type-small); margin-top:var(--space-8); }
+  .hw-asks { margin:0; padding-left:20px; display:grid; gap:4px; }
+  .hw-asks + .linkbtn { margin-top:8px; }
+  .hw-steps-host { margin-top:var(--space-12); font-size:var(--type-small); }
+  .hw-steps { list-style:none; margin:0; padding:0; display:grid; gap:6px; }
+  .hw-steps li { display:grid; grid-template-columns:28px minmax(0,1fr) auto; column-gap:10px; align-items:center; color:var(--ink); }
+  .hw-step-mark { display:flex; align-items:center; justify-content:center; height:18px; color:var(--stone); }
+  .hw-steps li[data-state="done"] .hw-step-mark { color:var(--confirmed); }
+  .hw-steps li[data-state="now"] .hw-step-label { font-weight:600; }
+  .hw-steps li[data-state="failed"], .hw-steps li[data-state="failed"] .hw-step-mark, .hw-steps li[data-state="failed"] .hw-step-words { color:var(--failed); }
+  .hw-step-label { min-width:0; overflow-wrap:anywhere; }
+  .hw-step-tail { color:var(--stone); font-family:var(--font-mono); font-size:12px; white-space:nowrap; text-align:right; }
+  .hw-step-count:not(:empty) + .hw-step-time:not(:empty)::before { content:" · "; }
+  .hw-step-words, .hw-step-note { grid-column:2 / -1; color:var(--stone); overflow-wrap:anywhere; }
+  .hw-step-words:empty, .hw-step-note:empty { display:none; }
   .c-legend { display:flex; gap:var(--space-16); flex-wrap:wrap; font-size:var(--type-label); color:var(--stone); }
   .c-legend i { display:inline-block; vertical-align:-1px; margin-right:6px; }
   .c-note { padding:var(--space-12) var(--space-16); border:none; background:var(--field); border-radius:var(--radius-chip); color:var(--stone); font-size:var(--type-small); line-height:1.6; }
@@ -1259,7 +1278,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .ov-row .what b { color:var(--ink); font-weight:500; }
   .ov-row .what small { display:block; color:var(--stone); font-size:12.5px; margin-top:2px; }
   .ov-row .what .entity-ref { display:inline-flex; margin-top:4px; }
-  .ov-row .btn { margin:0; min-height:38px; padding:8px 14px; font-size:13px; border-radius:var(--radius-chip); white-space:nowrap; }
+  .ov-row .btn { min-height:38px; padding:8px 14px; font-size:13px; border-radius:var(--radius-chip); white-space:nowrap; }
   .ov-row .c-st.paused, .ov-row .c-st.scheduler, .ov-row .c-st.expired, .ov-row .c-st.stopped { color:var(--needs-you); }
   .ov-row .c-st.node { color:var(--failed); } .ov-row .c-st.plan, .ov-row .c-st.history { color:var(--stone); font-weight:400; }
   .ov-row .c-st.history-ok { color:var(--confirmed); }
@@ -1320,7 +1339,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .viz-ph-actions { display:inline-flex; align-items:center; gap:10px; flex-wrap:wrap; }
   .viz-ph-actions #viz-status { font-size:13px; line-height:19px; color:var(--stone); }
   .viz-ph-actions #viz-status.err { color:var(--failed); }
-  .viz-ph-actions #viz-refresh { margin:0; }
   #s-viz:not(.hidden) { min-height:24px; }
   #viz-body { display:flex; flex-direction:column; gap:16px; }
   .viz-progress-card .viz-prog-row { display:flex; align-items:baseline; gap:8px 14px; flex-wrap:wrap; }
@@ -1393,17 +1411,15 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   #viz-chips { display:flex; gap:6px; flex-wrap:wrap; }
   #viz-chips .pl { margin:0; }
   #viz-chips .pl.pl-warn:not(.on) { border-color:var(--needs-you); color:var(--needs-you); }
-  #viz-table { width:100%; table-layout:auto; border-collapse:separate; border-spacing:0; font-size:13px; line-height:18px; }
-  #viz-table th { padding:8px 10px; }
-  #viz-table td { padding:10px; vertical-align:middle; }
-  #viz-table th:first-child, #viz-table td:first-child { padding-left:4px; white-space:nowrap; }
+  #viz-table { width:100%; table-layout:auto; font-size:13px; line-height:18px; }
+  .viz-table th { padding:8px 10px; }
+  .viz-table td { padding:10px; vertical-align:middle; }
+  #viz-table th:first-child, #viz-table td:first-child { white-space:nowrap; }
   #viz-table th:nth-child(2), #viz-table td:nth-child(2) { width:40px; white-space:nowrap; color:var(--stone); }
   #viz-table th:nth-child(3), #viz-table td:nth-child(3) { white-space:nowrap; }
   #viz-table td:nth-child(4), #viz-table td:nth-child(5) { white-space:normal; overflow:visible; text-overflow:clip; overflow-wrap:anywhere; }
-  #viz-table th:nth-child(6), #viz-table td:nth-child(6) { white-space:nowrap; text-align:right; padding-right:4px; }
+  #viz-table th:nth-child(6), #viz-table td:nth-child(6) { white-space:nowrap; text-align:right; }
   #viz-table td:nth-child(6) .usd { display:block; margin-left:0; font-size:12px; }
-  #viz-table tbody tr:last-child td { border-bottom:0; }
-  #viz-table tr.c-row:hover td, #viz-table tr.c-row.sel td { background:var(--hover); }
   #viz-table tr.c-row:hover .c-st i, #viz-table tr.c-row.sel .c-st i { width:8px; height:8px; border-radius:50%; background:currentColor; border:0; transform:none; }
   #viz-table tr.c-row:hover .c-st.signed i, #viz-table tr.c-row.sel .c-st.signed i,
   #viz-table tr.c-row:hover .c-st.broadcasting i, #viz-table tr.c-row.sel .c-st.broadcasting i,
@@ -1431,7 +1447,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .tx-drawer-banner .note { flex-direction:column; gap:10px; }
   .tx-drawer-banner .note code { font-family:var(--font-mono); font-size:12px; color:var(--ink); word-break:break-word; }
   .tx-drawer-banner-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
-  .tx-drawer-banner-actions .btn { margin:0; }
   .tx-stopped-kv { grid-template-columns:104px minmax(0,1fr); gap:8px 14px; font-size:13px; line-height:19px; margin-top:12px; }
   .tx-stopped-kv dd { color:var(--stone); min-width:0; }
   .tx-flow-section { display:flex; flex-direction:column; gap:10px; }
@@ -1458,7 +1473,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .tx-flow-detail-head { display:flex; align-items:baseline; justify-content:space-between; gap:8px; flex-wrap:wrap; }
   .tx-flow-detail-val { font-family:var(--font-mono); font-size:12.5px; line-height:18px; word-break:break-all; color:var(--ink); user-select:all; }
   .tx-flow-detail-actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-  .tx-flow-detail-actions .btn { margin:0; text-decoration:none; }
+  .tx-flow-detail-actions .btn { text-decoration:none; }
   .tx-meta-kv { grid-template-columns:92px minmax(0,1fr); gap:8px 14px; font-size:13px; line-height:19px; }
   .tx-meta-kv dd { color:var(--ink); min-width:0; overflow-wrap:anywhere; }
   .tx-meta-kv dd.st { color:var(--stone); }
@@ -1489,7 +1504,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wza-kv details { margin-top:4px; font-size:12.5px; color:var(--stone); } .wza-kv details summary { cursor:pointer; } .wza-kv details code { color:var(--stone); font-size:12px; }
   .wza-why { display:block; color:var(--stone); font-size:12.5px; }
   .wza-addr { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:6px 0; }
-  .wza-addr .btn { margin:0; padding:4px 12px; min-height:32px; font-size:12px; border-radius:var(--radius-chip); }
+  .wza-addr .btn { padding:4px 12px; min-height:32px; font-size:12px; border-radius:var(--radius-chip); }
   .wza-more-keys { margin-top:14px; }
   /* coins found on the source: amount + confirmations, two columns */
   .wza-coins { margin-top:18px; max-width:860px; columns:2; column-gap:48px; }
@@ -1506,7 +1521,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wza-cosigner { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1fr) minmax(0,.8fr); gap:0 16px; padding:4px 0 16px; border-bottom:1px solid var(--line); }
   .wza-cosigner > * { min-width:0; }
   .wza-cosigner .wza-cos-h { grid-column:1 / -1; display:flex; justify-content:space-between; align-items:baseline; margin-top:16px; }
-  .wza-cosigner .wza-cos-a { grid-column:1 / -1; margin-top:12px; } .wza-cosigner .wza-cos-a .btn { margin:0; }
+  .wza-cosigner .wza-cos-a { grid-column:1 / -1; margin-top:12px; }
   /* coins: the selection, the chart, the list */
   .wza-mode { max-width:560px; margin:18px 0 0; } .wza-mode .method-choice { min-width:0; }
   #utxo-sel-bar { margin-top:8px; }
@@ -1514,6 +1529,12 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wza-lg-sel { width:16px; height:8px; border-radius:2px; background:var(--bar-sel); }
   .wza-lg-off { width:16px; height:8px; border-radius:2px; background:var(--surface); border:1px dashed var(--line); box-sizing:border-box; }
   .wza-lg-flag { width:8px; height:8px; border-radius:50%; background:var(--needs-you); }
+  /* The coin chart is drawn in screen pixels too: the amount sits in the left padding, share,
+     confirmations and the reuse mark in the right padding, and the bars take what is left.
+     Under 1280 px the reuse mark is the dot alone (the tooltip says the rest). It needs 400 px;
+     a narrower column (a phone) scrolls. */
+  .wza-pad { min-width:400px; box-sizing:border-box; padding:0 312px 0 100px; } .wza-chart { min-width:0; overflow:visible; }
+  @media (max-width:1279px){ .wza-pad { padding-right:146px; } .wza-chart .flag { display:none; } }
   .wza-chart .amt { fill:var(--ink); font-size:12px; }
   .wza-chart .cbar { fill:var(--bar-sel); transition:width .6s ease, fill .25s ease, stroke .25s ease; }
   .wza-chart .conf { fill:var(--stone); font-size:11px; } .wza-chart .share { fill:var(--stone); font-size:11px; } .wza-chart .flag { fill:var(--needs-you); font-size:11px; }
@@ -1533,9 +1554,17 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wza-copy { background:none; border:0; padding:0 3px; color:var(--stone); font:inherit; font-size:11px; cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }
   .wza-copy:hover { color:var(--ink); } a.wza-copy { display:inline; }
   .wza-more { margin-top:14px; align-items:center; gap:14px; } .wza-more .btn { margin:0; } .wza-more .c-hint { margin:0; }
-  .wza-filters { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:0 16px; } .wza-filters > * { min-width:0; }
+  .wza-filters { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0 16px; } .wza-filters > * { min-width:0; }
   #coin-chips .c-chip small { margin-left:5px; }
   #wz-4 .c-sec-h .c-chips { margin-left:auto; }
+  /* The size filter above the coin list and the line saying what it found (first-box-run 14).
+     Both rows wrap, so they line up on the text's baseline and not on a row's centre. */
+  .coin-size, .coin-match { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px 10px; margin:0 0 10px; font-size:13px; }
+  .coin-size label { margin:0; color:var(--stone); }
+  #coin-size input.in { flex:1 1 84px; width:84px; max-width:124px; margin:0; min-height:32px; padding:0 10px; }
+  .touch #coin-size input.in { min-height:44px; }
+  @media (max-width:1023px) { #coin-size input.in { min-height:44px; } }
+  #coin-match-say { flex:0 0 100%; }
   @media (prefers-reduced-motion:reduce){ .wza-chart .cbar { transition:none; } .wza-chart .flagdot { animation:none; } }
   @media(max-width:720px){
     .wza-fields, .wza-cosigner { grid-template-columns:1fr; } .wza-coins { columns:1; } .wza-filters { grid-template-columns:1fr 1fr; }
@@ -1582,7 +1611,14 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wb-choice input { margin-top:4px; } .wb-choice b { display:block; font-weight:500; font-size:13.5px; } .wb-choice small { display:block; color:var(--stone); font-size:12px; line-height:1.5; margin-top:2px; }
   .wb-kv { margin-top:18px; max-width:860px; } .wb-kv dd { color:var(--stone); line-height:1.65; } .wb-kv dd b { color:var(--ink); font-weight:500; }
   /* the trade-off chart: three quiet panels, one job each; the marker eases to the chosen pace */
-  .wb-trade { min-width:760px; } .wb-trade .ttl { font-family:inherit; font-size:13px; fill:var(--ink); font-weight:500; } .wb-trade .ax { fill:var(--stone); font-size:11px; }
+  /* Each panel is its own SVG drawn in screen pixels (no viewBox), so the text keeps its size at
+     every width; positions along the pace axis are percentages of the plot. The panel's padding
+     is the room for the axis labels, which the SVG draws outside its own box. */
+  #dial-chart { overflow-x:visible; }
+  .wb-trade { display:grid; grid-template-columns:repeat(auto-fit,minmax(204px,1fr)); gap:14px 16px; }
+  .wb-panel { min-width:0; padding:0 18px 0 64px; } .wb-plot { display:block; width:100%; height:236px; overflow:visible; }
+  .wb-trade text { font-family:var(--font-mono); font-variant-numeric:tabular-nums; } .wb-trade .ln { vector-effect:non-scaling-stroke; }
+  .wb-trade .ttl { font-family:inherit; font-size:13px; fill:var(--ink); font-weight:500; } .wb-trade .ax { fill:var(--stone); font-size:11px; }
   .wb-trade .ln { fill:none; stroke:var(--stone); stroke-width:1.5; stroke-linejoin:round; } .wb-trade .pt { fill:var(--stone); }
   .wb-trade .ln.off { stroke:var(--line); } .wb-trade .grid { stroke:var(--line); } .wb-trade .band { fill:var(--stone); opacity:.16; }
   .wb-trade .chosen { stroke:var(--ink); stroke-dasharray:3 4; } .wb-trade .cpt { fill:var(--ink); stroke:var(--ground); stroke-width:2; } .wb-trade .cl { fill:var(--ink); font-size:12px; font-weight:400; }
@@ -1607,12 +1643,12 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wb-tx-h { display:flex; justify-content:space-between; align-items:baseline; gap:10px 16px; flex-wrap:wrap; } .wb-tx-h b { font-size:15px; font-weight:500; }
   .wb-verify { margin:8px 0 14px; color:var(--stone); font-size:13px; line-height:1.65; } .wb-verify b { color:var(--ink); font-weight:500; }
   .wb-tot { display:flex; gap:12px 28px; flex-wrap:wrap; margin-top:14px; padding-top:12px; border-top:1px solid var(--line); font-size:13px; color:var(--stone); } .wb-tot b { color:var(--ink); font-weight:500; } .wb-tot .fee b { color:var(--needs-you); }
-  .c-table tr.cur td { color:var(--ink); } .c-table tr.cur td:first-child { box-shadow:inset 3px 0 0 var(--needs-you); padding-left:12px; }
+  .c-table tr.cur td { color:var(--ink); }
   .c-table .wb-row-actions { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin-top:12px; } .c-table .wb-row-actions .btn { margin:0; }
   /* Decision #20: a multisig transaction's signatures so far, and the next step. */
   .sw-coord { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:0 0 14px; color:var(--stone); font-size:13px; line-height:1.6; }
-  .sig-badge { white-space:nowrap; } .psbt-row .sig-badge { flex:none; }
-  .wb-psbts .psbt-row { padding:8px 0; border:0; border-top:1px solid var(--line); border-radius:0; margin:0; } .wb-psbts .psbt-row:first-child { border-top:0; }
+  .sig-badge { white-space:nowrap; }
+  .sign-table .sign-ms { display:block; margin:4px 0 0 16px; }
   .wb-ext-actions { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin-top:14px; } .wb-ext-actions .btn { margin:0; }
   /* start & track */
   .wb-tracking { display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:18px 48px; margin-top:26px; }
@@ -1673,7 +1709,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .connect-table .server-details summary { color:var(--stone); }
   .connect-table .server-details code { display:block; margin:6px 0; font-size:12px; overflow-wrap:anywhere; }
   .connect-table .server-details p { margin:4px 0; font-size:12px; color:var(--stone); }
-  .connect-table tr.server-selected td { background:var(--field); }
   .connect-table .field-help { margin:4px 0 0; }
   .connect-status { margin-top:36px; padding-top:20px; }
   .connect-status[data-state] #connect-status-title::before { content:none; }
@@ -1694,7 +1729,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .connect-why { margin-top:28px; }
   /* ---- Activity (Redesign Ticket 11: pill-filtered ledger, instant summary, unclipped sends) ---- */
   .activity-ph-actions { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
-  .activity-ph-actions .btn { margin:0; display:inline-flex; align-items:center; justify-content:center; gap:6px; }
+  .activity-ph-actions .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; }
   #s-activity { display:flex; flex-direction:column; gap:16px; }
   #s-activity > .card { margin-bottom:0; }
   .activity-summary-row { display:flex; align-items:baseline; flex-wrap:wrap; gap:10px 22px; }
@@ -1747,7 +1782,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   #s-activity .term-line.lvl-warn .term-why { color:var(--needs-you); }
   #s-activity .term-detail { margin:0; font:12.5px/19px var(--font-mono); white-space:pre-wrap; overflow-wrap:anywhere; color:var(--ink); }
   #s-activity .term-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px 10px; margin:2px 0 0; font-size:12px; color:var(--stone); }
-  #s-activity .term-meta .btn { margin:0; display:inline-flex; align-items:center; justify-content:center; gap:6px; white-space:nowrap; }
+  #s-activity .term-meta .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; white-space:nowrap; }
   #s-activity .term-status { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px 16px; padding:12px 0 0; margin-top:8px; border-top:1px solid var(--line); background:transparent; font-family:var(--font-mono); font-size:12px; color:var(--stone); }
   .activity-panel { margin-top:4px; }
   .activity-panel .c-lead { margin:0 0 8px; font-size:13.5px; color:var(--stone); }
@@ -1780,7 +1815,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .tool-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 14px; }
   .tool-fields > * { min-width:0; }
   .tool-card-foot { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; padding-top:14px; margin-top:auto; border-top:1px solid var(--line); }
-  .tool-card-foot .btn { margin:0; }
   #s-tools details.why { margin:10px 0 14px; }
   #tool-msg:empty, #tool-tz-msg:empty { display:none; }
   #tool-results-card { margin:0; padding:20px; }
@@ -1824,7 +1858,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .help-toc-settings { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); font-size:12px; line-height:1.6; color:var(--stone); }
   .help-toc-settings button { display:block; margin-top:4px; padding:2px 0; font-size:12.5px; }
   .help-settings-banner { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:16px; padding:12px 16px; border-radius:var(--radius-btn); background:var(--surface); border:1px solid var(--border); font-size:13px; color:var(--stone); }
-  .help-settings-banner button { margin:0; }
   .help-article p, .help-article li { max-width:65ch; font-size:15px; line-height:1.7; color:var(--stone); }
   .help-article p { margin:14px 0 0; }
   .help-article p b { color:var(--ink); font-weight:500; }
@@ -1902,13 +1935,13 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wg-card .vault-meta .chip { white-space:normal; border-radius:8px; padding:2px 8px; line-height:16px; max-width:100%; }
   .wg-card .vault-net { border:0; padding:0; border-radius:0; color:var(--stone); }
   .wg-card .vault-net[data-network="bitcoin"] { color:var(--needs-you); }
-  .wg-card button.btn.qt.vault-erase { margin:0; padding:0 8px; color:var(--stone); }
+  .wg-card button.btn.qt.vault-erase { padding:0 8px; color:var(--stone); }
   .wg-card button.btn.qt.vault-erase:hover:not(:disabled) { color:var(--failed); background:var(--t-bad); }
   .wg-card .vault-pause-close { margin:0 0 0 34px; flex:none; }
   .wg-card .fl { margin:0 0 4px; }
   .wg-card input.in { min-height:40px; padding:8px 12px; }
   .gate-row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:0; }
-  .gate-row .btn { width:100%; min-height:44px; margin:0; }
+  .gate-row .btn { width:100%; min-height:44px; }
   .wg-card #open-msg, .wg-card #create-msg { margin:0; }
   .wg-card #open-msg:empty, .wg-card #create-msg:empty { display:none; }
   .wg-help-lines { display:flex; flex-direction:column; gap:4px; }
@@ -2040,11 +2073,38 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .sg button:hover:not(:disabled) { color:var(--ink); }
   .sg button.on, .sg button[aria-pressed="true"], .sg button[aria-selected="true"] { background:var(--surface2); color:var(--ink); box-shadow:inset 0 0 0 1px var(--edge); }
   .side-theme-sg button { min-height:30px; padding:0 6px; font-size:12.5px; }
-  .hw-device-select { font-family:var(--font-sans); }
-  .hw-picker-row { margin:8px 0 4px; max-width:260px; }
-  .hw-verify-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:0 0 10px; }
-  .hw-verify-row .hw-device-select { width:auto; min-width:150px; flex:0 1 auto; }
-  select.in.hw-picker-sm { min-height:32px; padding:4px 10px; }
+  /* The hardware wallet picker: one radio box per device (first-box-run 06). The radio fills
+     its box, so a click, a tap and the keyboard all reach the real control. Large form: mark,
+     name, transport word; five across, three across when its own column is narrow. Compact
+     form (.sm): mark and name on one line. */
+  .hw-pick { container-type:inline-size; min-width:0; }
+  .hw-pick-row { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; }
+  @container (max-width:470px) { .hw-pick-row { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+  label.hw-box { position:relative; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; min-width:0; min-height:92px; margin:0; padding:14px 6px 12px; border:1px solid var(--border); border-radius:var(--radius-btn); background:var(--field); color:var(--stone); text-align:center; cursor:pointer; }
+  label.hw-box input[type=radio] { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:pointer; }
+  .hw-box svg { width:28px; height:28px; flex:none; color:var(--ink); }
+  .hw-box b { font:500 14px/18px var(--font-sans); color:var(--ink); }
+  .hw-box small { font:400 11.5px/14px var(--font-mono); }
+  label.hw-box:hover { border-color:var(--edge); }
+  label.hw-box:has(input:checked) { border-color:var(--ink); box-shadow:inset 0 0 0 1px var(--ink); background:var(--surface2); }
+  label.hw-box:has(input:focus-visible) { outline:2px solid var(--accent); outline-offset:2px; }
+  .hw-pick.sm { container-type:normal; }
+  .hw-pick.sm .hw-pick-row { display:flex; flex-wrap:wrap; gap:6px; }
+  .hw-pick.sm label.hw-box { flex-direction:row; min-height:36px; padding:6px 11px 6px 8px; border-radius:10px; }
+  .hw-pick.sm .hw-box svg { width:20px; height:20px; }
+  .hw-pick.sm .hw-box b { font-size:13px; }
+  @media (max-width:1023px) { .hw-pick.sm label.hw-box { min-height:44px; } }
+  @media (forced-colors:active) { label.hw-box:has(input:checked) { outline:2px solid Highlight; outline-offset:-2px; } }
+  .hw-picker-row { margin:8px 0 12px; }
+  .hw-pick-field { grid-column:1 / -1; margin:0 0 12px; }
+  .hw-verify-row { display:flex; align-items:center; gap:8px; margin:0 0 10px; }
+  .hw-verify-row .btn { min-height:36px; }
+  .hw-verify-row #new-verify-device-btn { flex:0 1 auto; white-space:normal; text-align:left; line-height:1.2; }
+  .hw-verify-row #new-verify-other-btn { flex:none; font-size:13px; }
+  #new-verify-controls > .hw-pick { margin:0 0 8px; }
+  details.advanced#new-verify-fold { border-top:0; padding-top:0; margin:0 0 10px; }
+  details.advanced#new-verify-fold[open] > summary { margin-bottom:0; }
+  #new-verify-fold > .field-help { margin:0 0 10px; font-size:13px; line-height:19px; color:var(--ink); }
   #new-verify-device-msg:empty { display:none; }
   .cc { display:flex; gap:10px; padding:12px; border-radius:var(--radius-btn); border:1px solid var(--border); align-items:flex-start; cursor:pointer; background:transparent; color:var(--ink); }
   .cc:hover { background:var(--hover); }
@@ -2062,7 +2122,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .drawer > .sp { flex:1 1 auto; min-height:0; }
   .dim { opacity:.38; pointer-events:none; }
   button.nv:disabled { background:transparent; border-color:transparent; color:var(--stone); opacity:.45; cursor:not-allowed; }
-  .vault-actions button.btn.sm { display:inline-flex; align-items:center; justify-content:center; min-height:32px; padding:0 10px; font-size:13px; border-radius:var(--radius-chip); gap:6px; margin:0; }
+  .vault-actions button.btn.sm { display:inline-flex; align-items:center; justify-content:center; min-height:32px; padding:0 10px; font-size:13px; border-radius:var(--radius-chip); gap:6px; }
   .vault-actions button.btn.vault-switch-btn { padding:0 9px; }
   .stepper.steps4 button.st:disabled { opacity:.45; border-color:var(--border); background:var(--surface); color:var(--stone); cursor:not-allowed; }
   .g12 > .card { margin-bottom:0; }
@@ -2103,7 +2163,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
     .g12 > .c4, .g12 > .c5, .g12 > .c6, .g12 > .c7, .g12 > .c8, .g12 > .c9, .g12 > .c10, .g12 > .c11 { grid-column:span 12; }
     .opt2, .opt4 { grid-template-columns:minmax(0,1fr); }
   }
-  .ph-actions .btn { margin:0; display:inline-flex; align-items:center; gap:8px; }
+  .ph-actions .btn { display:inline-flex; align-items:center; gap:8px; }
   .ph-actions .wz-foot { margin:0; font-size:13px; line-height:18px; color:var(--stone); }
   /* ===== Phase 2 (Ticket 04) + Connection-Onboarding (Ticket 03): Dedicated Connection panel & pure Wallets ===== */
   #wz-step-1 { display:flex; flex-direction:column; gap:16px; }
@@ -2111,15 +2171,21 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wallets-conn-copy { display:flex; flex-direction:column; gap:2px; flex:1 1 240px; min-width:0; }
   .wallets-conn-copy span { font-size:13px; line-height:19px; color:var(--stone); overflow-wrap:anywhere; }
   .wallets-conn-actions { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; margin-left:auto; flex:none; }
-  .wallets-conn-actions .btn { margin:0; }
   .connection-ph-actions { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .pf-foot-actions { display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap; }
   #connection-popover-manage { margin:10px 0 0; width:100%; justify-content:center; }
   #conn-panel.conn-card { padding:18px 20px; margin-bottom:0; }
-  #conn-panel[data-mode="page"] #connect-edit-toggle { display:none; }
-  #conn-panel[data-mode="page"] .conn-editor { display:block; }
+  /* Onboarding step 1 (first-box-run 08): no fold, one column, and the step's own button
+     below the panel saves and tests. */
+  #conn-panel[data-mode="onboarding"] .conn-cols { grid-template-columns:minmax(0,1fr); }
+  #conn-panel[data-mode="onboarding"] :is(#connect-save, #connect-discard) { display:none; }
+  #connect-apply[data-state="intro"] .conn-status-wrap { color:var(--ink); font-size:15px; line-height:22px; }
+  #connect-apply[data-state="intro"] .conn-status-wrap i { display:none; }
+  #conn-read-found .nd-rows { margin-top:6px; }
+  #conn-read-found .nd-say { flex:none; margin-top:6px; min-height:40px; }
+  #conn-read-found .btn { margin:4px 0 0; }
   .onboarding-return-banner { display:flex; align-items:center; justify-content:space-between; gap:10px 14px; flex-wrap:wrap; margin:0 0 16px; }
-  .onboarding-return-banner .btn { margin:0; flex:none; }
+  .onboarding-return-banner .btn { flex:none; }
   #s-onboarding { display:flex; flex-direction:column; gap:16px; }
   .ob-stepper { list-style:none; margin:0; padding:0; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .ob-step-pill { display:inline-flex; align-items:center; }
@@ -2135,9 +2201,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .ob-foot { display:flex; align-items:center; justify-content:space-between; gap:12px 16px; flex-wrap:wrap; padding-top:4px; }
   .ob-foot-hint { margin:0; font-size:13px; line-height:19px; color:var(--stone); }
   .ob-foot-right { display:inline-flex; align-items:center; gap:10px; flex-wrap:wrap; margin-left:auto; }
-  .ob-foot .btn { margin:0; }
   .ob-detect-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:12px; }
-  .ob-detect-row .btn { margin:0; display:inline-flex; align-items:center; gap:6px; }
+  .ob-detect-row .btn { display:inline-flex; align-items:center; gap:6px; }
   .ob-mempool-chips { display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap; }
   .ob-mempool-chips:empty { display:none; }
   .ob-price-radios { display:flex; flex-direction:column; gap:8px; margin-bottom:12px; }
@@ -2147,6 +2212,9 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   #ob-explorer-msg:empty, #ob-price-msg:empty { display:none; }
   #ob-explorer-msg, #ob-price-msg { margin-top:10px; }
   .ob-mempool-chip { min-height:32px; padding:0 11px; border-radius:var(--radius-chip); border:1px solid var(--edge); background:var(--surface); color:var(--ink); font:500 12.5px/18px var(--font-sans); cursor:pointer; display:inline-flex; align-items:center; gap:6px; transition:background-color .2s, border-color .2s; }
+  /* A long .local address on a chip wraps inside the card (first-box-run 10). */
+  .ob-mempool-chips { max-width:100%; min-width:0; }
+  .ob-mempool-chip { max-width:100%; overflow-wrap:anywhere; text-align:left; padding-top:6px; padding-bottom:6px; }
   .ob-mempool-chip:hover { background:var(--hover); }
   .conn-startos-badge { display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border-radius:var(--radius-chip); background:var(--t-ok); color:var(--confirmed); font-size:12px; font-weight:500; white-space:nowrap; }
   .nd { margin:0 0 18px; padding:0 0 16px; border-bottom:1px solid var(--line); }
@@ -2155,19 +2223,20 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .nd-say { flex:1 1 320px; min-width:0; margin:0; font-size:13px; line-height:19px; color:var(--stone); display:flex; align-items:center; gap:8px; }
   .nd-say > span { min-width:0; }
   .nd-say b { font-weight:500; color:var(--ink); }
+  #conn-offered .nd-say > span { overflow-wrap:anywhere; }
   .nd[data-state="done"] .nd-say b { font-size:14px; line-height:20px; }
   .nd[data-state="error"] .nd-say b { color:var(--failed); }
   .nd-meta { font:12px/18px var(--font-mono); color:var(--stone); white-space:nowrap; }
-  .nd-head .btn { margin:0; flex:none; display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
-  .nd-rows { margin:10px 0 0; padding:0; list-style:none; display:grid; grid-template-columns:8px max-content max-content minmax(0,1fr) max-content; column-gap:18px; }
+  .nd-head .btn { flex:none; display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
+  .nd-rows { margin:10px 0 0; padding:0; list-style:none; display:grid; grid-template-columns:8px max-content minmax(0,max-content) minmax(min-content,1fr) max-content; column-gap:18px; }
   .nd-row { grid-column:1/-1; display:grid; grid-template-columns:subgrid; align-items:center; min-height:40px; }
   .nd-row.sep { margin-top:6px; padding-top:6px; border-top:1px solid var(--line); }
   .nd-dot { width:8px; height:8px; border-radius:50%; background:var(--confirmed); }
   .nd-name { font:500 13px/19px var(--font-sans); color:var(--ink); white-space:nowrap; }
   .nd-url { font:12.5px/19px var(--font-mono); color:var(--ink); overflow-wrap:anywhere; }
-  .nd-note { font:12px/19px var(--font-mono); color:var(--stone); min-width:0; overflow-wrap:anywhere; }
+  .nd-url.nd-nolink { font-family:var(--font-sans); font-size:13px; color:var(--stone); }
+  .nd-note { font:12px/19px var(--font-mono); color:var(--stone); min-width:0; overflow-wrap:break-word; }
   .nd-act { justify-self:end; display:inline-flex; align-items:center; gap:8px; }
-  .nd-act .btn { margin:0; }
   .nd-tag { font:12px/18px var(--font-mono); color:var(--confirmed); display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
   .nd-tag.wait { color:var(--needs-you); }
   .nd-tag.was { color:var(--stone); }
@@ -2175,17 +2244,18 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .nd-row.miss { min-height:32px; }
   .nd-row.miss .nd-name, .nd-row.miss .nd-url { color:var(--stone); }
   .nd-row.miss .nd-name { font-weight:400; }
-  .nd-also { margin:8px 0 0 26px; font:12px/18px var(--font-mono); color:var(--stone); overflow-wrap:anywhere; }
+  details.advanced.nd-more { border-top:0; padding-top:0; margin:6px 0 0; }
+  .nd-also { font:12px/18px var(--font-mono); color:var(--stone); overflow-wrap:anywhere; }
+  details.advanced.nd-more .nd-also { margin:0 0 0 16px; line-height:18px; }
   .nd-foot { margin:10px 0 0; font-size:13px; line-height:19px; color:var(--stone); }
   @media (max-width:720px) {
     .nd-rows { grid-template-columns:8px minmax(0,1fr) max-content; column-gap:10px; }
     .nd-row { grid-template-areas:"dot name act" ". url act" ". note note"; padding:8px 0; min-height:0; row-gap:1px; }
     .nd-row.miss { grid-template-areas:"dot name note" ". url url"; padding:6px 0; }
-    .nd-dot { grid-area:dot; } .nd-name { grid-area:name; } .nd-url { grid-area:url; } .nd-note { grid-area:note; } .nd-act { grid-area:act; }
+    .nd-dot { grid-area:dot; } .nd-name { grid-area:name; } .nd-url { grid-area:url; } .nd-note { grid-area:note; overflow-wrap:anywhere; } .nd-act { grid-area:act; }
     .nd-row.miss .nd-note { justify-self:end; }
     .nd-row.miss .nd-act { display:none; }
-    .nd-also { margin-left:18px; }
-    .nd-head .btn.gh { width:100%; justify-content:center; }
+    .nd-head .btn.gh, #conn-offered .btn { width:100%; justify-content:center; }
     .nd[data-state="done"] .nd-say { flex:1 1 0; }
     .nd-meta { display:none; }
   }
@@ -2198,8 +2268,18 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   #connect-apply[data-state="draft"] .conn-status-wrap, #connect-apply[data-state="testing"] .conn-status-wrap, #connect-apply[data-state="unknown"] .conn-status-wrap { color:var(--needs-you); }
   #connect-status-detail { flex:1 1 260px; font-size:13px; line-height:19px; color:var(--stone); min-width:0; overflow-wrap:anywhere; }
   .conn-head-actions { flex:none; display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; margin-left:auto; }
-  .conn-head-actions .btn { margin:0; display:inline-flex; align-items:center; gap:6px; }
-  #connect-edit-toggle[aria-expanded="true"] .ic { transform:rotate(180deg); }
+  .conn-head-actions .btn { display:inline-flex; align-items:center; gap:6px; }
+  .conn-checks { flex:1 1 100%; min-width:0; font-size:var(--type-small); }
+  .conn-checks:not([data-state="ok"]) summary { display:none; }
+  .conn-checks details.advanced.connect-adv { margin:2px 0 0; }
+  .hw-steps .ct-srv { grid-column:2 / -1; list-style:none; margin:4px 0 2px; padding:0; display:grid; gap:2px; font-family:var(--font-mono); font-size:12px; }
+  /* A server line wraps as a whole: the mark, the host, then the fact, which drops under the host when the row is narrow. */
+  .hw-steps .ct-srv li { display:flex; flex-wrap:wrap; column-gap:8px; align-items:baseline; padding-left:22px; color:var(--stone); }
+  .hw-steps .ct-srv li > * { min-width:0; overflow-wrap:anywhere; }
+  .ct-srv .ct-m { flex:none; width:14px; margin-left:-22px; }
+  .ct-srv .ct-h { color:var(--ink); }
+  .ct-srv li[data-state="answered"] .ct-m { color:var(--confirmed); }
+  .ct-srv li[data-state="failed"] .ct-m { color:var(--failed); }
   .conn-editor { margin-top:16px; padding-top:16px; border-top:1px solid var(--line); }
   .conn-cols { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px 24px; align-items:start; }
   .conn-col { min-width:0; }
@@ -2215,9 +2295,31 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .conn-col .btn { margin-top:10px; }
   .conn-col .connect-pool { margin-top:12px; gap:10px 14px; }
   .conn-col .connect-pool .btn { margin-top:0; }
-  .conn-col #wz-pb-row { margin-top:10px; }
-  .conn-col #wz-pb-row label.opt { margin:0; padding:10px 12px; font-size:13px; }
-  .conn-col #wz-pb-row input[type=checkbox] { width:16px; height:16px; margin:2px 0 0; accent-color:var(--accent); flex:none; }
+  /* The send route: two radio boxes (first-box-run 08). As in the device picker, the radio
+     fills its box, so a click anywhere in it, a tap and the keyboard reach the real control;
+     the controls inside a box (change, the private-broadcast tick, why) sit above it. */
+  .send-pick { container-type:inline-size; min-width:0; }
+  .send-choice { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; align-items:stretch; }
+  @container (max-width:600px) { .send-choice { grid-template-columns:minmax(0,1fr); } }
+  .send-box { position:relative; display:grid; grid-template-columns:16px minmax(0,1fr); column-gap:10px; align-content:start; min-width:0; min-height:44px; padding:12px 14px; border:1px solid var(--border); border-radius:var(--radius-btn); background:var(--field); transition:border-color .15s, background .15s; }
+  .send-box > input[type=radio] { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:pointer; }
+  .send-box > .send-mark { grid-column:1; width:16px; height:16px; margin-top:3px; border-radius:50%; box-shadow:inset 0 0 0 1.5px var(--edge); }
+  .send-box > b { grid-column:2; font:500 14px/22px var(--font-sans); color:var(--ink); }
+  .send-box > p, .send-box > div { grid-column:2; min-width:0; }
+  .send-box > p { margin:2px 0 0; font-size:13px; line-height:19px; color:var(--stone); }
+  .send-box > .send-count { margin-top:6px; font:12.5px/19px var(--font-mono); }
+  .send-box .send-count .linkish { position:relative; z-index:1; padding:0; font:inherit; color:var(--accent-text); }
+  .send-box:hover { border-color:var(--edge); }
+  .send-box:has(> input:checked) { border-color:var(--ink); box-shadow:inset 0 0 0 1px var(--ink); background:var(--surface2); }
+  .send-box:has(> input:checked) > .send-mark { box-shadow:inset 0 0 0 1.5px var(--ink), inset 0 0 0 4px var(--surface2), inset 0 0 0 8px var(--ink); }
+  .send-box:has(> input:focus-visible) { outline:2px solid var(--accent); outline-offset:2px; }
+  @media (forced-colors:active) { .send-box:has(> input:checked) { outline:2px solid Highlight; outline-offset:-2px; } }
+  .send-box #wz-pb-row { margin-top:8px; }
+  .send-box #wz-pb-row label.opt, .send-box #pb-why { position:relative; z-index:1; }
+  .send-box #wz-pb-row label.opt, .send-box #wz-pb-row label.opt:has(input:checked) { margin:0; padding:0; font-size:13px; align-items:flex-start; background:none; outline:none; }
+  .send-box #wz-pb-row label.opt:has(input:disabled) { color:var(--stone); pointer-events:none; }
+  .send-box #wz-pb-row input[type=checkbox] { width:16px; height:16px; margin:2px 0 0; accent-color:var(--accent); flex:none; }
+  #wz-pool-row > .field-help:empty { display:none; }
   .conn-col #wz-node-ack-row { margin-top:12px; }
   .conn-col #wz-node-ack-row input[type=checkbox] { width:16px; height:16px; margin:0; accent-color:var(--accent); flex:none; }
   .conn-directory { margin-top:16px; padding-top:16px; border-top:1px solid var(--line); }
@@ -2226,7 +2328,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .conn-directory-head .sub { font-family:var(--font-sans); font-size:13px; font-weight:400; color:var(--stone); }
   .conn-footer { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); display:flex; flex-direction:column; gap:10px; }
   .conn-footer-actions { display:flex; align-items:center; gap:10px 14px; flex-wrap:wrap; }
-  .conn-footer-actions .btn { margin:0; }
   .conn-footer-actions:not(:has(.btn:not(.hidden), .linkish:not(.hidden))) { display:none; }
   .conn-footer #wz-node-msg:empty { display:none; }
   .conn-footer .connect-adv { margin-top:4px; }
@@ -2266,7 +2367,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wz-desc-panel { padding:10px 12px; border-radius:var(--radius-chip); background:var(--field); border:1px solid var(--border); }
   .wz-desc-panel code { display:block; font-family:var(--font-mono); font-size:11.5px; line-height:17px; color:var(--stone); word-break:break-all; }
   .wz-card-foot { padding-top:4px; gap:6px; }
-  .wz-card-foot .btn { margin:0; display:inline-flex; align-items:center; gap:5px; }
+  .wz-card-foot .btn { display:inline-flex; align-items:center; gap:5px; }
   .wz-card-foot .btn.sm { padding:0 9px; font-size:12.5px; }
   .wz-desc-btn { background:transparent; border:1px solid transparent; color:var(--stone); padding:0 4px; min-height:32px; font:400 12.5px/18px var(--font-sans); cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
   .wz-desc-btn:hover { color:var(--ink); }
@@ -2276,7 +2377,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wz-import-box .sg { align-self:flex-start; flex-wrap:wrap; max-width:100%; }
   .wz-import-box label { margin:8px 0 4px; }
   .wz-import-box .action-row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:14px; }
-  .wz-import-box .action-row .btn { margin:0; }
   .wz-import-box details.advanced { margin:8px 0 0; }
   .wz-import-box .field-help { margin:4px 0 0; }
   .wz-pair .wz-import-box .wza-fields { grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 12px; }
@@ -2290,6 +2390,9 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   @media (max-width:1023px) {
     .conn-seg-opt, .wz-desc-btn, #conn-detect .btn, #conn-detect-btn, .wallets-conn-actions .btn, #connection-popover-manage, #pf-route-manage, .ob-step-btn, #onboarding-return-btn, #ob-detect-mempool-btn, .ob-mempool-chip { min-height:44px; }
     .conn-cols { grid-template-columns:minmax(0,1fr); }
+    #conn-read-other, .send-box .send-count .linkish { min-height:44px; }
+    .send-box #wz-pb-row label.opt { min-height:44px; align-items:center; }
+    .send-box #wz-pb-row input[type=checkbox] { margin:0; }
     .wz-pair > .c6 { grid-column:span 12; }
     .wz-pair > .lnk { display:none; }
     #wz-replace-slot .wza-fields, #wz-replace-slot .wza-cosigner { grid-template-columns:repeat(2,minmax(0,1fr)); }
@@ -2317,7 +2420,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .plan-cfg-left > .card, .plan-cfg-left #wz-5 > .card { margin-bottom:0; padding:20px; }
   .plan-cfg-left .ch h2, .plan-est-rail .ch h2 { margin:0; font:500 18px/24px var(--font-display); letter-spacing:-0.01em; color:var(--ink); }
   .plan-cfg-left .ch .sub, .plan-est-rail .ch .sub { margin:0; font-size:13px; line-height:19px; color:var(--stone); }
-  .plan-cfg-left .ch .btn { margin:0; display:inline-flex; align-items:center; gap:6px; }
+  .plan-cfg-left .ch .btn { display:inline-flex; align-items:center; gap:6px; }
   .coins-summary-row { display:flex; align-items:center; gap:10px 14px; flex-wrap:wrap; margin-bottom:14px; }
   .coins-hl { font-size:14px; line-height:22px; color:var(--ink); min-width:0; }
   .coins-hl .fig2 { font:500 26px/30px var(--font-display); letter-spacing:-0.01em; color:var(--ink); }
@@ -2410,8 +2513,17 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .est-note .ic { flex:none; margin-top:1px; }
   .plan-choice-summary { margin:8px 0 12px; font-size:12px; line-height:17px; color:var(--stone); }
   .plan-choice-summary:empty { display:none; }
-  .plan-gen-btn { width:100%; margin:0; }
+  .plan-gen-btn { width:100%; }
   .plan-gen-sub { margin:8px 0 0; text-align:center; }
+  /* first-box-run 16: the rail and the phone dock show the live estimate or, with the plan locked, the saved plan. */
+  [data-saved="true"] > .rail-live, [data-saved="true"] > #dial-preview, [data-saved="true"] > #plan-gen-msg, [data-saved="false"] > .rail-saved { display:none !important; }
+  .plan-notes-list { display:flex; flex-direction:column; gap:8px; }
+  .plan-note .ic { flex:none; margin-top:1px; }
+  .plan-note b { color:inherit; font-weight:500; }
+  .plan-note details { margin-top:6px; }
+  .plan-saved-kv { grid-template-columns:minmax(0,1fr) auto; gap:0; font-size:13px; line-height:19px; }
+  .plan-saved-kv dt, .plan-saved-kv dd { padding:12px 0; border-top:1px solid var(--line); }
+  .plan-saved-kv dd { padding-left:12px; text-align:right; color:var(--ink); }
   #plan-gen-msg:empty { display:none; }
   #plan-gen-msg { margin-top:10px; }
   .plan-phone-list { display:none; }
@@ -2449,7 +2561,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
     .plan-phone-list .lr[aria-expanded="true"] .ic { transform:rotate(90deg); }
     #wz-step-2[data-mode="configure"] .dockbar { display:flex; position:fixed; left:0; right:0; bottom:68px; z-index:38; background:var(--surface); border-top:1px solid var(--border); padding:12px 16px; flex-direction:column; gap:10px; box-shadow:var(--shadow); }
     .dockbar-row { display:flex; align-items:center; gap:8px; flex-wrap:nowrap; white-space:nowrap; }
-    .dockbar .btn { width:100%; margin:0; min-height:44px; }
+    .dockbar .btn { width:100%; min-height:44px; }
     .dockbar #dock-est-toggle { width:auto; flex:none; min-height:44px; min-width:44px; padding:0 6px; display:inline-flex; align-items:center; gap:4px; }
     .dockbar #dock-est-toggle[aria-expanded="true"] .ic { transform:rotate(180deg); }
     .dockbar-detail { max-height:42vh; overflow-y:auto; padding-bottom:10px; border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:4px; }
@@ -2457,27 +2569,40 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
     .wza-table { table-layout:auto; min-width:560px; }
     .wza-table th:nth-child(n), .wza-table td:nth-child(n) { width:auto; }
   }
-  /* ==== Phase 2 Ticket 06: Plan Saved Review (8+4, Usual range .gz gauge, non-duplicated flow, locked controls) ==== */
+  /* ==== Plan Saved review (first-box-run 18): one 12-column grid of rows. Saved plan (12),
+     Schedule (8) beside Usual range (4) at one height, Notes (12), Privacy (12, two columns),
+     Transactions (12). Under 1024 px every card is full width, in the same order. ==== */
   #wz-6 { display:flex; flex-direction:column; gap:16px; }
-  #plan-body.plan-rev-grid { align-items:start; }
-  .plan-state-bar { align-items:center; }
+  #plan-body > .card { min-width:0; }
+  /* #p-pace is placed by id: the script rewrites its class list when it shows or hides it. */
+  #plan-sched { grid-column:span 8; }
+  #p-pace { grid-column:span 4; }
+  #plan-sched:has(+ #p-pace.hidden) { grid-column:span 12; }
+  .note.plan-state-bar, #start-card-7 > .note { align-items:center; }
   .plan-state-bar .ic { flex:none; }
   .plan-bar-copy { flex:1; min-width:200px; }
   .plan-bar-copy .b { color:inherit; }
-  .plan-rev-meta { display:flex; align-items:center; justify-content:space-between; gap:8px 16px; flex-wrap:wrap; }
-  .plan-rev-meta .c-hint { margin:0; font-size:12px; }
-  .plan-rev-meta .c-actions { margin:0; gap:6px; }
-  .plan-rev-hero { display:flex; flex-direction:column; gap:10px; }
-  .plan-rev-hero .c-headline { margin:0; }
-  .plan-rev-hero .c-headline b { font:500 44px/48px var(--font-display); letter-spacing:-0.02em; }
-  .plan-rev-hero .c-headline span { font:400 18px/24px var(--font-display); color:var(--stone); }
-  .plan-rev-facts { gap:6px 20px; font-size:14px; line-height:20px; color:var(--stone); }
-  .plan-rev-facts b, .plan-rev-facts .b { color:var(--ink); font-weight:500; }
-  .plan-rev-dates { margin:0; font-size:13px; line-height:19px; color:var(--stone); }
+  .plan-rev-head { align-items:center; gap:6px 10px; }
+  .plan-rev-head .c-hint { margin:0; font-size:12px; line-height:17px; }
+  .plan-rev-head .c-hint:empty { display:none; }
+  /* The quiet status and the two buttons stay one group: it wraps under the title whole. */
+  .plan-rev-actions { display:flex; align-items:center; gap:6px; }
+  .plan-rev-actions .c-hint { margin-right:6px; }
+  .plan-figs { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); margin:0; }
+  .plan-fig { min-width:0; padding:2px 16px; border-left:1px solid var(--line); }
+  .plan-fig:first-child { padding-left:0; border-left:0; }
+  .plan-fig dt { font-size:12px; line-height:17px; color:var(--stone); }
+  .plan-fig dd { margin:0; }
+  .plan-fig .v { font:500 26px/34px var(--font-display); letter-spacing:-0.02em; color:var(--ink); font-variant-numeric:tabular-nums; }
+  .plan-fig .v .num { font:inherit; letter-spacing:inherit; color:inherit; white-space:nowrap; }
+  .plan-fig .v .unit { font:400 13px/18px var(--font-sans); letter-spacing:0; color:var(--stone); }
+  .plan-fig .s { font-size:12.5px; line-height:18px; color:var(--stone); }
+  .plan-rev-dates { margin:14px 0 0; font-size:13px; line-height:19px; color:var(--stone); }
   .plan-rev-dates:empty { display:none; }
   .plan-rev-dates b { color:var(--ink); font-weight:500; }
   #p-timeline.c-chart-wrap { margin:0; }
-  #p-timeline .c-chart { min-width:520px; }
+  /* Drawn at the card's own width (drawReviewChart), so it needs no minimum and never scrolls. */
+  #p-timeline .c-chart { min-width:0; }
   .plan-rev-table th.r, .plan-rev-table td.r { text-align:right; }
   .plan-rev-table td .unit { color:var(--stone); font-size:12px; }
   /* Visual Usual range gauge (.gz) */
@@ -2496,8 +2621,10 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .gz-hr { margin:14px 0; }
   .gz-redraw { flex-wrap:nowrap; align-items:flex-start; gap:10px; }
   .gz-redraw p { margin:0; flex:1; }
-  .gz-redraw .btn { flex:none; margin:0; display:inline-flex; align-items:center; gap:6px; }
-  /* Privacy checks list in c4 */
+  .gz-redraw .btn { flex:none; display:inline-flex; align-items:center; gap:6px; }
+  /* Privacy: what the plan does (left) and what it does not (right) */
+  .plan-priv-cols { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px 24px; }
+  .plan-priv-h { margin:0 0 8px; font:500 13px/19px var(--font-sans); color:var(--ink); }
   #wz-6 .wb-notes { margin:0 0 10px; font-size:13px; line-height:19px; }
   #wz-6 .wb-notes:empty { display:none; }
   .plan-checks { display:flex; flex-direction:column; gap:6px; font-size:13px; line-height:19px; }
@@ -2506,7 +2633,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .plan-check .ic { flex:none; margin-top:2px; color:var(--confirmed); }
   .plan-check.no { color:var(--failed); }
   .plan-check.no .ic { color:var(--failed); }
-  #plan-limits { margin-top:12px; }
+  #plan-limits { margin:0; }
   .plan-priv-more { margin-top:10px; }
   .plan-priv-more .btn { display:inline-flex; align-items:center; gap:6px; padding-left:0; color:var(--stone); }
   .plan-priv-more .btn:hover { color:var(--ink); }
@@ -2529,13 +2656,22 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   /* Locked Configure controls visual affordance */
   .wz-sec-locked input:disabled, .wz-sec-locked button:disabled { cursor:not-allowed; }
   .wz-sec-locked .cc:has(input:disabled) { cursor:not-allowed; }
+  @media (max-width:1279px) {
+    .plan-fig .v { font-size:22px; line-height:30px; }
+  }
   @media (max-width:1023px) {
-    #plan-body.plan-rev-grid > .c8, #plan-body.plan-rev-grid > .c4 { grid-column:span 12; }
+    #plan-sched, #p-pace { grid-column:span 12; }
+    .plan-figs { grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 0; }
+    .plan-fig:nth-child(3) { padding-left:0; border-left:0; }
+    .plan-priv-cols { grid-template-columns:minmax(0,1fr); }
   }
   @media (max-width:640px) {
     .c-flow-grid { grid-template-columns:minmax(0,1fr); gap:8px; }
     .c-flow-mid { display:none; }
     .gz-redraw { flex-wrap:wrap; }
+    .plan-fig .v { font-size:20px; line-height:28px; }
+    .plan-rev-actions { flex-wrap:wrap; }
+    .plan-rev-actions .c-hint { flex-basis:100%; }
   }
   /* ==== Phase 3 Ticket 07: Signing Workstation (8+4 queue + sticky Signing dock, .psbt dropzone, phone sheet) ==== */
   #wz-step-3 { display:flex; flex-direction:column; gap:16px; }
@@ -2559,29 +2695,69 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .sign-bar .seg-wn { background:var(--needs-you); }
   .sign-intro { margin:0; font-size:13px; line-height:19px; color:var(--stone); }
   .sign-intro:empty { display:none; }
-  .sign-queue-card .ch h2, .sign-selected-card .ch h2, .sign-dock-head h2 { margin:0; font:500 18px/24px var(--font-display); letter-spacing:-0.01em; color:var(--ink); }
-  .sign-queue-card .ch .sub, .sign-selected-card .ch .sub { margin:0; font-size:13px; line-height:19px; color:var(--stone); }
+  .sign-queue-card .ch h2, .sign-dock-head h2 { margin:0; font:500 18px/24px var(--font-display); letter-spacing:-0.01em; color:var(--ink); }
+  .sign-queue-card .ch .sub { margin:0; font-size:13px; line-height:19px; color:var(--stone); }
   .sign-queue-card .ch .rw { gap:6px; }
-  .sign-table { width:100%; border-collapse:separate; border-spacing:0; font-size:13px; line-height:18px; }
+  .sign-table { width:100%; font-size:13px; line-height:18px; }
   .sign-table th { font-weight:500; font-size:12px; color:var(--stone); text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
   .sign-table th.r, .sign-table td.r { text-align:right; white-space:nowrap; }
-  .sign-table td { padding:10px; border-bottom:1px solid var(--line); vertical-align:middle; }
-  .sign-table tbody tr:last-child td { border-bottom:0; }
+  .sign-table td { padding:10px; vertical-align:middle; }
   .sign-table tbody tr.c-row { cursor:pointer; }
-  .sign-table tbody tr.c-row:hover td { background:var(--hover); }
-  .sign-table tbody tr.c-row.sel td { background:var(--hover); }
-  .sign-table tbody tr.c-row.sel td:first-child { box-shadow:inset 2px 0 0 var(--ink); }
-  .sign-table tbody tr.c-row.cur td:first-child { box-shadow:inset 2px 0 0 var(--needs-you); }
-  .sign-table tbody tr.c-row:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
-  .sign-table tr.c-row:hover .c-st i { width:7px; height:7px; border-radius:50%; background:currentColor; border:0; transform:none; }
+  /* A highlighted row (hovered, selected, or a chosen server), the same in the signing queue,
+     Timeline's Transactions and the server list: room at both ends so the dot and the text
+     never touch the row's edge, header included, and rounded ends. The divider between rows is
+     a line painted at the top of each cell, not a border: a border bends round a rounded end
+     and cuts the highlight's corners. */
+  .row-table { border-collapse:separate; border-spacing:0; }
+  .row-table td { border:0; background:linear-gradient(var(--line),var(--line)) top/100% 1px no-repeat; }
+  .row-table tbody tr:first-child td { background-image:none; }
+  .row-table :is(th, td):first-child { padding-left:var(--space-12); }
+  .row-table :is(th, td):last-child { padding-right:var(--space-12); }
+  .row-table tbody tr:is(.c-row:hover, .c-row.sel, .server-selected) td { background:var(--hover); }
+  .row-table tbody tr:is(.c-row:hover, .c-row.sel, .server-selected) + tr td, .row-table tbody tr.c-row:focus-visible td, .row-table tbody tr.c-row:focus-visible + tr td { background-image:none; }
+  .row-table tbody :is(tr:is(.c-row:hover, .c-row.sel, .server-selected), tr.c-row:focus-visible) td:first-child { border-radius:var(--radius-chip) 0 0 var(--radius-chip); }
+  .row-table tbody :is(tr:is(.c-row:hover, .c-row.sel, .server-selected), tr.c-row:focus-visible) td:last-child { border-radius:0 var(--radius-chip) var(--radius-chip) 0; }
+  /* The focus ring is drawn on the cells so it follows the rounded ends; the transparent
+     outline keeps a ring in forced-colours mode. */
+  .row-table tbody tr.c-row:focus-visible { outline:2px solid transparent; outline-offset:-2px; }
+  .row-table tbody tr.c-row:focus-visible td { box-shadow:inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent); }
+  .row-table tbody tr.c-row:focus-visible td:first-child { box-shadow:inset 2px 0 0 var(--accent), inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent); }
+  .row-table tbody tr.c-row:focus-visible td:last-child { box-shadow:inset -2px 0 0 var(--accent), inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent); }
+  /* The signing queue's left end is wider: it also holds the bar. */
+  .sign-table :is(th, td):first-child { padding-left:var(--space-16); }
+  /* The bar of the selected row, and of the row on the device, is its own box 10 px left of
+     the status dot. On a row that is both, the device colour wins. */
+  .sign-table td:first-child { position:relative; }
+  .sign-table tbody tr.c-row.sel td:first-child::before, .sign-table tbody tr.c-row.cur td:first-child::before { content:""; position:absolute; left:4px; top:8px; bottom:8px; width:2px; border-radius:var(--radius-pill); background:var(--ink); }
+  .sign-table tbody tr.c-row.cur td:first-child::before { background:var(--needs-you); }
+  /* Hover keeps the status dot as it is at rest (the base table turns it into a chevron). */
+  .sign-table tr.c-row:hover .c-st i { width:8px; height:8px; border-radius:50%; background:currentColor; border:0; transform:none; }
+  .sign-table tr.c-row:hover .c-st.queued i, .sign-table tr.c-row:hover .c-st.broadcasting i, .sign-table tr.c-row:hover .c-st.confirming i { background:transparent; border:1.5px solid currentColor; }
   .sign-table .c-st.signed, .sign-phone-list .c-st.signed { color:var(--confirmed); }
   .sign-table .c-st.signed i, .sign-phone-list .c-st.signed i { background:currentColor; border:0; }
   .sign-table td .unit { color:var(--stone); font-size:12px; }
   .sign-table td .chip { margin-right:4px; }
   .sign-phone-list { display:none; }
-  .sign-selected-card { display:flex; flex-direction:column; gap:14px; }
-  .sign-selected-card .ch { margin-bottom:0; align-items:center; }
-  .sign-selected-card .ch .btn { margin:0; display:inline-flex; align-items:center; justify-content:center; gap:6px; }
+  /* The open row (first-box-run 20): one box of details that sits under the row it belongs to.
+     In the table it is as wide as the queue's visible box and stays in view when the table
+     scrolls sideways. The page keeps what the user looks at in place itself (toggleSignTx,
+     signKeepView, signKeepBelow), so the browser's own scroll anchoring is off while the Sign step is on
+     screen: the two would correct the same shift twice. */
+  :root:has(#s-wizard:not(.hidden) #wz-step-3:not(.hidden)) { overflow-anchor:none; }
+  .sign-queue-card .c-table-wrap { container-type:inline-size; }
+  /* Six columns need up to 604 px with multisig counts in the Status cell, more with long
+     amounts. A narrower box leaves out what the open row says (inputs, outputs and the fee);
+     beside the dock at its narrowest (427 px) the Signed column gives way too: the time stands
+     alone and longer words wrap. */
+  @container (max-width:640px) { .sign-table .sq-io, .sign-table .sq-fee { display:none; } }
+  @container (max-width:500px) { .sign-table .sq-checked { display:none; } .sign-table .sq-when { white-space:normal; } }
+  .sign-table tr.c-detail td { padding:0; background:none; border:0; animation:none; }
+  .sign-open { display:flex; flex-direction:column; gap:14px; box-sizing:border-box; min-width:0; padding:6px var(--space-16) 20px; text-align:left; }
+  .sign-table .sign-open { position:sticky; left:0; width:100cqw; }
+  .sign-open .ch { margin-bottom:0; align-items:center; }
+  .sign-open .ch h2 { margin:0; font:500 16px/22px var(--font-display); letter-spacing:-0.01em; color:var(--ink); }
+  .sign-open .ch .sub { margin:0; font-size:13px; line-height:19px; color:var(--stone); }
+  .sign-open .ch .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; }
   .sign-now-banner:empty { display:none; }
   .sign-now-banner { display:flex; flex-direction:column; gap:10px; padding:12px 14px; border-radius:var(--radius-btn); border:1px solid var(--border); background:var(--surface2); }
   .sign-now-banner[data-signing-state="confirm"] { border-color:var(--needs-you); background:var(--t-warn); }
@@ -2602,14 +2778,17 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .sign-sel-io .wb-verify b { color:var(--ink); font-weight:500; }
   .sign-sel-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
   .sign-sel-actions:empty { display:none; }
+  .sign-sel-actions .btn { display:inline-flex; align-items:center; gap:6px; }
+  .sign-sel-ms { flex-basis:100%; display:flex; align-items:center; gap:8px 10px; flex-wrap:wrap; }
   /* Sticky Signing Dock (c4 desktop, bottom sheet phone) */
-  .sign-dock { position:sticky; top:24px; padding:20px; margin-bottom:0; display:flex; flex-direction:column; gap:14px; }
+  /* It stays beside the queue, so it never grows past the window: the dock itself scrolls then. */
+  .sign-dock { position:sticky; top:24px; max-height:calc(100vh - 48px); overflow-y:auto; overscroll-behavior:contain; padding:20px; margin-bottom:0; display:flex; flex-direction:column; gap:14px; }
   .sign-dock-head { display:flex; align-items:baseline; gap:8px; flex-wrap:nowrap; }
   .sign-dock-grab { display:none; }
   .sign-tabs { display:flex; width:100%; }
   .sign-tabs button { flex:1; justify-content:center; padding:0 6px; min-width:0; }
   .sign-tab-panel { display:flex; flex-direction:column; gap:12px; min-width:0; }
-  .sign-tab-panel .btn:not(.sm) { width:100%; margin:0; display:inline-flex; align-items:center; justify-content:center; gap:8px; }
+  .sign-tab-panel .btn:not(.sm) { width:100%; display:inline-flex; align-items:center; justify-content:center; gap:8px; }
   .sign-nest { background:var(--surface2); border:1px solid var(--border); border-radius:var(--radius-btn); padding:12px 14px; display:flex; flex-direction:column; gap:8px; min-width:0; }
   .sign-nest.sel { border-color:var(--edge); }
   .sign-nest-row { display:flex; align-items:center; gap:10px; flex-wrap:nowrap; min-width:0; }
@@ -2626,19 +2805,24 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .sign-dock .sign-dock-status .d { font-size:13px; line-height:19px; color:var(--stone); margin:0; }
   .sign-dock .sign-dock-status.warn .t { color:var(--needs-you); }
   .sign-dock .sign-dock-status.ok .t { color:var(--confirmed); }
-  .sign-dock .wb-psbts { display:flex; flex-direction:column; gap:8px; margin:0; max-height:240px; overflow-y:auto; }
-  .sign-dock .wb-psbts:empty { display:none; }
-  .sign-dock .psbt-row { background:var(--surface2); border:1px solid var(--border); border-radius:var(--radius-btn); padding:10px 12px; display:flex; flex-direction:column; gap:8px; min-width:0; }
-  .sign-dock .psbt-row.sel { border-color:var(--edge); }
-  .sign-dock .psbt-row-top { display:flex; align-items:center; gap:8px; flex-wrap:nowrap; min-width:0; }
-  .sign-dock .psbt-row input.mono { min-height:34px; padding:6px 10px; font-size:12px; width:100%; min-width:0; }
-  .sign-dock .psbt-row-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-  .sign-dock .psbt-row-actions .btn { margin:0; width:auto; display:inline-flex; align-items:center; justify-content:center; gap:6px; }
-  .sign-dock .psbt-row-help { font-size:12px; line-height:17px; color:var(--stone); margin:0; }
+  /* External tab: two numbered steps, nothing that scrolls inside the dock. */
+  .sign-dock .ext-step { display:flex; flex-direction:column; gap:10px; min-width:0; }
+  .sign-dock .ext-step + .ext-step { padding-top:14px; border-top:1px solid var(--line); }
+  .sign-dock .ext-step-h { display:grid; grid-template-columns:22px minmax(0,1fr); gap:10px; align-items:center; font-size:14px; line-height:20px; font-weight:500; color:var(--ink); }
+  .sign-dock .ext-step-h b { width:22px; height:22px; border-radius:50%; border:1px solid var(--edge); display:grid; place-items:center; font:400 12px/1 var(--font-mono); color:var(--ink); }
+  .sign-dock .ext-alt { align-self:center; text-align:center; }
+  .sign-dock .ext-one { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; font-size:13px; line-height:19px; color:var(--stone); }
+  .sign-dock .ext-one b { font-weight:500; color:var(--ink); }
+  .sign-dock .ext-one .btn { width:auto; display:inline-flex; align-items:center; justify-content:center; gap:6px; }
+  .sign-dock .ext-note { margin:0; font-size:12px; line-height:17px; color:var(--stone); }
+  .sign-dock .ext-progress { margin:0; font-size:13px; line-height:19px; color:var(--ink); }
+  .sign-dock .ext-paste { display:flex; flex-direction:column; gap:10px; min-width:0; }
+  .sign-dock .ext-paste.hidden { display:none; }
+  .sign-dock .c-bar { max-width:none; }
   .sign-dock #batch-signed { min-height:76px; resize:vertical; }
   .sign-dock #batch-msg:empty, .sign-dock #batch-results:empty { display:none; }
   .sign-dock #batch-msg { margin:0; font-size:13px; line-height:19px; }
-  .sign-dock #batch-results { margin:0; max-height:180px; overflow-y:auto; border:1px solid var(--border); background:var(--field); border-radius:var(--radius-chip); padding:10px 12px; }
+  .sign-dock #batch-results { margin:0; border:1px solid var(--border); background:var(--field); border-radius:var(--radius-chip); padding:10px 12px; }
   .sign-dock .sign-prep-sec { margin:0; padding:0; border:0; background:transparent; }
   .sign-dock .sign-prep-sec .c-sec-h { margin-bottom:8px; }
   .sign-dock .sign-prep-sec .c-sec-h h2 { font-size:15px; line-height:20px; }
@@ -2654,11 +2838,16 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .sign-dock .s.wn { color:var(--needs-you); }
   .sign-dock .s.bad { color:var(--failed); }
   .sign-dock .s.st { color:var(--stone); }
-  #sign-edit-plan { margin:0; }
   #start-card-7 .wb-status { margin:0; }
+  /* The dock is at its narrowest just above the width where it moves under the queue: its
+     three tabs drop their icons and the word "device" so that each label fits its tab. */
+  @media (min-width:1024px) and (max-width:1279px) {
+    .sign-tabs button .ic, .sign-tabs .hide-phone { display:none; }
+    .sign-tabs button { padding:0 4px; }
+  }
   @media (max-width:1023px) {
     .sign-grid > .c8, .sign-grid > .c4 { grid-column:span 12; }
-    .sign-dock { position:static; }
+    .sign-dock { position:static; max-height:none; overflow-y:visible; }
   }
   @media (max-width:720px) {
     .hide-phone { display:none; }
@@ -2670,6 +2859,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
     .sign-phone-row .sign-pr-num { width:24px; flex:none; color:var(--stone); font-family:var(--font-mono); font-size:13px; }
     .sign-phone-row .sign-pr-mid { flex:1; min-width:0; display:flex; flex-direction:column; gap:1px; }
     .sign-phone-row .sign-pr-amt { flex:none; font-family:var(--font-mono); font-size:13px; color:var(--ink); }
+    .sign-phone-list .sign-open { padding:8px 4px 16px; }
     .sign-dock { position:fixed; top:auto; left:0; right:0; bottom:68px; z-index:38; border-radius:18px 18px 0 0; border:1px solid var(--border); border-bottom:0; padding:8px 16px 12px; gap:8px; box-shadow:var(--shadow); max-height:calc(100dvh - 140px); overflow-y:auto; }
     .sign-dock-grab { display:flex; justify-content:center; align-items:center; width:100%; min-height:20px; padding:4px 0; border:0; background:transparent; cursor:pointer; }
     .sign-dock-grab .grab { width:36px; height:4px; border-radius:2px; background:var(--edge); display:block; }
@@ -2679,15 +2869,14 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
     .sign-dock:not(.sheet-open) .sign-dock-foot,
     .sign-dock:not(.sheet-open) .sign-dock-foot-hr { display:none; }
     .sign-dock.sheet-open .sign-dock-phone-quick { display:none; }
-    .sign-dock .btn, .sign-dock .btn.sm, .sign-dock .sg button { min-height:44px; }
+    .sign-dock .btn, .sign-dock .btn.sm, .sign-dock .sg button, .sign-dock .ext-alt { min-height:44px; }
     .sign-dock .sign-dock-phone-quick .btn.sm { width:auto; flex:none; display:inline-flex; align-items:center; justify-content:center; gap:6px; }
-    .sign-dock .sign-dock-phone-quick .btn:not(.sm) { width:100%; margin:0; display:inline-flex; align-items:center; justify-content:center; gap:8px; }
+    .sign-dock .sign-dock-phone-quick .btn:not(.sm) { width:100%; display:inline-flex; align-items:center; justify-content:center; gap:8px; }
     body.sign-sheet-open .page { padding-bottom:320px; }
   }
   /* ===== Phase 3 Ticket 08: Pre-flight Start (2×2) & Verified Completion (8+4) ===== */
   .start-ph-refresh { display:inline-flex; align-items:center; gap:10px; flex-wrap:wrap; }
   .start-ph-refresh #track-status { margin:0; font-size:13px; line-height:19px; }
-  .start-ph-refresh .btn { margin:0; }
   .pf-grid { grid-auto-rows:1fr; }
   .pf-card { gap:14px; }
   .pf-card .h2 { margin:0; font:500 18px/24px var(--font-display); }
@@ -2697,7 +2886,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .pf-card .s.wn { color:var(--needs-you); }
   .pf-card .s.bad { color:var(--failed); }
   .pf-card .pf-foot { min-height:32px; padding-top:12px; border-top:1px solid var(--line); }
-  .pf-card .pf-foot .btn { margin:0; }
   .pf-card .fr dd .bad { color:var(--failed); }
   .pf-card .fr dd .wn { color:var(--needs-you); }
   .pf-tx-line { display:inline; font:400 14px/20px var(--font-sans); color:var(--ink); }
@@ -2711,7 +2899,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .pf-launch-copy .h3 { margin:0; }
   .pf-launch-copy .ok { color:var(--confirmed); }
   .pf-launch-copy .wn { color:var(--needs-you); }
-  .pf-start-btn { min-height:48px; padding:0 22px; font-size:15px; margin:0; display:inline-flex; align-items:center; justify-content:center; gap:8px; }
+  .pf-start-btn { min-height:48px; padding:0 22px; font-size:15px; display:inline-flex; align-items:center; justify-content:center; gap:8px; }
   #start-card-8-msg:empty { display:none; }
   #start-card-8-msg { margin-top:10px; font-size:13px; }
   /* 7-node lifecycle strip (matches design canvas life()) */
@@ -2747,7 +2935,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .run-body h3 { margin:0 0 8px; font-size:12px; line-height:16px; color:var(--stone); font-weight:500; }
   .run-foot { display:flex; align-items:center; justify-content:space-between; gap:12px 16px; flex-wrap:wrap; padding-top:14px; border-top:1px solid var(--line); }
   .run-foot .btns { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-  .run-foot .btn { margin:0; }
   /* Verified Completion 8+4 */
   .done-landfall { height:220px; overflow:hidden; display:flex; align-items:center; justify-content:center; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-card); }
   .done-landfall > .ls-scene { width:100%; height:100%; }
@@ -2781,7 +2968,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .done-habits > summary:hover { color:var(--ink); }
   .done-habits[open] > summary .ic-chev { transform:rotate(90deg); }
   .done-habits .wb-done-body { margin-top:12px; padding:14px 16px; border-radius:var(--radius-btn); background:var(--surface); border:1px solid var(--border); }
-  .done-new-plan-btn { margin:0; display:inline-flex; align-items:center; gap:6px; }
+  .done-new-plan-btn { display:inline-flex; align-items:center; gap:6px; }
   #track-empty-card .c-headline { margin:0; }
   #track-empty-card .c-headline > b { font:500 44px/48px var(--font-display); letter-spacing:-0.02em; }
   #track-empty-card .c-headline > span { font:400 18px/24px var(--font-display); color:var(--stone); }
@@ -2798,7 +2985,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   }
   /* ===== Phase 4 Ticket 09: Overview 8+4 Bento & Change Pace Drawer (D127) ===== */
   .dash-ph-actions { display:inline-flex; align-items:center; gap:8px 12px; flex-wrap:wrap; justify-content:flex-end; }
-  .dash-ph-actions .btn { margin:0; display:inline-flex; align-items:center; justify-content:center; gap:6px; }
+  .dash-ph-actions .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; }
   .dash-ph-actions #dash-updated { display:inline; margin:0; font-size:13px; line-height:19px; color:var(--stone); }
   .ov-bento { align-items:stretch; }
   .ov-bento > .card { margin:0; padding:20px; }
@@ -2819,7 +3006,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .ov-needs-card .ov-row.nr { display:grid; grid-template-columns:156px minmax(0,1fr) auto; gap:6px 16px; align-items:center; padding:14px 0; border-top:1px solid var(--line); border-bottom:0; font-size:13.5px; }
   .ov-needs-card .ov-row.nr .c-st { white-space:normal; line-height:18px; }
   .ov-needs-card .ov-row.nr:last-child { padding-bottom:2px; }
-  .ov-needs-card .ov-row.nr .btn { margin:0; display:inline-flex; align-items:center; justify-content:center; gap:6px; }
+  .ov-needs-card .ov-row.nr .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; }
   .ov-row-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; justify-content:flex-end; }
   .ov-progress-card { gap:14px; }
   .ov-facts-wrap { display:flex; flex-direction:column; gap:10px; }
@@ -2882,7 +3069,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .ov-mig-card .ov-kv dd .num { color:var(--ink); }
   .ov-mig-card .ov-kv dd small { display:block; color:var(--stone); font-size:12px; line-height:17px; margin-top:1px; }
   .ov-mig-foot { padding-top:14px; display:flex; }
-  .ov-pace-trigger { width:100%; margin:0; }
+  .ov-pace-trigger { width:100%; }
   details.ov-controls { margin-top:16px; }
   /* Change pace slide-over drawer (D127) */
   .pace-drawer { width:540px; max-width:100%; }
@@ -2912,7 +3099,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .pace-drawer .pace-verdict .pace-verdict-body { display:flex; flex-direction:column; gap:6px; min-width:0; }
   .pace-drawer .pace-verdict .pace-verdict-range { display:block; color:var(--stone); font-size:12.5px; line-height:18px; margin:0; }
   .pace-drawer .pace-draw-again-row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:4px; }
-  .pace-drawer .pace-draw-again-row .btn { margin:0; }
   .pace-drawer .pace-held { display:flex; align-items:flex-start; gap:6px; margin:12px 0 0; font-size:12px; line-height:17px; color:var(--stone); }
   .pace-drawer .pace-held .ic { margin-top:2px; flex:none; }
   .pace-drawer .pace-replaced { margin-bottom:10px; }
@@ -2922,8 +3108,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .pace-drawer .pace-kv dd { color:var(--stone); }
   .pace-drawer #pace-msg:empty { display:none; }
   .pace-drawer .pace-foot { gap:10px; flex-wrap:nowrap; }
-  .pace-drawer .pace-apply-btn { flex:1; margin:0; }
-  .pace-drawer #pace-close-btn { margin:0; }
+  .pace-drawer .pace-apply-btn { flex:1; }
   @media (max-width:1023px) {
     .ov-bento > .c8, .ov-bento > .c4 { grid-column:span 12; }
   }
@@ -2990,6 +3175,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
 <symbol id="ic-right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
 <symbol id="ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 012-2h9"/></symbol>
 <symbol id="ic-alert" viewBox="0 0 24 24"><path d="M12 4l9 16H3L12 4zM12 10v4M12 17h.01"/></symbol>
+<symbol id="ic-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/></symbol>
 <symbol id="ic-dice" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h.01M15 15h.01M15 9h.01M9 15h.01"/></symbol>
 <symbol id="ic-file" viewBox="0 0 24 24"><path d="M7 3h7l4 4v14H7zM14 3v4h4"/></symbol>
 <symbol id="ic-usb" viewBox="0 0 24 24"><path d="M12 3v14M9.5 6L12 3l2.5 3M7 9v3l5 3M17 8v3l-5 3"/><circle cx="12" cy="19" r="2"/></symbol>
@@ -3268,18 +3454,18 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           </div>
           <p class="xs st hidden" id="ob-detect-mempool-status" role="status"></p>
           <div id="ob-explorer-msg"></div>
-          <div class="note ob-startos-note mta" id="ob-explorer-startos-note">
-            <span><b>StartOS note:</b> <span class="mono">10.0.3.1</span> is container-internal for server-side reads and price fetches; clickable browser links need a browser-reachable LAN IP, <span class="mono">.local</span>, or <span class="mono">.onion</span> Mempool URL.</span>
+          <div class="note ob-startos-note mta hidden" id="ob-explorer-startos-note">
+            <span><b>StartOS note:</b> links open in your browser, so they need an address it can reach: the <span class="mono">.local</span> or <span class="mono">.onion</span> address StartOS gives Mempool, or its LAN IP.</span>
           </div>
         </section>
 
         <section class="card fx c6" id="ob-price-card" aria-labelledby="ob-price-h">
           <div class="ch"><h2 id="ob-price-h">Dollar values</h2><span class="sub">optional · approximate, next to bitcoin amounts</span></div>
           <div class="ob-price-radios" role="radiogroup" aria-label="Dollar values">
-            <label class="cc"><input type="radio" name="ob-price-mode" value="off" checked onchange="renderOnboardingPriceForm()"><span><span class="cc-title">Off</span><span class="cc-sub">No dollar values and no price requests.</span></span></label>
-            <label class="cc"><input type="radio" name="ob-price-mode" value="manual" onchange="renderOnboardingPriceForm()"><span><span class="cc-title">A price I type</span><span class="cc-sub">No network at all; update it anytime in Settings.</span></span></label>
-            <label class="cc"><input type="radio" name="ob-price-mode" value="fetch" onchange="renderOnboardingPriceForm()"><span><span class="cc-title">Fetch over Tor</span><span class="cc-sub">One public request every 10 minutes at most. No wallet data.</span></span></label>
-            <label class="cc"><input type="radio" name="ob-price-mode" value="mempool" onchange="renderOnboardingPriceForm()"><span><span class="cc-title">My own mempool instance</span><span class="cc-sub">Reads BTC/USD directly from your LAN mempool (or .onion over Tor).</span></span></label>
+            <label class="cc"><input type="radio" name="ob-price-mode" value="off" checked onchange="obPriceModeChanged()"><span><span class="cc-title">Off</span><span class="cc-sub">No dollar values and no price requests.</span></span></label>
+            <label class="cc"><input type="radio" name="ob-price-mode" value="manual" onchange="obPriceModeChanged()"><span><span class="cc-title">A price I type</span><span class="cc-sub">No network at all; update it anytime in Settings.</span></span></label>
+            <label class="cc"><input type="radio" name="ob-price-mode" value="fetch" onchange="obPriceModeChanged()"><span><span class="cc-title">Fetch over Tor</span><span class="cc-sub">One public request every 10 minutes at most. No wallet data.</span></span></label>
+            <label class="cc"><input type="radio" name="ob-price-mode" value="mempool" onchange="obPriceModeChanged()"><span><span class="cc-title">My own mempool instance</span><span class="cc-sub">Reads BTC/USD directly from your LAN mempool (or .onion over Tor).</span></span></label>
           </div>
           <div id="ob-price-manual-row" class="ob-price-extra hidden">
             <label class="fl" for="ob-price-manual">Price · US dollars per bitcoin</label>
@@ -3291,7 +3477,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           </div>
           <div id="ob-price-mempool-row" class="ob-price-extra hidden">
             <label class="fl" for="ob-price-custom">Your mempool base URL</label>
-            <input id="ob-price-custom" class="in mono" spellcheck="false" autocomplete="off" placeholder="http://umbrel.local:3006/">
+            <input id="ob-price-custom" class="in mono" spellcheck="false" autocomplete="off" placeholder="http://umbrel.local:3006/" aria-describedby="ob-price-startos-say" oninput="syncObPriceStartosSay()">
+            <p id="ob-price-startos-say" class="xs st field-help hidden"><span class="mono">startos-mempool</span> is the Mempool on this box. Longship looks up its address each time it asks for the price.</p>
             <div class="ob-mempool-chips" id="ob-price-mempool-chips"></div>
           </div>
           <div id="ob-price-msg"></div>
@@ -3371,7 +3558,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <div id="old-single">
             <p id="old-key-intro" class="field-help">Watch-only: paste the source account xpub.</p>
             <p id="old-device-intro" class="field-help hidden">Connect your hardware wallet, pick its address type and account, then import.</p>
-            <div id="old-hw-picker-wrap" class="hw-picker-row hidden"><label class="fl" for="old-hw-device">Hardware wallet</label><select id="old-hw-device" class="in hw-device-select" onchange="selectHwDevice(this.value)"></select></div>
+            <div id="old-hw-picker-wrap" class="hw-picker-row hidden"><span class="fl" id="old-hw-device-lbl">Hardware wallet</span><div id="old-hw-device" class="hw-pick" role="radiogroup" aria-labelledby="old-hw-device-lbl"></div></div>
             <div id="old-key-entry"><label class="fl" for="old-xpub">Account public key (xpub / tpub)</label><input id="old-xpub" class="in mono" spellcheck="false" autocomplete="off" placeholder="xpub… / tpub…"></div>
             <div class="wza-fields">
               <div><label class="fl" for="old-st">Address type</label>
@@ -3394,7 +3581,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
               <button type="button" class="btn hidden" id="old-import-device" onclick="importHwWallet('old',this)">Connect hardware wallet</button>
               <button type="button" class="btn gh hidden" id="old-import-cancel" onclick="closeWalletImport('old')">Cancel</button>
             </div>
-            <p id="hw-note-old" class="c-hint hidden"></p>
+            <div id="hw-note-old" class="c-hint hidden"></div>
           </div>
           <div id="old-multi" class="hidden">
             <details class="why" id="old-multi-why"><summary>why</summary>
@@ -3417,7 +3604,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
       <section class="wz-section card fx c6" id="wz-3" data-section="destination" aria-label="Destination wallet">
         <div class="rw wz-card-top">
           <span class="chip">destination</span>
-          <span class="sub">a fresh wallet, verified on your device</span>
+          <span class="sub" id="new-sub">a fresh wallet</span>
           <span class="sp"></span>
           <span class="wz-stored-pill" id="new-status-pill"><span class="s o st">loading…</span></span>
         </div>
@@ -3427,11 +3614,18 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
         </div>
         <div class="wz-stored-body hidden" id="new-stored">
           <div id="new-addr-verify" class="hidden">
-            <div class="hw-verify-row">
-              <select id="verify-hw-device" class="in hw-device-select hw-picker-sm" aria-label="Hardware wallet for address verification" onchange="selectHwDevice(this.value)"></select>
-              <button type="button" class="btn gh sm" id="new-verify-device-btn" onclick="verifyDestAddressOnDevice(this)">Verify on device</button>
+            <details class="advanced hidden" id="new-verify-fold"><summary>This key is from a hardware wallet? Check the address on its screen</summary>
+              <p class="field-help">Connect the device that holds this key. It shows the first receive address on its own screen, and Longship compares it with the one above. Optional.</p>
+              <div id="new-verify-fold-slot"></div>
+            </details>
+            <div id="new-verify-controls">
+              <div id="verify-hw-device" class="hw-pick sm" role="radiogroup" aria-label="Hardware wallet for address verification"></div>
+              <div class="hw-verify-row">
+                <button type="button" class="btn gh sm" id="new-verify-device-btn" onclick="verifyDestAddressOnDevice(this)">Show the address on my Trezor</button>
+                <button type="button" class="btn qt" id="new-verify-other-btn" onclick="destVerifyUseAnother()">use another device</button>
+              </div>
+              <div id="new-verify-device-msg" class="c-hint" role="status" aria-live="polite"></div>
             </div>
-            <div id="new-verify-device-msg" class="c-hint" role="status" aria-live="polite"></div>
           </div>
           <div id="new-captured"></div>
           <div id="new-ms-verify"></div>
@@ -3457,7 +3651,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <div id="new-single">
             <p id="new-key-intro" class="field-help">Watch-only: paste the destination account xpub. Never a seed.</p>
             <p id="new-device-intro" class="field-help hidden">Connect the destination hardware wallet, pick its address type and account, then import. The key is shown on the device screen.</p>
-            <div id="new-hw-picker-wrap" class="hw-picker-row hidden"><label class="fl" for="new-hw-device">Hardware wallet</label><select id="new-hw-device" class="in hw-device-select" onchange="selectHwDevice(this.value)"></select></div>
+            <div id="new-hw-picker-wrap" class="hw-picker-row hidden"><span class="fl" id="new-hw-device-lbl">Hardware wallet</span><div id="new-hw-device" class="hw-pick" role="radiogroup" aria-labelledby="new-hw-device-lbl"></div></div>
             <div id="new-key-entry"><label class="fl" for="new-xpub">Account public key (xpub / tpub)</label><input id="new-xpub" class="in mono" spellcheck="false" autocomplete="off" placeholder="xpub… / tpub…"></div>
             <div class="wza-fields">
               <div><label class="fl" for="new-st">Address type</label>
@@ -3478,7 +3672,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
               <button type="button" class="btn hidden" id="new-import-device" onclick="importHwWallet('new',this)">Connect hardware wallet</button>
               <button type="button" class="btn gh hidden" id="new-import-cancel" onclick="closeWalletImport('new')">Cancel</button>
             </div>
-            <p id="hw-note-new" class="c-hint hidden"></p>
+            <div id="hw-note-new" class="c-hint hidden"></div>
           </div>
           <div id="new-multi" class="hidden">
             <div class="note wn"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-alert"/></svg><span>Multisig device verification is not yet tested on hardware. Complete the signet rehearsal before using a mainnet multisig destination.</span></div>
@@ -3494,7 +3688,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <div id="ms-form-panel" class="hidden">
               <div class="wza-fields">
                 <div><label class="fl" for="ms-k">Signatures required</label><select id="ms-k" class="in" onchange="this.dataset.auto='0'"></select></div>
-                <div><label class="fl" for="ms-hw-device">Hardware wallet <span class="c-faint">· for cosigner fetch</span></label><select id="ms-hw-device" class="in hw-device-select" onchange="selectHwDevice(this.value)"></select></div>
+                <div class="hw-pick-field"><span class="fl" id="ms-hw-device-lbl">Hardware wallet <span class="c-faint">· for cosigner fetch</span></span><div id="ms-hw-device" class="hw-pick" role="radiogroup" aria-labelledby="ms-hw-device-lbl"></div></div>
               </div>
               <div id="ms-rows"></div>
               <div class="c-actions wza-actions"><button type="button" class="btn gh sm" id="ms-add" onclick="msAddRow();document.querySelector('#ms-rows .ms-row:last-child .ms-key').focus()">+ Add cosigner</button></div>
@@ -3506,7 +3700,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             </div>
           </div>
           <div id="new-msg" role="status" aria-live="polite"></div>
-          <details class="advanced"><summary>How to verify a destination</summary><p class="field-help">With a hardware wallet, compare the account key (or first receive address via Verify on device) on its screen with the one stored here — the device screen is the one surface a compromised computer cannot draw on. With a pasted key, independently compare the master fingerprint and the first receive address in your wallet software. Each migration output uses a fresh address from this wallet, checked against the chain for prior history before a plan commits. Importing again replaces the previous destination; only the latest import is ever paid.</p></details>
+          <details class="advanced"><summary>How to verify a destination</summary><p class="field-help">With a hardware wallet, compare the account key (or the first receive address, with the “Show the address” button) on its screen with the one stored here — the device screen is the one surface a compromised computer cannot draw on. With a pasted key, independently compare the master fingerprint and the first receive address in your wallet software. Each migration output uses a fresh address from this wallet, checked against the chain for prior history before a plan commits. Importing again replaces the previous destination; only the latest import is ever paid.</p></details>
         </div>
       </section>
 
@@ -3538,7 +3732,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
               <div class="coins-hl" id="coins-headline"><span class="fig2">Loading the coins…</span></div>
               <span class="sp"></span>
               <div class="sg hidden" role="group" aria-label="Coin selection" id="coin-mode">
-                <button type="button" id="coin-mode-all" aria-pressed="true" onclick="selAll(true)">Move everything</button>
+                <button type="button" id="coin-mode-all" aria-pressed="true" onclick="moveEverything()">Move everything</button>
                 <button type="button" id="coin-mode-custom" aria-pressed="false" onclick="chooseCoins()">Choose coins</button>
               </div>
             </div>
@@ -3554,12 +3748,23 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
                   <div><span class="h3">Coin list</span><span class="sub" id="coins-count"></span></div>
                   <div class="c-chips" id="coin-chips"></div>
                 </div>
+                <div class="coin-size hidden" id="coin-size">
+                  <label for="cf-from">Size from</label><input id="cf-from" class="in num" type="text" inputmode="decimal" spellcheck="false" autocomplete="off" placeholder="any" oninput="renderUtxoTable()">
+                  <label for="cf-to">to</label><input id="cf-to" class="in num" type="text" inputmode="decimal" spellcheck="false" autocomplete="off" placeholder="any" oninput="renderUtxoTable()">
+                  <span class="unit">BTC</span>
+                  <button type="button" class="btn qt" id="cf-clear" onclick="clearCoinSize()">Clear filter</button>
+                </div>
+                <div class="coin-match hidden" id="coin-match">
+                  <span id="coin-match-say" role="status"></span>
+                  <button type="button" class="btn sm" id="coin-match-only" onclick="selectMatching('only')">Select only these</button>
+                  <button type="button" class="btn qt" id="coin-match-add" onclick="selectMatching('add')">Add to selection</button>
+                  <button type="button" class="btn qt" id="coin-match-remove" onclick="selectMatching('remove')">Remove from selection</button>
+                </div>
                 <div id="utxo-list"></div>
+                <p class="c-hint hidden" id="coin-filter-note"></p>
                 <div class="c-actions wza-more hidden" id="coins-more"><button type="button" class="btn ghost gh sm" id="coins-more-btn" onclick="toggleCoinsExpanded()">Show all</button><span class="c-hint" id="coins-more-note"></span></div>
                 <details class="advanced hidden" id="coin-filter-panel"><summary>Filter the coin list</summary><p class="field-help">Filters change the view only. They do not change your selection.</p>
                   <div class="wza-filters" id="utxo-filters">
-                    <div><label for="uf-min">Minimum · sats</label><input id="uf-min" class="in" type="number" min="0" placeholder="0" oninput="renderUtxoTable()"></div>
-                    <div><label for="uf-max">Maximum · sats</label><input id="uf-max" class="in" type="number" min="0" placeholder="any" oninput="renderUtxoTable()"></div>
                     <div><label for="uf-conf">Min. confirmations</label><input id="uf-conf" class="in" type="number" min="0" placeholder="0" oninput="renderUtxoTable()"></div>
                     <div><label for="uf-type">Type</label><select id="uf-type" class="in" onchange="renderUtxoTable()"><option value="">all</option><option value="receive">receive</option><option value="change">change</option></select></div>
                     <div><label for="uf-addr">Address or transaction</label><input id="uf-addr" class="in" type="search" spellcheck="false" autocomplete="off" placeholder="search…" oninput="renderUtxoTable()"></div>
@@ -3677,26 +3882,31 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           </div>
         </div>
 
-        <aside class="card col c4 plan-est-rail" id="plan-estimate-rail" aria-label="Live estimate">
-          <div class="ch"><h2 class="h2">Estimate</h2><span class="sub">live · follows every change</span></div>
+        <aside class="card col c4 plan-est-rail" id="plan-estimate-rail" aria-label="Live estimate" data-saved="false">
+          <div class="ch rail-live"><h2 class="h2">Estimate</h2><span class="sub">live · follows every change</span></div>
           <div id="dial-preview" class="est-body pending" role="status">Loading an estimate for your selected coins…</div>
-          <p class="plan-choice-summary" id="plan-choice-summary" role="status"></p>
-          <button type="button" class="btn plan-gen-btn" id="generate-plan" onclick="genPlan(this)">Create plan &amp; review</button>
-          <p class="xs st plan-gen-sub">Creating a plan does not sign or send it.</p>
+          <p class="plan-choice-summary rail-live" id="plan-choice-summary" role="status"></p>
+          <button type="button" class="btn plan-gen-btn rail-live" id="generate-plan" onclick="genPlan(this)">Create plan &amp; review</button>
+          <p class="xs st plan-gen-sub rail-live">Creating a plan does not sign or send it.</p>
           <div id="plan-gen-msg" role="status" aria-live="polite"></div>
+          <div class="ch rail-saved"><h2 class="h2">Saved plan</h2><span class="sub">locked</span></div>
+          <dl class="kv plan-saved-kv rail-saved" id="plan-saved-figures"></dl>
+          <button type="button" class="btn plan-gen-btn rail-saved" id="open-saved-review" onclick="setPlanMode('review')">Open saved review →</button>
+          <p class="xs st plan-gen-sub rail-saved">To change coins, pace or fees, use Edit plan…</p>
         </aside>
       </div>
 
-      <div class="dockbar" id="plan-phone-dock" aria-label="Live estimate summary">
+      <div class="dockbar" id="plan-phone-dock" aria-label="Live estimate summary" data-saved="false">
         <div class="dockbar-detail hidden" id="plan-dock-detail"></div>
         <div class="dockbar-row">
           <span class="b" id="dock-txs">—</span>
           <span class="st" aria-hidden="true">·</span>
           <span id="dock-dur">≈ —</span>
           <span class="sp"></span>
-          <button type="button" class="btn qt sm" id="dock-est-toggle" aria-expanded="false" aria-controls="plan-dock-detail" aria-label="Show the full estimate" onclick="togglePlanDockEstimate()">Estimate<svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-down"/></svg></button>
+          <button type="button" class="btn qt sm" id="dock-est-toggle" aria-expanded="false" aria-controls="plan-dock-detail" aria-label="Show the full estimate" onclick="togglePlanDockEstimate()"><span id="dock-est-lbl">Estimate</span><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-down"/></svg></button>
         </div>
-        <button type="button" class="btn" id="dock-generate-plan" onclick="genPlan(this)">Create plan &amp; review</button>
+        <button type="button" class="btn rail-live" id="dock-generate-plan" onclick="genPlan(this)">Create plan &amp; review</button>
+        <button type="button" class="btn rail-saved" id="dock-open-review" onclick="setPlanMode('review')">Open saved review →</button>
       </div>
     </div>
 
@@ -3717,60 +3927,70 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
       </div>
       <div id="plan-approve-msg" role="status" aria-live="polite"></div>
       <div id="plan-summary">
-        <div class="plan-rev-meta">
-          <p id="review-status" class="c-hint" role="status"></p>
-          <div class="c-actions">
-            <button type="button" class="btn qt sm" onclick="loadPlanSummary()">Refresh review</button>
-            <button type="button" class="btn qt sm" onclick="show('viz')">Full timeline →</button>
-          </div>
-        </div>
         <section class="card hidden" id="plan-empty">
           <p class="sub" style="margin:0">No saved plan yet. <button type="button" class="btn qt sm" onclick="setPlanMode('configure')">Configure a plan →</button></p>
         </section>
         <div class="g12 plan-rev-grid" id="plan-body">
-          <div class="col c8 plan-rev-left">
-            <section class="card plan-rev-hero" aria-label="Plan summary">
-              <div class="c-headline"><b class="num" id="p-txs">—</b><span>transactions over <b id="p-dur">—</b><span id="p-history" class="c-faint"></span></span></div>
-              <div class="rw plan-rev-facts">
-                <span><span id="p-amount">—</span> <span id="p-amount-l">in the plan</span></span>
-                <span><span id="p-fee">—</span> <span id="p-fee-l">in fees</span></span>
-                <span><span class="b num" id="p-outs">—</span> <span id="p-outs-l">outputs</span></span>
-                <span><span class="b num" id="p-score">—</span> heuristic score / 1.0</span>
+          <section class="card c12 plan-rev-hero" aria-label="Saved plan">
+            <div class="ch plan-rev-head">
+              <h2 class="h2">Saved plan</h2>
+              <span class="sub" id="p-history"></span>
+              <span class="sp"></span>
+              <div class="plan-rev-actions">
+                <p id="review-status" class="c-hint" role="status"></p>
+                <button type="button" class="btn qt sm" onclick="loadPlanSummary()">Refresh review</button>
+                <button type="button" class="btn qt sm" onclick="show('viz')">Full timeline →</button>
               </div>
-              <p class="plan-rev-dates" id="p-dates"></p>
-            </section>
-            <section class="card" aria-label="Schedule">
-              <div class="ch">
-                <h2 class="h2">Schedule</h2>
-                <span class="sub" id="p-sched-kind">send windows, counted from Start</span>
-                <span class="sp"></span>
-                <span class="sub" id="p-sched-sub">not started</span>
+            </div>
+            <dl class="plan-figs">
+              <div class="plan-fig"><dt>Transactions</dt><dd class="v" id="p-txs">—</dd><dd class="s">over <span id="p-dur">—</span></dd></div>
+              <div class="plan-fig"><dt>Amount</dt><dd class="v" id="p-amount">—</dd><dd class="s" id="p-amount-l">in the plan</dd></div>
+              <div class="plan-fig"><dt>Fees</dt><dd class="v" id="p-fee">—</dd><dd class="s" id="p-fee-l"></dd></div>
+              <div class="plan-fig"><dt>New coins</dt><dd class="v" id="p-outs">—</dd><dd class="s" id="p-outs-l">outputs</dd></div>
+            </dl>
+            <p class="plan-rev-dates" id="p-dates"></p>
+          </section>
+          <section class="card" id="plan-sched" aria-label="Schedule">
+            <div class="ch">
+              <h2 class="h2">Schedule</h2>
+              <span class="sub" id="p-sched-kind">send windows, counted from Start</span>
+              <span class="sp"></span>
+              <span class="sub" id="p-sched-sub">not started</span>
+            </div>
+            <div id="p-timeline"></div>
+          </section>
+          <section class="card hidden" id="p-pace" role="status" aria-label="Usual range"></section>
+          <section class="card c12 hidden" id="plan-notes" aria-label="Notes on this plan">
+            <div class="ch"><h2 class="h2">Notes on this plan</h2></div>
+            <div class="plan-notes-list" id="plan-notes-list"></div>
+          </section>
+          <section class="card c12 plan-rev-priv" aria-label="Privacy estimate and limits">
+            <div class="ch">
+              <h2 class="h2">Privacy estimate and limits</h2>
+              <span class="sub"><span class="num" id="p-score">—</span> <span id="p-score-sub">heuristic score · not a measure of anonymity</span></span>
+            </div>
+            <div class="plan-priv-cols">
+              <div>
+                <h3 class="plan-priv-h">What this plan does</h3>
+                <p class="wb-notes" id="p-notes"></p>
+                <div class="plan-checks" id="p-checks"></div>
               </div>
-              <div id="p-timeline"></div>
-            </section>
-            <section class="card plan-rev-txs" aria-label="Transactions">
-              <div class="ch">
-                <h2 class="h2">Transactions</h2>
-                <span class="sub" id="p-fee-table"></span>
-                <span class="sp"></span>
-                <span class="sub">open a row to check inputs → outputs</span>
+              <div>
+                <h3 class="plan-priv-h">What it does not do</h3>
+                <div class="note wn" id="plan-limits"></div>
+                <div class="plan-priv-more"><button type="button" class="btn qt sm" onclick="show('help')"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-right"/></svg><span>How the privacy model works →</span></button></div>
               </div>
-              <div id="p-flows"></div>
-            </section>
-          </div>
-          <div class="col c4 plan-rev-right">
-            <section class="card hidden" id="p-pace" role="status" aria-label="Usual range"></section>
-            <section class="card plan-rev-priv" aria-label="Privacy estimate and limits">
-              <div class="ch">
-                <h2 class="h2">Privacy estimate and limits</h2>
-                <span class="sub" id="p-score-sub">not a measure of anonymity</span>
-              </div>
-              <p class="wb-notes" id="p-notes"></p>
-              <div class="plan-checks" id="p-checks"></div>
-              <div class="note wn" id="plan-limits"></div>
-              <div class="plan-priv-more"><button type="button" class="btn qt sm" onclick="show('help')"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-right"/></svg><span>Privacy guide →</span></button></div>
-            </section>
-          </div>
+            </div>
+          </section>
+          <section class="card c12 plan-rev-txs" aria-label="Transactions">
+            <div class="ch">
+              <h2 class="h2">Transactions</h2>
+              <span class="sub" id="p-fee-table"></span>
+              <span class="sp"></span>
+              <span class="sub">open a row to check inputs → outputs</span>
+            </div>
+            <div id="p-flows"></div>
+          </section>
         </div>
       </div>
     </div>
@@ -3805,7 +4025,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <div id="sign-phone-list" class="sign-phone-list"></div>
           </section>
 
-          <section class="card sign-selected-card hidden" id="sign-selected-card" aria-label="Selected transaction">
+          <div id="sign-open-park" class="hidden">
+          <section class="sign-open" id="sign-open" aria-label="Transaction details">
             <div class="ch">
               <h2 class="h2" id="sign-sel-title">Transaction</h2>
               <span class="sub" id="sign-sel-sub">compare every value with the device before you confirm</span>
@@ -3817,6 +4038,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <div id="sign-sel-meta" class="sign-sel-meta"></div>
             <div id="sign-sel-actions" class="sign-sel-actions"></div>
           </section>
+          </div>
         </div>
 
         <aside class="card col c4 sign-dock" id="sign-dock" aria-label="Signing dock">
@@ -3865,12 +4087,12 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
                   <span style="min-width:0;flex:1"><span class="b" id="usb-device-name" style="display:block">Trezor</span><span class="sub" id="usb-device-sub">connected in this browser</span></span>
                   <span id="usb-device-status"><span class="s ok"><i></i>ready</span></span>
                 </div>
-                <select id="sign-hw-device" class="in hw-device-select hw-picker-sm" aria-label="Hardware wallet" onchange="selectHwDevice(this.value)"></select>
+                <div id="sign-hw-device" class="hw-pick sm" role="radiogroup" aria-label="Hardware wallet"></div>
               </div>
               <div id="usb-next-line" class="sub"></div>
               <div class="stp" id="usb-steps">
                 <b>1</b><span>Press Sign. The device shows one output at a time, then the fee and the total.</span>
-                <b>2</b><span>Compare each address and amount with the values on the left.</span>
+                <b>2</b><span>Compare each address and amount with the open row in the queue.</span>
                 <b>3</b><span>Confirm on the device. Reject, and this transaction stays unsigned; those already signed stay held.</span>
               </div>
               <button type="button" class="btn" id="sign-all-hw" onclick="signAllHw(this)">Sign all on Trezor</button>
@@ -3881,25 +4103,42 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <div id="sign-panel-ext" class="sign-tab-panel hidden" role="tabpanel" aria-labelledby="sign-tab-ext">
               <div>
                 <span class="b" id="external-title">Sparrow, hardware suite or any PSBT signer</span>
-                <p class="sub" id="sign-method-help" style="margin-top:2px">Copy or download each prepared PSBT into your signer, then drop the signed .psbt files or paste the results below.</p>
+                <p class="sub" id="sign-method-help" style="margin-top:2px">Download the prepared transactions, sign them in your signer, then bring the signed files back.</p>
               </div>
-              <div id="batch-area" class="col" style="gap:10px">
-                <div id="batch-input" class="col" style="gap:10px">
-                  <div id="batch-psbts" class="wb-psbts"></div>
-                  <div id="psbt-dropzone" class="dz" role="button" tabindex="0" aria-label="Drop signed .psbt files here or press to choose files" onclick="document.getElementById('batch-file').click()">
-                    <svg class="ic" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-upload"/></svg>
-                    <span class="b">Drop signed .psbt files here</span>
-                    <span class="xs st">or click to choose files — binary .psbt or text, single or batch</span>
+              <div id="batch-area" class="col" style="gap:14px">
+                <div id="batch-input" class="col" style="gap:14px">
+                  <div class="ext-step" id="ext-step-1">
+                    <div class="ext-step-h"><b>1</b><span>Take the unsigned transactions to your signer</span></div>
+                    <p class="ext-note" id="ext-none">Nothing is prepared yet. Prepare the transactions in the Prepare tab first.</p>
+                    <button type="button" class="btn hidden" id="psbt-zip" onclick="downloadAllPsbts()"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-download"/></svg><span>Download all</span></button>
+                    <button type="button" class="linkish ext-alt hidden" id="psbt-txt" onclick="downloadPsbts()">or as one text file</button>
+                    <div class="ext-one hidden" id="ext-one">
+                      <span>Only transaction <b class="num" id="ext-one-n"></b></span>
+                      <span class="sp"></span>
+                      <button type="button" class="btn ghost gh sm" id="ext-one-copy" data-psbt-copy="">Copy</button>
+                      <button type="button" class="btn ghost gh sm" id="ext-one-file" data-psbt-download="">.psbt</button>
+                    </div>
+                    <p class="ext-note hidden" id="ext-one-help">Open a row in the queue to pick another transaction.</p>
                   </div>
-                  <input type="file" id="batch-file" class="hidden" multiple accept=".psbt,.txt,application/octet-stream,text/plain" aria-label="Open signed PSBT files" onchange="loadBatchSignedFiles(this.files); this.value='';">
-                  <div>
-                    <label class="fl" for="batch-signed" id="batch-signed-l">Signed results</label>
-                    <textarea id="batch-signed" rows="3" class="in mono" spellcheck="false" autocomplete="off" placeholder="paste each signed result on its own line"></textarea>
-                  </div>
-                  <button type="button" class="btn" id="ext-submit-btn" onclick="submitBatch(this)">Validate &amp; hold signed results</button>
-                  <div class="rw" style="gap:8px;justify-content:space-between">
-                    <button type="button" class="linkish hidden" id="psbt-download" onclick="downloadPsbts()">Download all unsigned PSBTs (.txt)</button>
-                    <span class="xs st">Matched by inputs and validated against the plan.</span>
+                  <div class="ext-step" id="ext-step-2">
+                    <div class="ext-step-h"><b>2</b><span>Bring the signed ones back</span></div>
+                    <div id="psbt-dropzone" class="dz" role="button" tabindex="0" aria-label="Drop signed .psbt files here or press to choose files" onclick="document.getElementById('batch-file').click()">
+                      <svg class="ic" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-upload"/></svg>
+                      <span class="b">Drop signed .psbt files here</span>
+                      <span class="xs st">or click to choose files · one or many · binary .psbt or text</span>
+                    </div>
+                    <input type="file" id="batch-file" class="hidden" multiple accept=".psbt,.txt,application/octet-stream,text/plain" aria-label="Open signed PSBT files" onchange="holdSignedFiles(this.files); this.value='';">
+                    <button type="button" class="linkish ext-alt" id="ext-paste-toggle" aria-expanded="false" aria-controls="ext-paste" onclick="toggleExtPaste()">Paste signed text instead</button>
+                    <div class="ext-paste hidden" id="ext-paste">
+                      <div>
+                        <label class="fl" for="batch-signed" id="batch-signed-l">Signed results</label>
+                        <textarea id="batch-signed" rows="3" class="in mono" spellcheck="false" autocomplete="off" placeholder="paste each signed result on its own line" oninput="syncWizardPrimary()"></textarea>
+                      </div>
+                      <button type="button" class="btn" id="ext-submit-btn" onclick="submitBatch(this)">Validate &amp; hold signed results</button>
+                    </div>
+                    <div class="c-bar" id="ext-bar-wrap" role="progressbar" aria-label="Transactions signed and held" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="ext-bar"></i></div>
+                    <p class="ext-progress" id="ext-progress" role="status"></p>
+                    <p class="ext-note">Each one is matched by its inputs and checked against the plan as it arrives.</p>
                   </div>
                 </div>
               </div>
@@ -4167,7 +4406,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <span class="sp"></span>
           <div class="c-chips" id="viz-chips" role="group" aria-label="Show transactions"></div>
         </div>
-        <div class="c-table-wrap"><table class="c-table" id="viz-table"><thead><tr><th scope="col">Status</th><th scope="col">#</th><th scope="col">Window</th><th scope="col">Sent</th><th scope="col">Confirmed</th><th scope="col">Amount</th></tr></thead><tbody id="viz-rows"></tbody></table></div>
+        <div class="c-table-wrap"><table class="c-table row-table viz-table" id="viz-table"><thead><tr><th scope="col">Status</th><th scope="col">#</th><th scope="col">Window</th><th scope="col">Sent</th><th scope="col">Confirmed</th><th scope="col">Amount</th></tr></thead><tbody id="viz-rows"></tbody></table></div>
       </section>
     </div>
   </section>
@@ -4182,8 +4421,14 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <span id="connect-status-detail"></span>
             <span class="conn-head-actions" id="connect-head-actions">
               <button type="button" class="btn qt sm hidden" id="connect-retest" onclick="loadChainStatus(true)">Test again</button>
-              <button type="button" class="btn gh sm" id="connect-edit-toggle" aria-expanded="true" aria-controls="conn-editor" onclick="toggleConnEditor()">Edit connection<svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-down"/></svg></button>
             </span>
+            <div class="conn-checks hidden" id="conn-checks">
+              <details class="advanced connect-adv" id="conn-checks-fold" open><summary>Show each check</summary><ol class="hw-steps" id="conn-checks-list" aria-label="Each check of the connection test"></ol></details>
+            </div>
+          </div>
+
+          <div class="nd nd-under hidden" id="conn-offered">
+            <div class="nd-head"><p class="nd-say" role="status"><span id="conn-offered-say"></span></p><button type="button" class="btn sm" id="conn-offered-use" onclick="useOfferedNode(this)">Use the new address</button></div>
           </div>
 
           <section class="nd nd-under hidden" id="conn-detect" data-state="idle" aria-label="Detect my node"></section>
@@ -4192,6 +4437,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <div class="conn-cols">
               <div class="conn-col" aria-labelledby="read-heading">
                 <div class="h3" id="read-heading">Read balances from</div>
+                <div id="conn-read-found" class="hidden"></div>
+                <div id="conn-read-controls">
                 <p class="sub">The server that answers address queries.</p>
                 <div class="conn-seg" role="group" aria-label="Read connection">
                   <label class="conn-seg-opt"><input type="radio" name="wz-read" value="local" onchange="wzConnChanged(true)"><span>Own node</span></label>
@@ -4206,24 +4453,37 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
                 <div id="wz-node-ack-row" class="note wn hidden">
                   <label style="display:flex;align-items:center;gap:10px;color:inherit;margin:0;cursor:pointer"><input type="checkbox" id="wz-node-ack" onchange="connectionEdited()">I understand clearnet is not private</label>
                 </div>
+                </div>
               </div>
 
               <div class="conn-col" aria-labelledby="send-heading">
                 <div class="h3" id="send-heading">Send transactions through</div>
-                <p class="sub">Where signed transactions are handed to the network.</p>
-                <div class="conn-seg" role="group" aria-label="Sending connection">
-                  <label class="conn-seg-opt"><input type="radio" name="wz-send" value="same" onchange="wzConnChanged(true)"><span>Same server</span></label>
-                  <label class="conn-seg-opt"><input type="radio" name="wz-send" value="pool" onchange="wzConnChanged(true)"><span>Tor server pool</span></label>
-                </div>
-                <p id="wz-send-same-note" class="field-help"></p>
-                <div id="wz-pb-row" class="hidden">
-                  <label class="opt"><input type="checkbox" id="wz-pb" onchange="wzConnChanged(true)"><span>My node sends privately (Bitcoin Core private broadcast)</span></label>
-                  <details class="why" id="pb-why"><summary>why</summary>
-                    <p class="field-help">Tick only when all three hold: Bitcoin Core <b>31.1 or later</b> (31.0 can leak your IP); <b>Peer Settings → private broadcast</b> is on; and Core reaches Tor or I2P. Each transaction leaves on its own short-lived Tor or I2P connection, never from your node's IP. Longship cannot see Core's settings and records this route as <i>declared</i>. <a href="#" onclick="showHelpSection('help-private-broadcast');return false">How to check</a></p>
-                  </details>
+                <p class="sub" id="send-sub">Where signed transactions are handed to the network.</p>
+                <div class="send-pick">
+                  <div class="send-choice" role="radiogroup" aria-labelledby="send-heading">
+                    <div class="send-box" id="send-box-pool">
+                      <input type="radio" name="wz-send" value="pool" aria-labelledby="send-pool-name" aria-describedby="send-pool-say" onchange="wzConnChanged(true)">
+                      <i class="send-mark" aria-hidden="true"></i>
+                      <b id="send-pool-name">Public Tor servers</b>
+                      <p id="send-pool-say">Separate Tor circuits per send, each to a public server. Your node's IP is not involved.</p>
+                      <p class="send-count"><span id="pool-selection-count">No servers chosen yet</span> · <button type="button" class="linkish" id="browse-send-servers" aria-label="Change the sending servers" onclick="openServerDirectory('send')">change</button></p>
+                    </div>
+                    <div class="send-box" id="send-box-same">
+                      <input type="radio" name="wz-send" value="same" aria-labelledby="send-same-name" aria-describedby="wz-send-same-note" onchange="wzConnChanged(true)">
+                      <i class="send-mark" aria-hidden="true"></i>
+                      <b id="send-same-name">My own node</b>
+                      <p id="wz-send-same-note"></p>
+                      <div id="wz-pb-row" class="hidden">
+                        <label class="opt"><input type="checkbox" id="wz-pb" onchange="wzConnChanged(true)"><span>My node sends privately (Bitcoin Core private broadcast)</span></label>
+                        <details class="why" id="pb-why"><summary>why</summary>
+                          <p class="field-help">Tick only when all three hold: Bitcoin Core <b>31.1 or later</b> (31.0 can leak your IP); <b>Peer Settings → private broadcast</b> is on; and Core reaches Tor or I2P. Each transaction leaves on its own short-lived Tor or I2P connection, never from your node's IP. Longship cannot see Core's settings and records this route as <i>declared</i>. <a href="#" onclick="showHelpSection('help-private-broadcast');return false">How to check</a></p>
+                        </details>
+                      </div>
+                    </div>
+                  </div>
                 </div>
                 <div id="wz-pool-row" class="hidden">
-                  <div class="connect-pool"><div><strong id="pool-selection-count">No sending servers yet</strong><span id="pool-selection-hint" class="field-help">Choose servers from the list.</span></div><button type="button" class="btn gh sm" id="browse-send-servers" onclick="openServerDirectory('send')">Choose sending servers</button></div>
+                  <p id="pool-selection-hint" class="field-help"></p>
                   <p id="wz-pool-src" class="field-help"></p>
                   <details class="advanced connect-adv" id="pool-editor"><summary>Edit server addresses</summary>
                     <label class="fl" for="wz-pool">One server per line</label>
@@ -4328,8 +4588,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
         <div class="ch"><h2 id="tool-tz-heading">Scan from a hardware wallet</h2><span class="sub">nothing to paste</span></div>
         <p class="c-lead">Reads the account xpub and master fingerprint from a connected hardware wallet and checks both branches on your node, read-only.</p>
         <div class="tool-fields">
-          <div><label class="fl" for="tool-hw-device">Hardware wallet</label>
-            <select id="tool-hw-device" class="in hw-device-select" onchange="selectHwDevice(this.value)"></select></div>
+          <div class="hw-pick-field"><span class="fl" id="tool-hw-device-lbl">Hardware wallet</span>
+            <div id="tool-hw-device" class="hw-pick" role="radiogroup" aria-labelledby="tool-hw-device-lbl"></div></div>
           <div><label class="fl" for="tool-tz-st">Address type</label>
             <select id="tool-tz-st" class="in">
               <option value="wpkh" selected>Native SegWit · BIP84</option>
@@ -4481,8 +4741,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
         <label class="fl" for="explorer-base">Explorer base URL · this vault</label>
         <div class="rw" style="align-items:stretch">
           <input id="explorer-base" class="in mono" style="flex:1;min-width:200px;width:auto" spellcheck="false" autocomplete="off" placeholder="https://192.168.1.10:4080/" aria-describedby="explorer-status">
-          <button type="button" class="btn" style="margin-top:0" onclick="saveExplorerSetting(this)">Save explorer</button>
-          <button type="button" class="btn ghost gh" style="margin-top:0" onclick="saveExplorerSetting(this,true)">Clear</button>
+          <button type="button" class="btn" onclick="saveExplorerSetting(this)">Save explorer</button>
+          <button type="button" class="btn ghost gh" onclick="saveExplorerSetting(this,true)">Clear</button>
         </div>
         <p id="explorer-status" class="xs st field-help" style="margin-top:10px">No explorer set: references show Copy only.</p>
         <div id="explorer-msg"></div>
@@ -4520,7 +4780,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <select id="price-source" class="in" onchange="renderPriceForm()"><option value="kraken">Kraken, over Tor</option><option value="coinbase">Coinbase, over Tor</option><option value="custom">My own mempool instance</option></select>
           <input id="price-custom" class="in mono hidden" spellcheck="false" autocomplete="off" placeholder="http://192.168.1.10:4080/" aria-label="Your mempool base URL"></div>
         <div class="rw" style="margin-top:12px">
-          <button type="button" class="btn ghost gh" style="margin-top:0" onclick="savePriceSetting(this)">Save</button>
+          <button type="button" class="btn ghost gh" onclick="savePriceSetting(this)">Save</button>
           <span id="price-status" class="xs st">Dollar values are off.</span>
         </div>
         <div id="price-msg"></div>
@@ -4617,7 +4877,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
         <section class="c-sec" id="help-private-broadcast" aria-labelledby="help-private-broadcast-h">
           <div class="c-sec-h"><h2 id="help-private-broadcast-h">Private broadcast from your node</h2></div>
           <p><b>What it is.</b> Bitcoin Core 31 and later can send a transaction it is handed (<code>sendrawtransaction</code>, which is what your Electrum server calls) only over Tor or I2P: one short-lived connection to a random peer per transaction, never from your node's IP, and two transactions never share a connection. Core keeps the transaction out of its own mempool until the network sends it back.</p>
-          <p><b>When to use it.</b> When the Tor server pool does not answer, or you prefer not to depend on public servers: Connection → Send transactions through → <i>Same server</i>, with your own node as the read server, and tick <i>My node sends privately</i>. The app's random timing still decides when each transaction goes out.</p>
+          <p><b>When to use it.</b> When the Tor server pool does not answer, or you prefer not to depend on public servers: Connection → Send transactions through → <i>My own node</i>, with your own node as the read server, and tick <i>My node sends privately</i>. The app's random timing still decides when each transaction goes out.</p>
           <p><b>The three conditions.</b> Bitcoin Core <b>31.1 or later</b> (31.0 could retry a failed connection without Tor and show your IP); <b>Peer Settings → private broadcast</b> on (StartOS: Bitcoin Core → Actions → Peer Settings); Core reaches <b>Tor or I2P</b> (I2P is a separate network and works when Tor is struggling). The app cannot see Core's settings, so the route is recorded as <i>declared</i>. If private broadcast is off, Core sends the normal way, to all its peers.</p>
           <p><b>How to check the first send.</b> Right after it, <code>bitcoin-cli getprivatebroadcastinfo</code> on the node lists the transaction while it is being sent; within minutes it is in the node's mempool. If it stays in that list and never reaches the mempool, Core cannot reach Tor or I2P: the app's re-sends do no harm (Core answers with the same txid), and after a few the transaction is reported stuck with this cause named.</p>
         </section>
@@ -4625,7 +4885,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <div class="c-sec-h"><h2 id="help-stuck-h">A transaction is stuck</h2></div>
           <p><b>No fee is raised after signing.</b> A replacement with a higher fee would link the transactions, so a transaction keeps the fee it was signed with. If the market rises above it, nodes may drop it from their mempools.</p>
           <p><b>What the app does.</b> It re-sends the same signed transaction at random moments: the first check comes 30 minutes to 3 hours after a send, then every 12 to 36 hours. It only ever uses the same three broadcast servers at most for one transaction. When the network has dropped it three times — or servers have refused it three times (its fee is below what they accept; after two refusals in a row the checks wait 12 to 36 hours) — Activity shows it as stuck.</p>
-          <p><b>If those three servers are gone.</b> When none of the three servers a transaction was shown to is in the pool, or none answers, Activity says so once (<i>cannot be re-sent</i>). The app will not show the transaction to a fourth server. Put one of the three back in the pool (Connection → Send transactions through → Choose sending servers), or send the signed transaction yourself through a node you trust.</p>
+          <p><b>If those three servers are gone.</b> When none of the three servers a transaction was shown to is in the pool, or none answers, Activity says so once (<i>cannot be re-sent</i>). The app will not show the transaction to a fourth server. Put one of the three back in the pool (Connection → Send transactions through → Public Tor servers → change), or send the signed transaction yourself through a node you trust.</p>
           <p><b>What you can do while it is in the mempool</b> (the Timeline shows it on the network, unconfirmed): from the new wallet, spend <b>one</b> output of that transaction, on its own, to yourself, with a high fee. Miners then take both. Sparrow offers this as a fee increase (CPFP) on an unconfirmed incoming transaction. <b>Never add an output of any other migration transaction to that spend</b> — that links the old coins again.</p>
           <p><b>If it has left the mempool,</b> a new spend cannot help yet: the app keeps re-sending it, and you can raise its fee the same way once it is back.</p>
         </section>
@@ -4840,7 +5100,7 @@ document.addEventListener("click", e=>{
   if(obFillPrice){
     const url=obFillPrice.dataset.obFillPrice||"";
     const inp=document.getElementById("ob-price-custom");
-    if(inp){ inp.value=url; document.getElementById("ob-price-msg").textContent=""; }
+    if(inp){ inp.value=url; document.getElementById("ob-price-msg").textContent=""; syncObPriceStartosSay(); }
     return;
   }
   const termTab = e.target.closest("[data-term-tab]");
@@ -4902,10 +5162,78 @@ async function exportLabels(){
   }catch(e){ toast("Label export failed: "+e.message, "err", 8000); }
   finally{ if(btn) btn.disabled=false; }
 }
+// `ok`: true = a finished result (green), false = an error (red), "note" = neutral: a line
+// about something still in flight, or a result that is neither (first-box-run 07).
 function msg(id, text, ok=false){
-  const el=document.getElementById(id); el.className=ok?"ok":"err";
+  const el=document.getElementById(id); el.className=ok==="note"?"note-line":ok?"ok":"err";
   el.setAttribute("role",ok?"status":"alert"); el.tabIndex=-1; el.textContent=text;
 }
+// ---------- The import step list (first-box-run 07) ----------
+// One list in a role's message line. A step appears when it is reached; the one in flight
+// carries the wait line and its words; a finished one a tick; a failed one turns red and ends
+// the list. Words, counts and times are written in place, so the wait line keeps its element.
+// Each step has two names: while it runs, and once it is done.
+const IMPORT_STEPS={
+  connect:["Connecting","Connected"],
+  unlock:["Unlocking on the device","Unlocked on the device"],
+  pairing:["Pairing with the device","Paired with the device"],
+  session:["Starting an encrypted session","Encrypted session started"],
+  passphrase:["Waiting for the passphrase on the device","Passphrase entered on the device"],
+  key:["Reading the account key","Account key read"],
+  "save-old":["Saving as the source wallet","Saved as the source wallet"],
+  "save-new":["Saving as the destination wallet","Saved as the destination wallet"],
+  scan:["Scanning addresses for coins","Addresses scanned"],
+};
+function importSteps(msgId){
+  const host=document.getElementById(msgId);
+  host.className="hw-steps-host"; host.setAttribute("role","status"); host.tabIndex=-1;
+  const ol=document.createElement("ol"); ol.className="hw-steps";
+  host.replaceChildren(ol);
+  const rows=new Map(); let cur=null;
+  const part=(li,name)=>li.querySelector(".hw-step-"+name);
+  const finish=()=>{
+    if(!cur) return;
+    const li=rows.get(cur);
+    li.dataset.state="done"; part(li,"mark").textContent="✓"; part(li,"label").textContent=IMPORT_STEPS[cur][1];
+    part(li,"words").textContent=""; part(li,"note").textContent="";
+    cur=null;
+  };
+  // The device code narrates through `say`; where it knows a step boundary it calls
+  // `say.enter` (see hwStep). A plain status function has no `enter`, so the same device
+  // code serves the callers that show one line.
+  const say=text=>{ if(cur) part(rows.get(cur),"words").textContent=text; };
+  say.current=()=>cur;
+  say.enter=(key,tail)=>{
+    if(cur===key || rows.has(key)) return;
+    finish();
+    const li=document.createElement("li"); li.dataset.state="now"; li.dataset.step=key;
+    li.innerHTML=`<span class="hw-step-mark" aria-hidden="true">${lsWait()}</span><span class="hw-step-label"></span><span class="hw-step-tail"></span><span class="hw-step-words"></span><span class="hw-step-note"></span>`;
+    part(li,"label").textContent=IMPORT_STEPS[key][0];
+    ol.appendChild(li); rows.set(key,li); cur=key;
+    if(tail) say.tail(key,tail);
+  };
+  say.tail=(key,text)=>{ const li=rows.get(key); if(li) part(li,"tail").textContent=text; };
+  say.note=text=>{ if(cur) part(rows.get(cur),"note").textContent=text; };
+  // A count and a clock beside the current step, each in its own element.
+  say.progress=(count,time)=>{
+    if(!cur) return;
+    const tail=part(rows.get(cur),"tail");
+    if(!tail.querySelector(".hw-step-count")) tail.innerHTML=`<span class="hw-step-count" aria-hidden="true"></span><span class="hw-step-time" aria-hidden="true"></span>`; // not read out again every second
+    const c=tail.querySelector(".hw-step-count"), t=tail.querySelector(".hw-step-time");
+    if(c.textContent!==count) c.textContent=count;
+    if(t.textContent!==time) t.textContent=time;
+  };
+  say.done=finish;
+  say.fail=text=>{
+    if(!cur) say.enter("connect");
+    const li=rows.get(cur);
+    li.dataset.state="failed"; part(li,"mark").textContent="✕"; part(li,"words").textContent=text; part(li,"note").textContent="";
+    host.setAttribute("role","alert"); cur=null;
+  };
+  return say;
+}
+function hwStep(status, key, tail){ if(status && status.enter) status.enter(key, tail); }
+function hwStepTail(status, key, text){ if(status && status.tail && text) status.tail(key, text); }
 // ---------- toasts, dialogs, busy states, human time (UX pass 1) ----------
 // D93: what goes wrong on this page reaches the vault's log too — a script error, or an
 // error message shown here (a device that refused, a request that failed). The hardware
@@ -4970,8 +5298,8 @@ function openDialog({title, body, summary=null, bullets=null, code=null, input=n
       <h2 id="dlg-title">${esc(title)}</h2>${bodyHtml}${codeHtml}
       ${input?`<input id="dlg-in" aria-label="${esc(input)}" class="mono" type="${password?"password":"text"}" autocomplete="off" spellcheck="false" placeholder="${esc(input)}">`:""}
       <div class="dialog-actions">
-        <button class="btn ghost gh" id="dlg-no" style="margin-top:0">${esc(cancelText)}</button>
-        ${showOk?`<button class="btn" id="dlg-yes" style="margin-top:0">${esc(okText)}</button>`:""}
+        <button class="btn ghost gh" id="dlg-no">${esc(cancelText)}</button>
+        ${showOk?`<button class="btn" id="dlg-yes">${esc(okText)}</button>`:""}
       </div></div>`;
     root.style.display="flex";
     let closed=false;
@@ -5209,11 +5537,16 @@ async function refreshWiz(){
   drawStepper();
   return fresh;
 }
+// The plan detail last read, if it is the current plan's.
+function currentPlanDetail(){
+  const p = wiz.status && wiz.status.plan;
+  return (lastPlanDetail && (!p || p.id==null || lastPlanDetail.plan_id==null || lastPlanDetail.plan_id===p.id)) ? lastPlanDetail : null;
+}
 function wizApplyLocks(opts={}){
   const lockAt = wizLockedAt();
   const locked = !!lockAt;
   const p = wiz.status && wiz.status.plan;
-  const d = (lastPlanDetail && (!p || p.id==null || lastPlanDetail.plan_id==null || lastPlanDetail.plan_id===p.id)) ? lastPlanDetail : null;
+  const d = currentPlanDetail();
   const cfgLock = document.getElementById("plan-cfg-lockbar");
   if(cfgLock) cfgLock.classList.toggle("hidden", !locked);
   for(const id of ["wz-4","plan-scope","wz-5"]){
@@ -5236,23 +5569,19 @@ function wizApplyLocks(opts={}){
     if(el) el.disabled = locked;
   }
   document.querySelectorAll('#plan-scope input[type="checkbox"]').forEach(cb => { cb.disabled = locked; });
-  const pickAll = document.getElementById("pick-all");
-  if(pickAll) pickAll.disabled = locked;
+  renderCoinMatch(); // the header box, the size fields and the filter buttons
   document.querySelectorAll('#utxo-list input.pick').forEach(cb => {
     cb.disabled = locked || cb.dataset.planned === "1";
   });
-  let dialChanged = false, shapeChanged = false;
   if(locked){
     const lockedDial = currentPlanPaceDial(p, d);
     if(lockedDial !== null && dialEl){
-      dialChanged = dialEl.value !== String(lockedDial);
       dialEl.value = String(lockedDial);
       const dialV = document.getElementById("dial-v");
       if(dialV) dialV.textContent = String(lockedDial);
     }
     if(d && d.output_shape && wholeEl && splitEl){
       const isWhole = d.output_shape === "whole";
-      shapeChanged = wholeEl.checked !== isWhole;
       wholeEl.checked = isWhole;
       splitEl.checked = !isWhole;
       const minBox = document.getElementById("min-output-box");
@@ -5279,13 +5608,47 @@ function wizApplyLocks(opts={}){
         feeHi.value = "";
       }
     }
-    if(shapeChanged && previewOther && d && previewOther.output_shape === d.output_shape){
-      const tmp = previewAll; previewAll = previewOther; previewOther = tmp;
-    }
-    if((dialChanged || shapeChanged) && previewAll) renderDialPreview();
   }
+  renderSavedPlanRail(locked, p, d);
   renderPlanCurrency();
   if(locked && wiz.step===2 && !opts.fromSummary){ loadPlanSummary(); }
+}
+// first-box-run 16: with the plan locked, the rail and the phone dock show the saved plan in
+// place of a live estimate: every coin is planned, so there is nothing to estimate. The
+// figures come from the saved plan; one the plan detail has not given yet reads "—".
+function renderSavedPlanRail(locked, p, d){
+  const rail=document.getElementById("plan-estimate-rail"), dock=document.getElementById("plan-phone-dock");
+  const was=rail.dataset.saved==="true";
+  rail.dataset.saved=dock.dataset.saved=String(locked);
+  rail.setAttribute("aria-label", locked?"Saved plan":"Live estimate");
+  dock.setAttribute("aria-label", locked?"Saved plan summary":"Live estimate summary");
+  document.getElementById("dock-est-toggle").setAttribute("aria-label", locked?"Show the saved plan's figures":"Show the full estimate");
+  document.getElementById("dock-est-lbl").textContent=locked?"Figures":"Estimate";
+  document.getElementById("dial-chart-fold").classList.toggle("hidden", locked);
+  if(!locked){ if(was) togglePlanDockEstimate(false); return; }
+  // An estimate still on its way belongs to the settings before the lock: drop it.
+  ++previewRequest; clearTimeout(previewTimer); previewAll=null; previewOther=null;
+  const dial=currentPlanPaceDial(p, d), ps=d&&d.pace_spread;
+  const n=d&&isNum(d.tx_count)?+d.tx_count:p&&isNum(p.tx_count)?+p.tx_count:null;
+  const shape=d&&d.output_shape?(d.output_shape==="whole"?" · whole coins":" · split outputs"):"";
+  const usual=ps&&Array.isArray(ps.completion_secs)&&isNum(ps.completion_secs[1])?+ps.completion_secs[1]:null;
+  const span=usual!==null?usual:d?planFromStart(d):null;
+  const rows=[
+    ["Transactions", n===null?"—":`<span class="num">${n}</span>`],
+    ["Pace", dial===null?"—":`<span class="num">${dial}</span> of 10${shape}`],
+    [usual!==null||!d?"Usually finishes in":"Start to last send", span===null?"—":`≈ ${esc(fmtSpan(span))}`],
+    ["Total fee", d&&isNum(d.total_fee_sats)?`<span class="num">${(+d.total_fee_sats).toLocaleString()}</span> sats`:"—"],
+  ];
+  const html=rows.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
+  const box=document.getElementById("plan-saved-figures"); if(box.innerHTML!==html) box.innerHTML=html;
+  document.getElementById("dock-txs").textContent=n===null?"Saved plan":`${n} transaction${n===1?"":"s"}`;
+  document.getElementById("dock-dur").textContent=span===null?"locked":`≈ ${fmtSpan(span)}`;
+  document.getElementById("plan-dock-detail").innerHTML=`<dl class="kv plan-saved-kv">${html}</dl>`;
+  document.getElementById("dial-guide").textContent="";
+  document.getElementById("dial-fee-sub").textContent="saved with the plan";
+  document.getElementById("dial-fee-src").textContent=(!ps?"saved with the plan":ps.redraw==="manual_fee"?"your manual range":"the fee estimate when the plan was created")+".";
+  syncPlanPhoneSummary();
+  if(utxoCache.length) renderCoinsSummary(); // the Coins headline reads the saved plan too
 }
 // The Review step's top state banner + header Continue gate from the current-plan rule (D57).
 function renderPlanCurrency(){
@@ -5296,21 +5659,24 @@ function renderPlanCurrency(){
   document.getElementById("plan-lockbar").classList.toggle("hidden", !lockAt || history);
   document.getElementById("plan-draftbar").classList.toggle("hidden", !current || !!lockAt || history);
   document.getElementById("plan-history-note").classList.toggle("hidden", !history);
-  document.getElementById("p-history").textContent = history ? " — previous migration (completed)" : "";
+  renderPlanNotes();
+  document.getElementById("p-history").textContent = history ? "previous migration (completed)" : "";
   updateWizardNavigation();
 }
 // After a reset the DOM must not keep the discarded plan's numbers or PSBTs: Review and
 // Sign are unreachable until genPlan, and when they come back they render fresh.
 function clearPlanViews(){
   reviewReady=false; reviewedPlanId=null; lastPlanDetail=null; startPlanDetail=null; startLastSt=null; startLastEng=null;
+  planNotes={planId:null, notes:[]}; reviewChartModel=null;
   for(const id of ["p-amount","p-score","p-txs","p-fee","p-dur","p-outs"]) document.getElementById(id).textContent="—";
-  for(const id of ["p-dates","p-pace","p-timeline","p-fee-table","p-flows","p-notes","p-checks","plan-approve-msg","batch-msg","batch-psbts","batch-results","sign-list","sign-phone-list","sign-now","sign-sel-body","sign-sel-meta","sign-sel-actions"]){
+  signSelectedId=null; signDefaultPicked=false; placeSignOpen();
+  for(const id of ["sign-sel-body","sign-sel-meta","sign-sel-actions"]) signSet(id,"");
+  for(const id of ["p-dates","p-pace","p-timeline","p-fee-table","p-flows","p-notes","p-checks","plan-approve-msg","batch-msg","batch-results","sign-list","sign-phone-list","sign-now"]){
     const el=document.getElementById(id); if(el) el.innerHTML="";
   }
   document.getElementById("p-pace").className="card hidden";
   document.getElementById("sign-now").classList.add("hidden"); signingNowText=""; signingNowId=null;
-  document.getElementById("sign-selected-card").classList.add("hidden");
-  signSelectedId=null; signSelectedPsbtCache.clear(); signSelectedText=""; signDockUserPicked=false;
+  signSelectedPsbtCache.clear(); signSelectedText=""; signDockUserPicked=false;
   toggleSignSheet(false);
   document.getElementById("batch-area").classList.add("hidden");
   clearTimeout(prepPollTimer); prepPollTimer=null; renderPrep(null); document.getElementById("prep-list").innerHTML="";
@@ -5356,8 +5722,9 @@ function wizGo(n, opts={}){
   }
   // Lazy-load step content.
   // D102: a saved connection that passed its test moments ago is not tested again just
-  // because wallets was re-entered — every test is another round of contacts.
-  if(n===1){ if(connectionFresh()) renderConnectionDraft(); else loadChainStatus(false); }
+  // because wallets was re-entered — every test is another round of contacts — and one
+  // still running is not started over.
+  if(n===1) enterConnection();
   if(n===2){ loadUtxos(); renderPlanScope().then(()=>loadDialPreview(true)); loadPlanSummary(); }
   if(n===3){ loadSign(); }
   if(n===4){ refreshWiz8(); }
@@ -5456,18 +5823,17 @@ function syncWizardPrimary(){
       if(curScreen==="onboarding") save.classList.toggle("gh", !wzConnDirty);
     }
     if(retest){
-      const primaryBad=!wzConnDirty && (connState==="bad" || connState==="unknown");
-      retest.classList.toggle("qt", connState==="ok");
-      retest.classList.toggle("ghost", !primaryBad && connState!=="ok");
+      // In vault setup the step's own button is the one primary action, also after a failure.
+      // Taking the box's new address comes before testing the old one again.
+      const quiet=connState==="ok" || (connState==="bad" && !!offeredNode());
+      const primaryBad=curScreen!=="onboarding" && !wzConnDirty && (connState==="bad" || connState==="unknown");
+      retest.classList.toggle("qt", quiet);
+      retest.classList.toggle("ghost", !primaryBad && !quiet);
       retest.classList.toggle("gh", false);
     }
     if(curScreen==="onboarding"){
       const obNext=document.getElementById("ob-next-btn");
-      const ready=connState==="ok" && !wzConnDirty;
-      if(obNext){
-        obNext.classList.toggle("ghost", !ready);
-        obNext.classList.toggle("gh", !ready);
-      }
+      if(obNext){ obNext.classList.remove("ghost"); obNext.classList.remove("gh"); }
     }
     return;
   }
@@ -5503,9 +5869,9 @@ function syncWizardPrimary(){
     const build=document.getElementById("build-all-btn");
     const prepNext=document.getElementById("dock-prep-next");
     const hw=document.getElementById("sign-all-hw");
-    const extSubmit=document.getElementById("ext-submit-btn");
+    const extSubmit=document.getElementById("ext-submit-btn"), extZip=document.getElementById("psbt-zip");
     const start7=document.querySelector("#start-card-7 .btn");
-    [build,prepNext,hw,extSubmit,start7,next].filter(Boolean).forEach(b=>{ b.classList.add("ghost"); b.classList.add("gh"); });
+    [build,prepNext,hw,extSubmit,extZip,start7,next].filter(Boolean).forEach(b=>{ b.classList.add("ghost"); b.classList.add("gh"); });
     const st=(signData&&signData.st)||wiz.status||{};
     const p=st.plan||null, eng=st.engine||{};
     const rows=(signData&&signData.rows)||[];
@@ -5519,8 +5885,10 @@ function syncWizardPrimary(){
       if(signDockTab==="prep") candidates=[build,prepNext];
       else if(signDockTab==="usb") candidates=[hw];
       else if(signDockTab==="ext"){
-        const hasExtWork=psbtItems.length>0 || rows.some(x=>x.state==="awaiting_signature") || !!(document.getElementById("batch-signed")?.value?.trim());
-        candidates=hasExtWork?[extSubmit]:[];
+        // Pasted text waiting for its button comes first; otherwise the download is the step.
+        const pasted=!!(document.getElementById("batch-signed")?.value?.trim());
+        const hasExtWork=psbtItems.length>0 || rows.some(x=>x.state==="awaiting_signature") || pasted;
+        candidates=!hasExtWork?[]:pasted?[extSubmit,extZip]:[extZip,extSubmit];
       }
     }
   } else if(wiz.step===4){
@@ -5798,7 +6166,7 @@ async function refreshWiz8(){
   if(!startLastSt){
     const sub=document.getElementById("track-sub"), n=document.getElementById("track-n");
     if(n) n.textContent="—";
-    if(sub && !sub.querySelector(":scope > .ls-wait")){ sub.textContent="loading…"; lsWaiting(sub, true); }
+    lsWaitSay(sub, "loading…");
     placeTrackSlots("empty");
   }
   try{
@@ -6193,7 +6561,11 @@ function isRegtestNetwork(){ return activeNetwork()==="regtest"; }
 function detectedExplorerCandidates(){
   return (detectState.report?.candidates||[]).filter(c=>c && c.kind==="explorer" && c.url);
 }
+// True from the user's first edit of the explorer field: from then on the field is theirs, and
+// an emptied one stays empty. Only "Use for links" in step 1 hands it back.
+let obExplorerTouched=false;
 function obExplorerInput(){
+  obExplorerTouched=true;
   const m=document.getElementById("ob-explorer-msg");
   if(m) m.textContent="";
 }
@@ -6202,11 +6574,42 @@ function renderOnboardingMempoolSuggestions(){
   const expChips=document.getElementById("ob-mempool-chips");
   const priceChips=document.getElementById("ob-price-mempool-chips");
   if(expChips){
-    expChips.innerHTML=cands.map(c=>`<button type="button" class="ob-mempool-chip" data-ob-fill-explorer="${esc(c.url)}">Use ${esc(c.label||"local mempool")} (${esc(c.url)})</button>`).join("");
+    expChips.innerHTML=cands.filter(c=>c.link_url).map(c=>`<button type="button" class="ob-mempool-chip" data-ob-fill-explorer="${esc(c.link_url)}">Use ${esc(c.label||"local mempool")} (${esc(c.link_url)})</button>`).join("");
   }
   if(priceChips){
-    priceChips.innerHTML=cands.map(c=>`<button type="button" class="ob-mempool-chip" data-ob-fill-price="${esc(c.url)}">Use ${esc(c.label||"local mempool")}</button>`).join("");
+    priceChips.innerHTML=cands.map(c=>`<button type="button" class="ob-mempool-chip" data-ob-fill-price="${esc(explorerPriceSource(c))}">Use ${esc(c.label||"local mempool")}</button>`).join("");
   }
+}
+// Where dollar values come from for a found explorer. The StartOS Mempool is named, never
+// addressed: the server reaches it over the container bridge, on a port StartOS assigns and
+// may change, and resolves the name at each fetch (first-box-run 02).
+const STARTOS_MEMPOOL_SOURCE="startos-mempool";
+function explorerPriceSource(c){
+  return c.preset==="startos"?STARTOS_MEMPOOL_SOURCE:c.url;
+}
+// Step 2 offers a found StartOS Mempool pre-filled (first-box-run 10): links from the address
+// a browser can open, dollar values from the named source. Only fields the user has not
+// touched and the vault has not saved; nothing is saved before "Save & continue".
+let obPriceTouched=false;
+function obPriceModeChanged(){
+  obPriceTouched=true;
+  renderOnboardingPriceForm();
+}
+function prefillOnboardingStartosMempool(){
+  const c=detectedExplorerCandidates().find(x=>x.preset==="startos");
+  if(!c) return;
+  const expIn=document.getElementById("ob-explorer-base");
+  if(expIn && c.link_url && !obExplorerTouched && !expIn.value.trim() && !localExplorerBase) expIn.value=c.link_url;
+  if(activeNetwork()!=="bitcoin" || obPriceTouched || (priceSetting && priceSetting.mode && priceSetting.mode!=="off")) return;
+  const off=document.querySelector('input[name="ob-price-mode"][value="off"]'), own=document.querySelector('input[name="ob-price-mode"][value="mempool"]');
+  const custom=document.getElementById("ob-price-custom");
+  if(!off || !off.checked || !own || !custom || custom.value.trim()) return;
+  own.checked=true;
+  custom.value=STARTOS_MEMPOOL_SOURCE;
+}
+function syncObPriceStartosSay(){
+  const say=document.getElementById("ob-price-startos-say");
+  if(say) say.classList.toggle("hidden", (document.getElementById("ob-price-custom")?.value||"").trim()!==STARTOS_MEMPOOL_SOURCE);
 }
 function renderOnboardingPriceForm(){
   const mainnet=activeNetwork()==="bitcoin";
@@ -6227,13 +6630,23 @@ function renderOnboardingPriceForm(){
     const custom=document.getElementById("ob-price-custom");
     if(custom && !custom.value.trim()){
       const expVal=(document.getElementById("ob-explorer-base")?.value||"").trim();
-      const firstCand=detectedExplorerCandidates()[0]?.url||"";
-      const suggestion=firstCand || expVal;
+      const first=detectedExplorerCandidates()[0];
+      const suggestion=(first?explorerPriceSource(first):"") || expVal;
       if(suggestion) custom.value=suggestion;
     }
   }
+  syncObPriceStartosSay();
   const pm=document.getElementById("ob-price-msg");
   if(pm) pm.textContent="";
+}
+// The examples and the note name only what the machine Longship runs on can have: a StartOS
+// box has no umbrel.local, and only its user needs to hear which address links take.
+function renderOnboardingStep2Place(){
+  const startos=detectOnStartos();
+  document.getElementById("ob-explorer-startos-note")?.classList.toggle("hidden", !startos);
+  const expIn=document.getElementById("ob-explorer-base"), custom=document.getElementById("ob-price-custom");
+  if(expIn) expIn.placeholder=startos?"https://192.168.1.10:4080/":"http://umbrel.local:3006/ or https://192.168.1.10:4080/";
+  if(custom) custom.placeholder=startos?"http://192.168.1.10:4080/":"http://umbrel.local:3006/";
 }
 function renderOnboardingStep2(){
   if(!obStep2Initialized){
@@ -6259,8 +6672,10 @@ function renderOnboardingStep2(){
     }
   } else {
     const expIn=document.getElementById("ob-explorer-base");
-    if(expIn && !expIn.value.trim() && localExplorerBase) expIn.value=localExplorerBase;
+    if(expIn && !obExplorerTouched && !expIn.value.trim() && localExplorerBase) expIn.value=localExplorerBase;
   }
+  renderOnboardingStep2Place();
+  prefillOnboardingStartosMempool();
   renderOnboardingMempoolSuggestions();
   renderOnboardingPriceForm();
 }
@@ -6268,12 +6683,17 @@ async function detectOnboardingMempool(btn){
   const st=document.getElementById("ob-detect-mempool-status");
   try{
     await probeLocalNodes(btn);
+    prefillOnboardingStartosMempool();
     renderOnboardingPriceForm();
     const found=detectedExplorerCandidates();
     if(st){
       st.classList.remove("hidden");
-      st.textContent=found.length
+      st.textContent=found.some(c=>c.preset==="startos")
+        ? "Found the Mempool on this StartOS box."
+        : found.length
         ? `Found ${found.length} local Mempool instance${found.length===1?"":"s"} — click a chip above to fill.`
+        : detectOnStartos()
+        ? "No Mempool answered on this StartOS box."
         : "No local Mempool server answered on localhost or your LAN.";
     }
   }catch(e){
@@ -6282,6 +6702,7 @@ async function detectOnboardingMempool(btn){
 }
 function resetOnboardingStep2Form(){
   obStep2Initialized=false;
+  obPriceTouched=false; obExplorerTouched=false;
   const expIn=document.getElementById("ob-explorer-base"); if(expIn) expIn.value="";
   const expMsg=document.getElementById("ob-explorer-msg"); if(expMsg) expMsg.textContent="";
   const priceMsg=document.getElementById("ob-price-msg"); if(priceMsg) priceMsg.textContent="";
@@ -6311,13 +6732,12 @@ function renderOnboardingScreen(){
     ind2.classList.toggle("cur", onboardingStep===2);
     if(onboardingStep===2) ind2.setAttribute("aria-current","step"); else ind2.removeAttribute("aria-current");
   }
-  if(btn2) btn2.disabled=!(onboardingStep===1 && !regtest && connState==="ok" && !wzConnDirty);
+  if(btn2) btn2.disabled=!(onboardingStep===1 && !regtest && obStep1Ready());
   if(step1El) step1El.classList.toggle("hidden", onboardingStep!==1);
   if(step2El) step2El.classList.toggle("hidden", onboardingStep!==2);
   if(onboardingStep===1){
     mountConnectionPanel("ob-conn-host","onboarding");
-    if(connectionFresh()) renderConnectionDraft();
-    else if(connState!=="testing") loadChainStatus(false);
+    enterConnection();
   } else {
     renderOnboardingStep2();
   }
@@ -6327,10 +6747,14 @@ function renderOnboardingScreen(){
 function syncOnboardingControls(){
   const regtest=isRegtestNetwork();
   const nextBtn=document.getElementById("ob-next-btn"), hint=document.getElementById("ob-step-1-hint"), btn2=document.getElementById("ob-step-btn-2");
-  const ready=connState==="ok" && !wzConnDirty;
+  // One button (first-box-run 08): it saves the draft and tests it, and once the saved
+  // connection has passed it is the way on. It waits for a send route to be picked.
+  const ready=obStep1Ready(), picked=!!wzSend(), testing=connState==="testing" && !wzConnDirty;
   if(nextBtn){
-    nextBtn.textContent=regtest?"Continue to Wallets →":"Continue →";
-    nextBtn.disabled=!ready || onboardingSaving;
+    const label=!ready?"Save & test →":regtest?"Continue to Wallets →":"Continue →";
+    if(nextBtn.querySelector(":scope > .ls-wait")) lsWaitSay(nextBtn, label);
+    else if(nextBtn.textContent!==label) nextBtn.textContent=label;
+    if(!nextBtn.classList.contains("busy")) nextBtn.disabled=onboardingSaving || (!ready && (!picked || testing));
   }
   if(btn2) btn2.disabled=!(onboardingStep===1 && !regtest && ready);
   const skipBtn=document.getElementById("ob-skip-btn"), finBtn=document.getElementById("ob-finish-btn"), backBtn=document.getElementById("ob-back-btn");
@@ -6338,16 +6762,16 @@ function syncOnboardingControls(){
   if(finBtn) finBtn.disabled=onboardingSaving;
   if(backBtn) backBtn.disabled=onboardingSaving;
   if(hint){
-    hint.textContent=wzConnDirty?"Save & test your connection changes to continue."
-      :connState==="testing"?"Checking the saved Bitcoin connection…"
-      :connState==="bad"?"Fix and test your connection to continue."
-      :connState!=="ok"?"Test the connection to continue."
+    hint.textContent=!ready && !picked?"Pick how to send first."
+      :testing?"Testing the connection…"
+      :!ready && connState==="bad" && !wzConnDirty?"The connection is not working. Fix it above, then save & test again."
+      :!ready?"Nothing is saved until you press the button."
       :regtest?"Local regtest connection verified — continue directly to Wallets."
       :"Connection verified — continue to optional Explorer & Dollar values.";
   }
 }
 function goOnboardingStep(step){
-  if(step===2 && (isRegtestNetwork() || connState!=="ok" || wzConnDirty)) return;
+  if(step===2 && (isRegtestNetwork() || !obStep1Ready())) return;
   onboardingStep=step===2?2:1;
   renderOnboardingScreen();
   document.getElementById("page-title").focus({preventScroll:true});
@@ -6376,7 +6800,10 @@ async function completeOnboarding(btn){
   }
 }
 async function onboardingStep1Next(btn){
-  if(connState!=="ok" || wzConnDirty) return;
+  if(!obStep1Ready()){
+    if(wzSend()) await saveNode(btn);
+    return;
+  }
   if(isRegtestNetwork()){
     await completeOnboarding(btn);
     return;
@@ -6810,8 +7237,11 @@ const LS_SCENES = {
 };
 
 // The wait line: 28 x 10 px of the same water. Put it before the words of a wait.
+// The wave runs from x = -28 to x = 49 (eleven 7-unit half-waves) and slides one 14-unit wave
+// left to right, so it covers the 28-unit box at every point of the loop and neither round
+// end is ever in view (first-box-run 17).
 function lsWait() {
-  return `<svg class="ls-wait" viewBox="0 0 28 10" aria-hidden="true" focusable="false"><g class="ls-wait-d"><path d="M-14 5q3.5 -5 7 0t7 0t7 0t7 0t7 0t7 0t7 0"></path></g></svg>`;
+  return `<svg class="ls-wait" viewBox="0 0 28 10" aria-hidden="true" focusable="false"><g class="ls-wait-d"><path d="M-28 5q3.5 -5 7 0t7 0t7 0t7 0t7 0t7 0t7 0t7 0t7 0t7 0t7 0"></path></g></svg>`;
 }
 // Place or remove the wait line at the start of an element; never inside Health footer, toasts, table rows or confirmation dialogs.
 function lsWaiting(el, on) {
@@ -6822,13 +7252,24 @@ function lsWaiting(el, on) {
   if (!on && have) have.remove();
 }
 
+// Say `text` behind a wait line. A mark already at the start of `el` stays the same element, so
+// its loop does not jump back to the start when the words are written again (first-box-run 17).
+function lsWaitSay(el, text) {
+  if (!el) return;
+  const have = el.querySelector(":scope > .ls-wait");
+  if (!have) { el.textContent = text; lsWaiting(el, true); return; }
+  while (have.nextSibling) have.nextSibling.remove();
+  while (have.previousSibling) have.previousSibling.remove();
+  have.after(text);
+}
+
 function lsResetWaitSlots(){
-  for(const id of ["old-status-pill","new-status-pill"]){ const p=document.getElementById(id); if(p) p.innerHTML=`<span class="s o st">${lsWait()}loading…</span>`; }
-  const pfRouteSt=document.getElementById("pf-route-st"); if(pfRouteSt){ pfRouteSt.className="s wn"; pfRouteSt.innerHTML=`${lsWait()}checking…`; }
-  const phoneCoinsSub=document.getElementById("phone-coins-sub"); if(phoneCoinsSub) phoneCoinsSub.innerHTML=`${lsWait()}loading…`;
-  const trackSub=document.getElementById("track-sub"); if(trackSub) trackSub.innerHTML=`${lsWait()}loading…`;
+  for(const id of ["old-status-pill","new-status-pill"]){ const p=document.getElementById(id); if(p && !p.querySelector(".ls-wait")) p.innerHTML=`<span class="s o st">${lsWait()}loading…</span>`; }
+  const pfRouteSt=document.getElementById("pf-route-st"); if(pfRouteSt){ pfRouteSt.className="s wn"; lsWaitSay(pfRouteSt, "checking…"); }
+  const phoneCoinsSub=document.getElementById("phone-coins-sub"); lsWaitSay(phoneCoinsSub, "loading…");
+  const trackSub=document.getElementById("track-sub"); lsWaitSay(trackSub, "loading…");
   const connWrap=document.getElementById("connect-status-wrap");
-  if(connWrap){ const strip=document.getElementById("connect-apply"); lsWaiting(connWrap, !strip || strip.dataset.state==="testing"); }
+  if(connWrap){ const strip=document.getElementById("connect-apply"); lsWaiting(connWrap, !strip || (strip.dataset.state==="testing" && !connChecks)); }
 }
 
 // Open water: n tildes with uneven gaps and a slow swell of brightness that runs along the row.
@@ -6857,7 +7298,7 @@ function show(s, opts={}){
   syncSidebarNav();
   document.getElementById("page-title").focus({preventScroll:true});
   window.scrollTo(0,0);
-  if(s==="onboarding"){renderOnboardingScreen();} if(s==="dash"){loadTxs();} if(s==="wizard"){refreshWiz(); if(wiz.step===4 && s!==prevScreen && !opts.skipStepRefresh) refreshWiz8();} if(s==="activity"){loadActivity();loadSends();} if(s==="viz"){loadViz();} if(s==="connection"){mountConnectionPanel("connection-panel-host","page"); if(connectionFresh()) renderConnectionDraft(); else loadChainStatus(false);} if(s==="settings"){syncThemeButtons();syncSidebarButtons();syncVaultIdentity();renderExplorerSetting();renderPriceForm();priceStatus();}
+  if(s==="onboarding"){renderOnboardingScreen();} if(s==="dash"){loadTxs();} if(s==="wizard"){refreshWiz(); if(wiz.step===4 && s!==prevScreen && !opts.skipStepRefresh) refreshWiz8();} if(s==="activity"){loadActivity();loadSends();} if(s==="viz"){loadViz();} if(s==="connection"){mountConnectionPanel("connection-panel-host","page"); enterConnection();} if(s==="settings"){syncThemeButtons();syncSidebarButtons();syncVaultIdentity();renderExplorerSetting();renderPriceForm();priceStatus();}
 }
 
 function lsMovingMarks() {
@@ -7099,8 +7540,7 @@ function setConnState(st){
     document.getElementById("tor-badge").className="health-trigger warn";
     setHealthDots("wn","wn");
   }
-  if(st==="ok"){ connTestedAt=Date.now(); connWasOk=true; }
-  else if(st==="bad"){ connWasOk=false; }
+  if(st==="ok") connTestedAt=Date.now();
   renderConnectionDraft();
 }
 // D102: how long a passed test of the saved connection stands before re-entering Connect
@@ -7108,6 +7548,12 @@ function setConnState(st){
 const CONNECT_FRESH_MS=5*60*1000;
 let connTestedAt=0;
 function connectionFresh(){ return connState==="ok" && Date.now()-connTestedAt<CONNECT_FRESH_MS; }
+// On a screen that shows the connection: a fresh result stands, a test still running (also one
+// waiting to try Tor again) is rejoined, and anything else is tested, quietly.
+function enterConnection(){
+  if(connectionFresh() || connState==="testing") renderConnectionDraft();
+  else loadChainStatus(false);
+}
 function torLooksBootstrapping(detail){
   return /proxy connect|proxy CONNECT failed|tls handshake|greeting|connect req|connect reply|reply drain|timed out|connection reset|connection closed|no HTTP response|read: /i.test(detail||"");
 }
@@ -7164,7 +7610,6 @@ function renderConnectionBadge(s,retryIn=0){
   setConnectionBadge(state,name,health,`${route} ${sending} ${node.detail||""} ${p.detail||""} Identity rotation ${rotation.configured?"on":"off"}.`.trim(),{node:nodeDot,tor:torDot});
 }
 function openConnectionSettings(){
-  connEditOpen=true;
   toggleConnectionPopover(false);
   toggleDrawer(false);
   show("connection");
@@ -7180,9 +7625,6 @@ function mountConnectionPanel(hostIdOrEl, mode="page"){
   renderConnectStatus();
   return panel;
 }
-function isStartOsBridge(status){
-  return !!(status && status.electrum_local && /^tcp:\/\/10\.0\.3\.1:\d+(?:\/|$)/.test(status.electrum_url||""));
-}
 const detectState={
   report:null,
   busy:false,
@@ -7193,7 +7635,13 @@ const detectState={
   savingPrevUrl:null,
   saveSeq:0,
   lastHtml:null,
+  // The fold of places that did not answer, as the user left it: the readout is drawn again
+  // whenever a row changes, and a fold drawn fresh would close.
+  moreOpen:false,
 };
+document.addEventListener("toggle", e=>{
+  if(e.target instanceof HTMLDetailsElement && e.target.matches("#conn-detect .nd-more")) detectState.moreOpen=e.target.open;
+}, true);
 function normConnUrl(u){
   return String(u||"").trim().replace(/\/+$/,"").toLowerCase();
 }
@@ -7210,8 +7658,10 @@ function savedOwnNodeUrl(){
   }
   return "";
 }
-function detectPlacesText(){
-  return isStartOsBridge(lastChainStatus)?"this machine, StartOS and umbrel.local":"this machine and umbrel.local";
+// On StartOS the server checks StartOS services only (first-box-run 02): the saved node, the
+// one it offers at a new address, and the box's Mempool. Chain status says so before the first check; the report says it after.
+function detectOnStartos(){
+  return !!(lastChainStatus && lastChainStatus.startos);
 }
 function detectReadoutState(){
   if(detectState.busy) return "busy";
@@ -7220,41 +7670,18 @@ function detectReadoutState(){
   return "idle";
 }
 function renderDetectReadout(){
-  const panel=document.getElementById("conn-panel");
-  const editor=document.getElementById("conn-editor");
   const nd=document.getElementById("conn-detect");
-  const headActions=document.getElementById("connect-head-actions");
-  const editBtn=document.getElementById("connect-edit-toggle");
   if(!nd) return;
-  const onboardingMode=!!panel && panel.dataset.mode==="onboarding";
-  const expanded=!onboardingMode || !editor || !editor.classList.contains("hidden");
   const state=detectReadoutState();
-  const stripTrigger=onboardingMode && !expanded && state==="idle";
-  const headTrigger=headActions?headActions.querySelector(":scope > #conn-detect-btn"):null;
-  if(stripTrigger){
-    nd.classList.add("hidden");
-    nd.dataset.state="idle";
-    if(detectState.lastHtml!==""){ nd.replaceChildren(); detectState.lastHtml=""; }
-    if(headActions && !headTrigger){
-      const btn=document.createElement("button");
-      btn.type="button";
-      btn.className="btn qt sm";
-      btn.id="conn-detect-btn";
-      btn.textContent="Detect my node";
-      headActions.insertBefore(btn, editBtn||null);
-    }
-    return;
-  }
-  if(headTrigger) headTrigger.remove();
   nd.classList.remove("hidden");
   nd.dataset.state=state;
-  const places=detectPlacesText();
+  const startos=detectOnStartos();
   let say="", right="", rowsHtml="", alsoHtml="", footHtml="";
   if(state==="idle"){
-    say=`<b>Running your own node?</b> Longship can check ${places} for it. Private addresses only, and no wallet data is sent.`;
+    say=`<b>Running your own node?</b> Longship can check ${startos?"this StartOS box for your node and Mempool":"this machine and umbrel.local for it"}. Private addresses only, and no wallet data is sent.`;
     right=`<button type="button" class="btn gh sm" id="conn-detect-btn"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-search"/></svg><span>Detect my node</span></button>`;
   }else if(state==="busy"){
-    say=`Checking ${places}…`;
+    say=startos?"Checking this StartOS box…":"Checking this machine and umbrel.local…";
   }else if(state==="error"){
     say="<b>Could not check.</b> Longship did not answer the request.";
     right=`<button type="button" class="btn gh sm" id="conn-detect-again">Try again</button>`;
@@ -7281,13 +7708,21 @@ function renderDetectReadout(){
     }else{
       say=`<b>${nodes.length} nodes answered</b>`;
     }
+    let noLink=false;
+    // An explorer is shown and saved by the address a browser can open (`link_url`). For the
+    // StartOS Mempool that is not the address the server probed, which is the container bridge.
     const renderExplorerRow=(c, sep)=>{
-      const name=c.label||c.url;
-      const inUse=!!savedExp && normConnUrl(c.url)===savedExp;
+      const link=c.link_url||"";
+      const name=c.label||link;
+      if(!link){
+        noLink=true;
+        return `<li class="nd-row${sep?" sep":""}" data-detect-kind="explorer"><span class="nd-dot" aria-hidden="true"></span><span class="nd-name">${esc(name)}</span><span class="nd-url nd-nolink">found, no address your browser can open</span><span class="nd-note">${esc(c.note||"")}</span><span class="nd-act"></span></li>`;
+      }
+      const inUse=!!savedExp && normConnUrl(link)===savedExp;
       const act=inUse
         ? `<span class="nd-tag">in use for links</span>`
-        : `<button type="button" class="btn gh sm" data-detect-apply="explorer" data-url="${esc(c.url)}" aria-label="${esc(`Use for links: ${name}`)}"${saving?" disabled":""}>Use for links</button>`;
-      return `<li class="nd-row${sep?" sep":""}" data-detect-kind="explorer" data-detect-url="${esc(c.url)}"><span class="nd-dot" aria-hidden="true"></span><span class="nd-name">${esc(name)}</span><span class="nd-url">${esc(c.url)}</span><span class="nd-note">${esc(c.note||"")}</span><span class="nd-act">${act}</span></li>`;
+        : `<button type="button" class="btn gh sm" data-detect-apply="explorer" data-url="${esc(link)}" aria-label="${esc(`Use for links: ${name}`)}"${saving?" disabled":""}>Use for links</button>`;
+      return `<li class="nd-row${sep?" sep":""}" data-detect-kind="explorer" data-detect-url="${esc(link)}"><span class="nd-dot" aria-hidden="true"></span><span class="nd-name">${esc(name)}</span><span class="nd-url">${esc(link)}</span><span class="nd-note">${esc(c.note||"")}</span><span class="nd-act">${act}</span></li>`;
     };
     const rowParts=[];
     if(nodes.length){
@@ -7309,8 +7744,10 @@ function renderDetectReadout(){
         rowParts.push(`<li class="nd-row" data-detect-kind="electrum" data-detect-url="${esc(c.url)}"><span class="nd-dot" aria-hidden="true"></span><span class="nd-name">${esc(name)}</span><span class="nd-url">${esc(c.url)}</span><span class="nd-note">${esc(c.note||"")}</span><span class="nd-act">${act}</span></li>`);
       }
       explorers.forEach((c, idx)=>rowParts.push(renderExplorerRow(c, idx===0)));
-      const missed=tried.filter(t=>t && !t.answered && t.address).map(t=>t.address);
-      if(missed.length) alsoHtml=`<p class="nd-also">no answer from ${esc(missed.join(" · "))}</p>`;
+      // A node answered. On StartOS nothing else is worth naming (first-box-run 10).
+      const missed=report.startos?[]:tried.filter(t=>t && !t.answered && t.address).map(t=>t.address);
+      // Elsewhere the places that did not answer are one folded line.
+      if(missed.length) alsoHtml=`<details class="advanced connect-adv nd-more"${detectState.moreOpen?" open":""}><summary>${missed.length} other ${missed.length===1?"place":"places"} did not answer</summary><p class="nd-also">${esc(missed.join(" · "))}</p></details>`;
     }else{
       const triedNodes=tried.filter(t=>t && t.kind==="electrum");
       for(const t of triedNodes){
@@ -7319,16 +7756,18 @@ function renderDetectReadout(){
         rowParts.push(`<li class="nd-row miss" data-detect-kind="electrum" data-detect-url="${esc(rowUrl)}"><span class="nd-dot" aria-hidden="true"></span><span class="nd-name">${esc(t.label||rowUrl)}</span><span class="nd-url">${esc(rowUrl)}</span><span class="nd-note">no answer</span><span class="nd-act"></span></li>`);
       }
       explorers.forEach((c, idx)=>rowParts.push(renderExplorerRow(c, triedNodes.length>0 && idx===0)));
-      footHtml=`<p class="nd-foot">Running one somewhere else? Type its private address under Read server address, for example <span style="font-family:var(--font-mono);font-size:12.5px">tcp://192.168.1.50:50001</span>.</p>`;
+      if(report.startos) footHtml=`<p class="nd-foot">Is electrs installed and running on this box?</p>`;
+      footHtml+=`<p class="nd-foot">Running one somewhere else? Type its private address under Read server address, for example <span style="font-family:var(--font-mono);font-size:12.5px">tcp://192.168.1.50:50001</span>.</p>`;
     }
     if(rowParts.length) rowsHtml=`<ul class="nd-rows">${rowParts.join("")}</ul>`;
+    if(noLink) footHtml+=`<p class="nd-foot">Give Mempool a LAN address in StartOS to use it for links.</p>`;
   }
   const html=`<div class="nd-head"><p class="nd-say" role="status">${state==="busy"?lsWait():""}<span>${say}</span></p>${right}</div>${rowsHtml}${alsoHtml}${footHtml}`;
   if(html!==detectState.lastHtml){ nd.innerHTML=html; detectState.lastHtml=html; }
 }
 async function probeLocalNodes(btn){
   const seq=++detectState.seq;
-  detectState.busy=true; detectState.error=false;
+  detectState.busy=true; detectState.error=false; detectState.moreOpen=false;
   renderDetectReadout();
   const host=window.location && window.location.hostname ? window.location.hostname : "";
   const body=host?{host_hint:host}:{};
@@ -7341,6 +7780,7 @@ async function probeLocalNodes(btn){
       candidates:Array.isArray(r.candidates)?r.candidates:[],
       tried:Array.isArray(r.tried)?r.tried:[],
       probedMs:typeof r.probed_ms==="number"?r.probed_ms:null,
+      startos:r.startos===true,
       checkedAt:Date.now(),
     };
     renderOnboardingMempoolSuggestions();
@@ -7364,6 +7804,7 @@ function clearDetectedNodes(){
     savingPrevUrl:null,
     saveSeq:detectState.saveSeq+1,
     lastHtml:null,
+    moreOpen:false,
   });
   renderOnboardingMempoolSuggestions();
   renderDetectReadout();
@@ -7377,13 +7818,15 @@ async function detectLocalNodes(){
   }
 }
 function fillDetectedElectrumDraft(url){
+  connReadOpen=true;
   wzSetRead("local");
   document.getElementById("wz-node-url").value=url;
   wzConnChanged(true);
 }
 async function applyDetectedElectrum(url){
   if(!url || detectState.savingUrl || detectState.checkingSaved) return;
-  if(wzConnDirty){
+  // During vault setup nothing is saved before the step's own button (first-box-run 08).
+  if(wzConnDirty || !onboardingCompleted){
     fillDetectedElectrumDraft(url);
     return;
   }
@@ -7449,7 +7892,6 @@ async function applyDetectedElectrum(url){
     wzConnDirty=false;
     savedConnectionForm=connectionFormSnapshot();
     savedConnectionValues=connectionFormValues();
-    connEditOpen=false;
   }else{
     savedConnectionValues={read:"local",send:"pool",url,pool:pool.join("\n"),ack:false,pb:false};
     savedConnectionForm=connectionSnapshotFrom(savedConnectionValues);
@@ -7471,26 +7913,73 @@ async function applyDetectedExplorer(url, btn){
   try{
     const r=await busy(btn, api("/settings/explorer",{method:"POST",body:JSON.stringify({explorer_base:url})}));
     localExplorerBase=r.explorer_base||null;
+    obExplorerTouched=false;
     renderExplorerSetting();
     renderDetectReadout();
   }catch(e){ toast("Could not save explorer: "+e.message,"err"); }
+}
+const TOR_DOWN_ON_STARTOS="Tor is not answering. On StartOS, install and start the Tor service.";
+// The retries ran out with Tor still not carrying traffic: said on the Tor route line.
+const TOR_GAVE_UP=`Still failing after ${TOR_RETRY_DELAYS_S.length} retries. Check that Tor is running and bootstrapped (its log says "Bootstrapped 100%"), then press Test again.`;
+// Vault setup, on opening the vault: a route saved before a refresh is on the form before the
+// test starts, which can take two minutes (first-box-run follow-ups 06). When this read fails
+// the test's own answer fills the form.
+async function loadSavedSendRoute(){
+  try{
+    const s=await api("/chain/status?probe=false");
+    if(!s.broadcast || !s.broadcast.saved) return;
+    obSendSaved=true;
+    fillConnectionForm(s);
+  }catch(_){}
+}
+// Put a /chain/status answer on the connection form as its saved state.
+function fillConnectionForm(s){
+  const bc=s.broadcast||{}, pool=document.getElementById("wz-pool");
+  document.getElementById("wz-node-url").value=s.electrum_url||"";
+  wzSetRead(s.electrum_local && (s.transport||"")==="local node"?"local":(s.tor_enabled?"tor":"clearnet"));
+  // A vault in setup with no send route of its own: what the server reports is the boot
+  // default, which is not a choice, so neither box is selected (first-box-run 08).
+  wzSetSend(sendUnchosen()?"":(bc.split?"pool":"same"));
+  // ...and its pool draft is the bundled list, which a later refill must not empty.
+  const bundledDraft=sendUnchosen() && !(bc.pool||[]).length;
+  if(!bundledDraft) pool.value=(bc.pool||[]).join("\n");
+  document.getElementById("wz-pb").checked=!sendUnchosen() && !!bc.private_broadcast;
+  wzConnChanged(false);
+  savedConnectionForm=connectionFormSnapshot(); savedConnectionValues=connectionFormValues();
+  if(bundledDraft && !pool.value.trim() && !wzPoolDefaultsLoaded) wzPoolDefaults();
 }
 // D100: the quiet test (a vault open, entering Connect) probes the node, Tor and ONE pool
 // server — the one the next send would try; a loud test (Save & test, Recheck, a failed
 // gate) probes the whole pool. A quiet test whose one server is silent asks the whole
 // pool once before judging, so a single dead server never reads as "sends down".
-async function loadChainStatus(loud, attempt=0, wholePool=loud){
+async function loadChainStatus(loud, attempt=0, wholePool=loud, again=false){
   const badge=document.getElementById("tor-badge");
   const seq=++torProbeSeq;
   if(torRetryTimer){ clearTimeout(torRetryTimer); torRetryTimer=null; }
   if(!attempt) connRetryNote="";
+  // Every probing request is its own test on the server; a retry or a re-ask of the whole
+  // pool goes on with the list the user is already reading.
+  const testId=connTestId();
+  if(!again) connChecks={read:"pending", tor:null, servers:null};
+  else if(connChecks){
+    // The lines stay; their times were measured in the request before this one.
+    if(connChecks.read && typeof connChecks.read==="object") connChecks.read.ms=null;
+    for(const x of connChecks.servers||[]) x.ms=null;
+  }
   setConnState("testing");
+  connPollStart(testId);
   try{
-    const s=await api(`/chain/status?pool=${wholePool?"true":"false"}`);
+    const s=await api(`/chain/status?pool=${wholePool?"true":"false"}&test=${testId}`);
     if(seq!==torProbeSeq) return; // a newer probe superseded this one
+    connPollStop(testId);
     lastChainStatus=s;
     if(!wholePool && s.broadcast && s.broadcast.split && s.broadcast.electrum && !s.broadcast.electrum.ok){
-      return loadChainStatus(loud, attempt, true);
+      return loadChainStatus(loud, attempt, true, true);
+    }
+    // One last read of the record, for what settled after the last poll and how long it took.
+    if(connChecksOnScreen()){
+      try{ connChecksTake(await api("/chain/status/progress?test="+testId)); }catch(e){}
+      if(seq!==torProbeSeq) return;
     }
     const p=s.proof||{};
     const el=s.electrum||{};
@@ -7504,15 +7993,8 @@ async function loadChainStatus(loud, attempt=0, wholePool=loud){
     // re-runs itself on a timer while Tor bootstraps, and refilling then wiped what the user
     // was typing back to the saved choice ("it reverted to the local node").
     const bc=s.broadcast||{}, bel=bc.electrum||null;
-    if(!wzConnDirty){
-      document.getElementById("wz-node-url").value=s.electrum_url||"";
-      wzSetRead(isLocal?"local":(s.tor_enabled?"tor":"clearnet"));
-      wzSetSend(bc.split?"pool":"same");
-      document.getElementById("wz-pool").value=(bc.pool||[]).join("\n");
-      document.getElementById("wz-pb").checked=!!bc.private_broadcast;
-      wzConnChanged(false);
-      savedConnectionForm=connectionFormSnapshot(); savedConnectionValues=connectionFormValues();
-    }
+    if(bc.saved) obSendSaved=true;
+    if(!wzConnDirty) fillConnectionForm(s);
     // D104: the test details are a key/value list — a state dot and a label, then the facts.
     const st=(kind,label)=>`<span class="c-st ${kind}"><i></i>${esc(label)}</span>`;
     const readLabel = isLocal ? "your own node, direct" : isTor ? (s.transport_verified?"over Tor (verified)":"over Tor (unverified)") : (s.transport||"direct")+", no Tor";
@@ -7529,44 +8011,218 @@ async function loadChainStatus(loud, attempt=0, wholePool=loud){
     } else if(isLocal && bc.private_broadcast){
       sendRow = `<dt>Sending</dt><dd>${st("queued","through your node · private broadcast")} <span class="c-faint">declared: Bitcoin Core sends each transaction on its own Tor or I2P connection — this app cannot see Core's settings; check the first send with <code>getprivatebroadcastinfo</code> (Help → Private broadcast)</span></dd>`;
     } else if(isLocal){
-      sendRow = `<dt>Sending</dt><dd>${st("awaiting_signature","through your node")} <span class="c-faint">every transaction leaves the network from your node's IP — choose "Tor server pool" under Send transactions to avoid that</span></dd>`;
+      sendRow = `<dt>Sending</dt><dd>${st("awaiting_signature","through your node")} <span class="c-faint">every transaction leaves the network from your node's IP — choose "Public Tor servers" under Send transactions to avoid that</span></dd>`;
     } else {
       sendRow = `<dt>Sending</dt><dd><span class="c-faint">through the same server${bc.isolated?" — own Tor circuit per send":""}</span></dd>`;
     }
+    // On StartOS the wrapper always names a Tor proxy, but the Tor service is optional there.
+    const torDown=!!s.startos && bc.split && p.state==="red" && !s.transport_verified;
     const torRow = (isTor||bc.split)
-      ? `<dt>Tor</dt><dd>${s.transport_verified?st("confirmed","verified"+(p.exit_ip?" · exit "+p.exit_ip:"")):(p.state==="red"?st("failed","not working"):st("awaiting_signature","not proven yet"))} <span class="c-faint">${esc(p.detail||"")}</span></dd>`
+      ? `<dt>Tor</dt><dd>${s.transport_verified?st("confirmed","verified"+(p.exit_ip?" · exit "+p.exit_ip:"")):(p.state==="red"?st("failed","not working"):st("awaiting_signature","not proven yet"))} <span class="c-faint">${torDown?esc(TOR_DOWN_ON_STARTOS)+" · ":""}${esc(p.detail||"")}</span></dd>`
       : "";
     document.getElementById("wz-node-current").innerHTML =
       startingLine+`<dl class="c-kv connect-kv">${readRow}${sendRow}${torRow}</dl>`+
       `<div class="connect-rotation">${rotationLine(s)}</div>`;
     const sendsOk = !bc.split || (bel && bel.ok);
+    connChecksEnd(s, !!retryIn, torDown, starting && !retryIn);
     // The status strip's one-line account of this test (D102): what answered, in words.
     const asked=bc.servers||[], poolSize=(bc.pool||[]).length;
-    connReport={at:Date.now(), lines:[
+    const answered=(connChecks?connChecks.servers:[]).filter(x=>x.state==="answered").length;
+    // A test that passed is one line (first-box-run 09); `lines` is what a failed one says.
+    const summary=[
+      `Reads: ${isLocal?"your own node":isTor?"Tor server":"direct server"}`,
+      bc.split ? (wholePool&&asked.length?`Sends: ${answered} of ${poolSize} Tor server${poolSize===1?"":"s"} answered${poolSize>1?", sends rotate through them":""}`:`Sends: pool of ${poolSize} Tor server${poolSize===1?"":"s"}, the next one answered`)
+               : isLocal ? (bc.private_broadcast?"Sends: through your node, private broadcast (declared)":"Sends: through your node") : "Sends: through the same server",
+      (isTor||bc.split) && !s.transport_verified ? "Tor not proven yet" : "",
+    ].filter(Boolean);
+    connReport={at:Date.now(), summary, lines:[
       `Reads: ${isLocal?"your own node":isTor?"Tor server":"direct server"} ${el.ok?"responding":"not responding"}`,
       bc.split ? (sendsOk ? (wholePool&&asked.length?`Sends: ${asked.filter(x=>x.ok).length} of ${poolSize} Tor servers responding`:`Sends: pool of ${poolSize} Tor server${poolSize===1?"":"s"}, the next one is responding`) : "Sends: no Tor server responding")
                : isLocal ? (bc.private_broadcast?"Sends: through your node, private broadcast (declared)":"Sends: through your node") : "Sends: through the same server",
-      (isTor||bc.split) ? (s.transport_verified?"Tor verified":p.state==="red"?"Tor not working":"Tor not proven yet") : "",
+      (isTor||bc.split) ? (s.transport_verified?"Tor verified":torDown?TOR_DOWN_ON_STARTOS:p.state==="red"?"Tor not working":"Tor not proven yet") : "",
     ].filter(Boolean)};
     connRetryNote=retryIn?`Tor may still be starting — trying again in ${retryIn} s (attempt ${attempt+1} of ${TOR_RETRY_DELAYS_S.length}). Nothing is sent until it works.`:"";
     if(el.ok===false && !retryIn && !document.body.classList.contains("vault-gated")) toast("electrum node not responding — "+(el.detail||""),"err",8000);
     if(rot.held) toast("identity rotation FAILED — broadcasts are HELD on mainnet: "+((rot.last&&rot.last.note)||""),"err",12000);
     if(retryIn){
-      // Still testing: the retry chain decides the verdict.
-      torRetryTimer=setTimeout(()=>{ torRetryTimer=null; if(seq===torProbeSeq) loadChainStatus(loud, attempt+1, wholePool); }, retryIn*1000);
+      // Still testing: the retry chain decides the verdict. The Tor route line says so.
+      renderConnectStatus();
+      torRetryTimer=setTimeout(()=>{ torRetryTimer=null; if(seq===torProbeSeq) loadChainStatus(loud, attempt+1, wholePool, true); }, retryIn*1000);
     } else {
+      // A failure is read in the list of checks, which stays open; "Test details" stays
+      // folded beside it and is not a second copy (first-box-run 09).
       setConnState(!!el.ok && sendsOk && p.state!=="red" ? "ok" : "bad");
-      // A failure opens the details; a later pass closes what the failure opened.
-      const details=document.getElementById("connection-diagnostics");
-      if(connState==="bad"){ if(!details.open){ details.open=true; details.dataset.auto="1"; } }
-      else if(details.dataset.auto){ details.open=false; delete details.dataset.auto; }
     }
   }catch(e){
     if(seq!==torProbeSeq) return;
+    connPollStop(testId);
     setConnectionBadge("bad","Not connected","Not connected",e.message);
     // The status strip must not keep saying "Checking…" after the load failed.
     connReport={at:Date.now(), error:"Could not read the saved connection: "+e.message+". Check the settings above, then test again."}; connRetryNote="";
+    connChecks=null; // no test was read: the line above is all there is to say
     setConnState("bad");
+  }
+}
+// ----- The connection test, check by check (first-box-run 09) -----
+// `connChecks` is the test being read, in the shape `GET /chain/status/progress` answers:
+// `read` is "pending" or {ok, detail, ms}. Null before the first test of this page.
+let connChecks=null, connPoll=null;
+// An id for one test: 24 hex digits (the server takes 1 to 64 letters, digits, - or _).
+function connTestId(){
+  const a=new Uint8Array(12); crypto.getRandomValues(a);
+  return Array.from(a, b=>b.toString(16).padStart(2,"0")).join("");
+}
+// The list is read while the strip says "testing" on the screen in view.
+function connChecksOnScreen(){
+  const strip=document.getElementById("connect-apply"), screen=strip.closest(".screen");
+  return !document.body.classList.contains("vault-gated") && !!screen && !screen.classList.contains("hidden") && strip.dataset.state==="testing";
+}
+// Ask for the progress of test `id` about once a second until `connPollStop`. Nothing is
+// asked while the list is not in view; a locked or closed vault ends it.
+function connPollStart(id){
+  connPollStop();
+  const me=connPoll={id, timer:null};
+  const tick=async()=>{
+    if(connPoll!==me) return;
+    if(connChecksOnScreen()){
+      try{
+        const p=await api("/chain/status/progress?test="+id);
+        if(connPoll!==me) return;
+        connChecksTake(p);
+      }catch(e){
+        if(connPoll!==me) return;
+        if(e.status===409 || e.status===423){ connPollStop(); return; }
+      }
+    }
+    me.timer=setTimeout(tick, 1000);
+  };
+  tick();
+}
+// Stop asking; with an id, only when that test is the one being asked about.
+function connPollStop(id){
+  if(!connPoll || (id && connPoll.id!==id)) return;
+  if(connPoll.timer) clearTimeout(connPoll.timer);
+  connPoll=null;
+}
+// One progress answer. The empty record (no test on record yet, `read` null) says nothing.
+function connChecksTake(p){
+  if(!connChecks || !p || p.read==null) return;
+  const c=connChecks, open=x=>x.state==="waiting" || x.state==="asking";
+  if(typeof p.read==="object") c.read=p.read;
+  // A retry or a re-ask starts a new record: what an earlier request settled stays in the
+  // list until this one settles it again.
+  if(!(p.tor==="pending" && c.tor && typeof c.tor==="object")) c.tor=p.tor;
+  const before=new Map((c.servers||[]).map(x=>[x.url,x]));
+  c.servers=(p.servers||[]).map(x=>{ const was=before.get(x.url); return open(x) && was && !open(was) ? was : x; });
+  renderConnChecks();
+}
+// The status request answered: its payload decides every check. The progress record gives
+// only the time, and for a sending server only when it saw the same outcome.
+function connChecksEnd(s, retrying, torDown, torGaveUp){
+  const c=connChecks; if(!c) return;
+  const el=s.electrum||{}, p=s.proof||{}, bc=s.broadcast||{};
+  const ms=x=>x && typeof x==="object" && x.ms!=null?x.ms:null;
+  c.read={ok:!!el.ok, detail:el.detail||"", banner:el.server_version||"", ms:ms(c.read)};
+  const usesTor=(s.transport||"")==="tor" || !!bc.split;
+  c.tor=!usesTor?"not_needed":retrying?"pending"
+    :{ok:p.state!=="red", verified:!!s.transport_verified, detail:[torGaveUp?TOR_GAVE_UP:"", torDown?TOR_DOWN_ON_STARTOS:"", p.detail||""].filter(Boolean).join(" "), ms:ms(c.tor)};
+  const before=new Map((c.servers||[]).map(x=>[x.url,x]));
+  c.servers=bc.split?(bc.servers||[]).map(x=>{
+    const was=before.get(x.url), state=x.ok && x.genesis_ok===true?"answered":"failed";
+    return {url:x.url, state, tip_height:x.tip_height??null, detail:x.detail||null, ms:was && was.state===state?was.ms??null:null};
+  }):[];
+  c.route=bc.split?null:{own:!!s.electrum_local && (s.transport||"")==="local node", declared:!!bc.private_broadcast};
+}
+const connSecs=ms=>ms==null?"":(ms/1000).toFixed(1)+" s";
+// Where reads go, as the saved form names it: "tcp://10.0.3.1:50001 · your own node".
+function connReadWhere(){
+  const v=savedConnectionValues; if(!v || !String(v.url||"").trim()) return "";
+  return `${String(v.url).trim()} · ${({local:"your own node",tor:"over Tor",clearnet:"direct, no Tor"}[v.read])||"direct"}`;
+}
+function connCheckViews(){
+  const c=connChecks, views=[];
+  const r=c.read, settled=r && typeof r==="object";
+  // The server's banner: from the status answer, or the start of the probe's "<banner> responding · tip …".
+  const banner=settled && r.ok ? (r.banner || (/^(.+?) responding(?: ·|$)/.exec(r.detail||"")||[])[1] || "") : "";
+  views.push({key:"read", label:"Read server", pending:!settled, failed:settled && !r.ok,
+    tail:settled?[banner, connSecs(r.ms)].filter(Boolean).join(" · "):"",
+    words:settled && !r.ok?(r.detail||"no answer"):connReadWhere(), note:settled && !r.ok?connReadWhere():""});
+  const t=c.tor;
+  if(t==="pending"){
+    views.push({key:"tor", label:"Tor route", pending:true, words:connRetryNote});
+  }else if(t && typeof t==="object"){
+    const proven=!!t.ok && !!t.verified;
+    views.push({key:"tor", label:"Tor route", failed:!t.ok, neutral:!!t.ok && !proven,
+      tail:[proven?"verified":"not verified", connSecs(t.ms)].filter(Boolean).join(" · "), words:proven?"":(t.detail||"")});
+  }
+  const list=c.servers;
+  if(list && list.length){
+    const settled=list.filter(x=>x.state==="answered" || x.state==="failed"), answered=list.filter(x=>x.state==="answered").length;
+    views.push({key:"send", label:"Sending servers", pending:settled.length<list.length, failed:settled.length===list.length && !answered,
+      tail:`${list.filter(x=>x.state!=="waiting").length} of ${list.length} asked · ${answered} answered`, servers:settled, more:list.length-settled.length});
+  }
+  if(list && !list.length){
+    // No sending servers: one line names the route, from the test's answer or the saved form.
+    const v=savedConnectionValues, route=c.route||(v && v.send==="same"?{own:v.read==="local", declared:pbApplies(v.read,v.send) && !!v.pb}:null);
+    if(route) views.push({key:"send", neutral:true, label:route.own?"Sends go through your own node":"Sends go through the read server",
+      tail:route.own && route.declared?"private broadcast (declared)":""});
+  }
+  return views;
+}
+// The lines under "Sending servers": one per server as it settles, in the order they
+// settled, and one last line for those still open.
+function renderConnServers(li, v){
+  let ul=li.querySelector(":scope > .ct-srv");
+  if(!ul){ ul=document.createElement("ul"); ul.className="ct-srv"; li.appendChild(ul); }
+  const line=key=>{
+    let row=[...ul.children].find(x=>x.dataset.key===key);
+    if(!row){ row=document.createElement("li"); row.dataset.key=key; row.innerHTML=`<span class="ct-m" aria-hidden="true"></span><span class="ct-h"></span><span class="ct-f"></span>`; }
+    return row;
+  };
+  const put=(row,state,parts)=>{
+    row.dataset.state=state;
+    parts.forEach((text,i)=>{ if(row.children[i].textContent!==text) row.children[i].textContent=text; });
+  };
+  const more=line("more"); more.remove();
+  const keep=new Set(v.servers.map(x=>x.url));
+  for(const row of [...ul.children]) if(!keep.has(row.dataset.key)) row.remove(); // an earlier test's servers
+  for(const x of v.servers){
+    const row=line(x.url); if(!row.parentElement) ul.appendChild(row);
+    if(x.state==="answered") put(row,"answered",["✓", shortHost(x.url), [x.tip_height==null?"answered":"block "+Number(x.tip_height).toLocaleString("en-US"), connSecs(x.ms)].filter(Boolean).join(" · ")]);
+    else put(row,"failed",["✕", shortHost(x.url), x.detail||"no answer"]);
+  }
+  if(v.more){ put(more,"more",["·", `${v.more} more, asking…`, ""]); ul.appendChild(more); }
+}
+function renderConnChecks(){
+  const box=document.getElementById("conn-checks"), state=document.getElementById("connect-apply").dataset.state;
+  const shown=!!connChecks && ["testing","ok","bad"].includes(state);
+  box.classList.toggle("hidden", !shown);
+  if(!shown) return;
+  if(box.dataset.state!==state){ box.dataset.state=state; document.getElementById("conn-checks-fold").open=state!=="ok"; }
+  const ol=document.getElementById("conn-checks-list");
+  let current=state==="testing"; // the first check still open carries the wait mark
+  const views=connCheckViews();
+  for(const li of [...ol.children]) if(!views.some(v=>v.key===li.dataset.check)) li.remove(); // a check this test does not have
+  for(const v of views){
+    let li=ol.querySelector(`:scope > li[data-check="${v.key}"]`);
+    if(!li){
+      li=document.createElement("li"); li.dataset.check=v.key;
+      li.innerHTML=`<span class="hw-step-mark" aria-hidden="true"></span><span class="hw-step-label"></span><span class="hw-step-tail"></span><span class="hw-step-words"></span><span class="hw-step-note"></span>`;
+      ol.appendChild(li);
+    }
+    const st=v.failed?"failed":v.neutral?"note":!v.pending?"done":current?"now":"wait";
+    if(v.pending) current=false;
+    // Each part is written only when it changes, so a wait mark stays the same element.
+    if(li.dataset.state!==st){
+      li.dataset.state=st;
+      li.querySelector(".hw-step-mark").innerHTML=st==="now"?lsWait():st==="done"?"✓":st==="failed"?"✕":"·";
+    }
+    for(const part of ["label","tail","words","note"]){
+      const el=li.querySelector(":scope > .hw-step-"+part), text=v[part]||"";
+      if(el.textContent!==text) el.textContent=text;
+    }
+    const lines=li.querySelector(":scope > .ct-srv");
+    if(v.servers) renderConnServers(li, v); else if(lines) lines.remove();
   }
 }
 // One honest line about identity rotation, from a /chain/status payload (audit notes 55/56):
@@ -7679,45 +8335,115 @@ function discardConnectionDraft(){
 // is in and shows the single action that state calls for: Save & test for unsaved
 // changes, Test again after a failure, and nothing to press but Continue once the saved
 // connection has passed. `connReport` is the last finished test, in words.
-let connReport=null, connRetryNote="", connEditOpen=false, connWasOk=false;
-function isConnExpanded(){
-  if(wzConnDirty || connState==="bad" || connState==="unknown") return true;
-  if(connState==="testing" && !connWasOk) return true;
-  return connEditOpen;
+let connReport=null, connRetryNote="";
+// Vault setup (first-box-run 08). `obSendSaved`: this vault has a send route of its own, saved
+// from this page or reported by the server (`broadcast.saved`); until then a vault in setup has
+// none, whatever the boot default is.
+// `connReadOpen`: the user asked for the read controls in place of the found row.
+let obSendSaved=false, connReadOpen=false;
+function sendUnchosen(){ return !onboardingCompleted && !obSendSaved; }
+function obStep1Ready(){ return connState==="ok" && !wzConnDirty && !sendUnchosen(); }
+function connPanelMode(){ const panel=document.getElementById("conn-panel"); return panel?panel.dataset.mode:"page"; }
+// The saved own node, when it answered the last test and the read draft still names it.
+function connReadFound(){
+  const s=lastChainStatus;
+  if(connPanelMode()!=="onboarding" || connReadOpen || !s) return null;
+  if(!s.electrum_local || (s.transport||"")!=="local node" || !(s.electrum && s.electrum.ok)) return null;
+  if(wzRead()!=="local" || normConnUrl(document.getElementById("wz-node-url").value)!==normConnUrl(s.electrum_url)) return null;
+  return s;
 }
-function toggleConnEditor(force){
-  if(wzConnDirty || connState==="bad" || connState==="unknown"){ connEditOpen=true; }
-  else { connEditOpen=(typeof force==="boolean")?force:!connEditOpen; }
+function openReadControls(){
+  connReadOpen=true;
   renderConnectStatus();
+  document.getElementById("wz-node-url").focus({preventScroll:true});
+}
+// In vault setup the read side is one row when the saved own node answers, one wait line
+// while the first test of it runs, and today's controls otherwise.
+function renderReadFound(){
+  const box=document.getElementById("conn-read-found"), controls=document.getElementById("conn-read-controls");
+  const s=connReadFound();
+  const checking=!s && connPanelMode()==="onboarding" && !connReadOpen && !wzConnDirty && !lastChainStatus && connState==="testing";
+  let html="";
+  if(s){
+    const banner=(s.electrum&&s.electrum.server_version)||"";
+    html=`<ul class="nd-rows"><li class="nd-row"><span class="nd-dot" aria-hidden="true"></span><span class="nd-name">${s.startos?"StartOS":"Your node"}</span><span class="nd-url">${esc(s.electrum_url||"")}</span><span class="nd-note">${esc(banner)}</span><span class="nd-act"><span class="nd-tag">your node · in use</span></span></li></ul><button type="button" class="btn qt sm" id="conn-read-other" onclick="openReadControls()">Use a different server</button>`;
+  }else if(checking){
+    html=`<p class="nd-say" role="status">${lsWait()}<span>Checking the saved connection…</span></p>`;
+  }
+  if(box.dataset.html!==html){ box.innerHTML=html; box.dataset.html=html; }
+  box.classList.toggle("hidden", !html);
+  controls.classList.toggle("hidden", !!html);
+}
+// On StartOS the box's node can get a new port while the vault keeps the one it saved (first-box-run
+// follow-ups 08). Chain status then carries the new address in `offered_node`, and the Connection
+// page offers it; only the press changes anything. Not beside a draft (its action is Save & test),
+// not in vault setup (nothing is saved there before the step's own button), and not before the form
+// is filled or once another address was saved after that status was read.
+function offeredNode(){
+  const s=lastChainStatus, o=s && s.offered_node;
+  if(!o || !savedConnectionValues || wzConnDirty || connPanelMode()!=="page") return null;
+  return savedOwnNodeUrl()===normConnUrl(s.electrum_url) ? o : null;
+}
+function renderOfferedNode(){
+  const o=offeredNode(), s=lastChainStatus;
+  document.getElementById("conn-offered").classList.toggle("hidden", !o);
+  if(!o) return;
+  const say=document.getElementById("conn-offered-say");
+  const words=`This box now offers its node at ${o.electrum_url}. This vault still reads from ${s.electrum_url}.${s.broadcast&&s.broadcast.private_broadcast?" Using it clears the private broadcast tick: tick it again if it still holds.":""}`;
+  if(say.textContent!==words) say.textContent=words;
+  // While the saved address answers, the vault may read from it on purpose: a quiet offer.
+  document.getElementById("conn-offered-use").classList.toggle("gh", connState!=="bad");
+}
+// Saves the address with its local flag and tests it. The send route is left out of the request, so
+// the server keeps it; it drops a private-broadcast declaration, which was about the old address.
+async function useOfferedNode(btn){
+  const o=offeredNode(); if(!o) return;
+  const network=activeNetwork(), revision=connectionRevision;
+  try{
+    await busy(btn, api("/chain/node",{method:"POST",body:JSON.stringify({electrum_url:o.electrum_url,local:o.electrum_local})}));
+  }catch(e){
+    toast("Could not save the connection: "+e.message,"err");
+    return;
+  }
+  if(network!==activeNetwork()) return;
+  // Edits made while the save was in flight stay, as unsaved changes to what is saved now.
+  if(connectionRevision===revision){
+    document.getElementById("wz-node-url").value=o.electrum_url;
+    document.getElementById("wz-pb").checked=false;
+  }
+  savedConnectionValues={...savedConnectionValues, url:o.electrum_url, pb:false};
+  savedConnectionForm=connectionSnapshotFrom(savedConnectionValues);
+  wzConnDirty=connectionFormSnapshot()!==savedConnectionForm;
+  renderConnectionDraft();
+  loadChainStatus(true);
 }
 function renderConnectStatus(){
   const strip=document.getElementById("connect-apply");
-  const state=wzConnDirty?"draft":["ok","bad","testing"].includes(connState)?connState:"unknown";
+  const tested=wzConnDirty?"draft":["ok","bad","testing"].includes(connState)?connState:"unknown";
+  // Before a vault in setup has a send route, the strip names the step: it does not report
+  // on a connection the user has not chosen. A failing saved connection is still said.
+  const onboardingMode=connPanelMode()==="onboarding";
+  const state=onboardingMode && sendUnchosen() && tested!=="draft" && tested!=="bad"?"intro":tested;
   strip.dataset.state=state;
-  lsWaiting(document.getElementById("connect-status-wrap"), state==="testing");
-  const panel=document.getElementById("conn-panel"), editor=document.getElementById("conn-editor"), editBtn=document.getElementById("connect-edit-toggle");
-  const onboardingMode=!!panel && panel.dataset.mode==="onboarding";
-  const alwaysOpen=!panel || panel.dataset.mode==="page";
-  const expanded=alwaysOpen || isConnExpanded();
-  if(panel) panel.classList.toggle("conn-open", expanded);
-  if(editor) editor.classList.toggle("hidden", !expanded);
-  if(editBtn){
-    editBtn.setAttribute("aria-expanded", String(expanded));
-    editBtn.disabled = wzConnDirty || connState==="bad" || connState==="unknown";
-  }
+  lsWaiting(document.getElementById("connect-status-wrap"), state==="testing" && !connChecks);
+  document.getElementById("send-sub").textContent=onboardingMode?"Pick one. You can change it later under Connection.":"Where signed transactions are handed to the network.";
+  renderReadFound();
   const headStartos=document.getElementById("connect-head-startos");
-  if(headStartos) headStartos.classList.toggle("hidden", !isStartOsBridge(lastChainStatus));
+  if(headStartos) headStartos.classList.toggle("hidden", !(lastChainStatus && lastChainStatus.startos && lastChainStatus.electrum_local));
   const r=connReport, urls=poolDraftUrls(), url=document.getElementById("wz-node-url").value.trim();
   let title, detail="";
   if(state==="draft"){
     title="Unsaved changes";
-    detail=`Read from: ${({local:"own node",tor:"Tor server",clearnet:"server without Tor"}[wzRead()])} ${url?shortHost(url):"(no address yet)"} · Send through: ${wzSend()==="pool"?`${urls.length} Tor server${urls.length===1?"":"s"}`:"the same server"}. Nothing changes until you save.`;
+    detail=`Read from: ${({local:"own node",tor:"Tor server",clearnet:"server without Tor"}[wzRead()])} ${url?shortHost(url):"(no address yet)"} · Send through: ${wzSend()==="pool"?`${urls.length} Tor server${urls.length===1?"":"s"}`:wzSend()==="same"?"the same server":"not chosen yet"}. Nothing changes until you save.`;
+  }else if(state==="intro"){
+    title="Connect to Bitcoin";
+    detail=(isRegtestNetwork()?"":"Step 1 of 2 · ")+"where balances are read and how signed transactions reach the network.";
   }else if(state==="testing"){
     title="Testing the connection…";
-    detail=connRetryNote||"Read server, sending servers and the Tor route. This can take up to two minutes.";
+    detail="This can take up to two minutes.";
   }else if(state==="ok"){
     title="Connection works";
-    detail=r&&r.lines?`${r.lines.join(" · ")} · tested ${new Date(r.at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}`:"";
+    detail=r&&r.summary?`${r.summary.join(" · ")} · tested ${new Date(r.at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}`:"";
   }else if(state==="bad"){
     title="Connection is not working";
     detail=r?(r.error||r.lines.join(" · ")):"";
@@ -7730,12 +8456,12 @@ function renderConnectStatus(){
   document.getElementById("connect-save").classList.toggle("hidden",state!=="draft");
   document.getElementById("connect-discard").classList.toggle("hidden",state!=="draft"||!savedConnectionValues);
   const retest=document.getElementById("connect-retest");
-  retest.classList.toggle("hidden",state==="draft"||state==="testing");
+  retest.classList.toggle("hidden",state==="draft"||state==="testing"||state==="intro");
   retest.classList.toggle("qt",state==="ok");
   retest.classList.toggle("ghost",false);
   retest.textContent=state==="unknown"?"Test connection":"Test again";
   // The details describe the SAVED connection's last test: not shown beside a draft.
-  document.getElementById("connection-diagnostics").classList.toggle("hidden",state==="draft"||!document.getElementById("wz-node-current").firstChild);
+  document.getElementById("connection-diagnostics").classList.toggle("hidden",state==="draft"||state==="intro"||!document.getElementById("wz-node-current").firstChild);
   // Pure Wallets banner: hidden when healthy; compact amber banner when disconnected/untested/dirty.
   const wBanner=document.getElementById("wallets-conn-banner");
   if(wBanner){
@@ -7753,6 +8479,8 @@ function renderConnectStatus(){
       if(wRetest) wRetest.disabled=connState==="testing";
     }
   }
+  renderConnChecks();
+  renderOfferedNode();
   renderDetectReadout();
   syncOnboardingControls();
 }
@@ -7760,8 +8488,8 @@ function renderConnectionDraft(){
   const urls=poolDraftUrls();
   let savedPool=null; try{ savedPool=savedConnectionForm?JSON.parse(savedConnectionForm).pool:null; }catch(e){}
   const poolSaved=!!savedPool && JSON.stringify([...urls].sort())===JSON.stringify(savedPool);
-  document.getElementById("pool-selection-count").textContent=urls.length?`${urls.length} sending server${urls.length===1?"":"s"}`:"No sending servers yet";
-  document.getElementById("pool-selection-hint").textContent=!urls.length?"Choose servers from the list.":poolSaved?"Saved — your sends rotate through these.":"Not saved yet.";
+  document.getElementById("pool-selection-count").textContent=urls.length?`${urls.length} server${urls.length===1?"":"s"} chosen`:"No servers chosen yet";
+  document.getElementById("pool-selection-hint").textContent=!urls.length?"":poolSaved?"Saved — your sends rotate through these.":"Not saved yet.";
   renderConnectStatus();
   updateWizardNavigation();
   if(directoryData) renderServerDirectory();
@@ -7770,7 +8498,6 @@ function renderConnectionDraft(){
 // and shows that choice's action on each row.
 let directoryPurpose="send";
 function openServerDirectory(purpose){
-  connEditOpen=true; renderConnectStatus();
   directoryPurpose=purpose;
   const directory=document.getElementById("server-directory"); directory.classList.remove("hidden");
   document.getElementById("directory-purpose").textContent=purpose==="read"?"Pick one server to read balances from.":"Pick the servers your transactions are sent through.";
@@ -7784,8 +8511,7 @@ function closeServerDirectory(){
   if(opener && opener.offsetParent) opener.focus({preventScroll:true});
 }
 function reviewConnectionDraft(){
-  connEditOpen=true; renderConnectStatus();
-  const saveBtn=document.getElementById("connect-save");
+  const saveBtn=document.getElementById(connPanelMode()==="onboarding"?"ob-next-btn":"connect-save");
   saveBtn.focus({preventScroll:true});
   saveBtn.scrollIntoView({block:"center",behavior:"auto"});
 }
@@ -7793,9 +8519,10 @@ function selectedDirectoryUrls(){ return directoryMatches() && wzSend()==="pool"
 function sameUrlSet(a,b){ return a.length>0 && a.length===b.length && a.every(url=>b.includes(url)); }
 
 function wzRead(){ const r=document.querySelector('input[name="wz-read"]:checked'); return r?r.value:"tor"; }
-function wzSend(){ const r=document.querySelector('input[name="wz-send"]:checked'); return r?r.value:"same"; }
+// "" = no send route chosen yet: only a vault in setup, before its first save.
+function wzSend(){ const r=document.querySelector('input[name="wz-send"]:checked'); return r?r.value:""; }
 function wzSetRead(v){ const r=document.querySelector(`input[name="wz-read"][value="${v}"]`); if(r) r.checked=true; }
-function wzSetSend(v){ const r=document.querySelector(`input[name="wz-send"][value="${v}"]`); if(r) r.checked=true; }
+function wzSetSend(v){ for(const r of document.querySelectorAll('input[name="wz-send"]')) r.checked=r.value===v; }
 // Reflect the chosen options in the hints, the ack row and the broadcast field. `user`
 // = a click, which marks the form dirty so a status refresh never overwrites it.
 function wzConnChanged(user){
@@ -7814,11 +8541,13 @@ function wzConnChanged(user){
   }
   document.getElementById("browse-read-servers").classList.toggle("hidden",read!=="tor");
   document.getElementById("wz-node-ack-row").classList.toggle("hidden",!(read==="clearnet" && net==="bitcoin"));
-  document.getElementById("wz-send-same-note").textContent=send==="pool"?"Separate Tor circuits per send. If the pool is unavailable, sending waits.":read==="local"?"Transactions leave from your node’s IP; peers can group them by origin.":read==="tor"?"Your read server also receives your transactions over Tor.":"Transactions are sent directly from your IP, without Tor.";
+  // The second box is the read server, so its name and words follow the read choice.
+  document.getElementById("send-same-name").textContent=read==="local"?"My own node":read==="tor"?"The Tor server I read from":"The server I read from, without Tor";
+  document.getElementById("wz-send-same-note").textContent=read==="local"?"Transactions leave from your node's IP, and peers can group them by origin, unless Bitcoin Core private broadcast is on (Core 31.1 or later).":read==="tor"?"Your read server also receives your transactions over Tor.":"Transactions are sent directly from your IP, without Tor.";
   document.getElementById("wz-pool-row").classList.toggle("hidden",send!=="pool");
-  const pbOn=pbApplies(read,send);
-  document.getElementById("wz-pb-row").classList.toggle("hidden",!pbOn);
-  if(pbOn && document.getElementById("wz-pb").checked) document.getElementById("wz-send-same-note").textContent="Your node hands each transaction to Bitcoin Core's private broadcast: its own Tor or I2P connection per transaction, never your node's IP (declared — this app cannot check Core's settings).";
+  // D119: the declaration is about the own node, and counts only while that box is the route.
+  document.getElementById("wz-pb-row").classList.toggle("hidden",read!=="local");
+  document.getElementById("wz-pb").disabled=!pbApplies(read,send);
   renderConnectionDraft();
   if(send==="pool" && !document.getElementById("wz-pool").value.trim() && !wzPoolDefaultsLoaded) wzPoolDefaults();
 }
@@ -7842,11 +8571,11 @@ async function wzPoolDefaults(){
     if(generation!==poolDefaultsRequest || activeNetwork()!==network || d.network.toLowerCase()!==network) return;
     wzPoolDefaultsLoaded=true;
     if(!d.urls.length){ src.textContent=d.empty_reason||`No bundled onion servers for ${d.network}.`; return; }
-    if(field.value!==before || wzSend()!=="pool"){
+    if(field.value!==before || (wzSend()!=="pool" && !sendUnchosen())){
       src.textContent="List loaded; your edits were kept. Use Load bundled servers to replace them."; return;
     }
     field.value=d.urls.join("\n"); markConnectionEdited(); renderConnectionDraft();
-    src.textContent="These came with the app and are not checked yet — Choose sending servers shows which respond.";
+    src.textContent="These came with the app and are not checked yet — change shows which respond.";
   }catch(e){
     if(generation===poolDefaultsRequest) src.textContent="Could not load the list: "+e.message+". Try Load bundled servers again.";
   }
@@ -7928,7 +8657,7 @@ function renderServerDirectory(){
     const openRows=new Set([...results.querySelectorAll("details[open][data-url]")].map(x=>x.dataset.url));
     const active=results.contains(document.activeElement)?document.activeElement.dataset:null;
     const focusedUrl=active?(active.directoryRead||active.directorySend||null):null;
-    results.innerHTML=count?`<div class="c-table-wrap connect-table-wrap"><table class="c-table connect-table"><thead><tr><th>Server</th><th>Status</th><th>${sending?"Sending servers":"Read balances"}</th></tr></thead><tbody>`+ordered.map(url=>{
+    results.innerHTML=count?`<div class="c-table-wrap connect-table-wrap"><table class="c-table row-table connect-table"><thead><tr><th>Server</th><th>Status</th><th>${sending?"Sending servers":"Read balances"}</th></tr></thead><tbody>`+ordered.map(url=>{
       const result=probes.get(url), p=result?.probe, forReads=readUrl===url, forSending=selected.includes(url);
       const behind=result?.usable && p.tip_height!=null?highestTip-Number(p.tip_height):0;
       const status=!p?"Not checked":result.usable?(behind>DIRECTORY_BEHIND_BLOCKS?"Responding · behind":"Responding"):p.ok?"Network unverified":"Not reachable";
@@ -8083,27 +8812,31 @@ async function saveNode(btn){
   try{
     const read=wzRead(), send=wzSend();
     const electrum_url=document.getElementById("wz-node-url").value.trim();
-    if(!electrum_url){ msg("wz-node-msg","enter the server URL for choice 1 first"); return; }
+    if(!send){ msg("wz-node-msg","Pick how to send first."); return false; }
+    if(!electrum_url){ msg("wz-node-msg","enter the server URL for choice 1 first"); return false; }
     const local=read==="local", tor_enabled=read==="tor";
     const clearnet_ack=read==="clearnet" && document.getElementById("wz-node-ack").checked;
     if(read==="clearnet" && activeNetwork()==="bitcoin" && !clearnet_ack){
-      msg("wz-node-msg","tick 'I understand clearnet is not private' to read from a clearnet server on mainnet"); return;
+      msg("wz-node-msg","tick 'I understand clearnet is not private' to read from a clearnet server on mainnet"); return false;
     }
     const broadcast_electrum_urls = send==="pool" ? document.getElementById("wz-pool").value.split(/[\n,]/).map(x=>x.trim()).filter(Boolean) : [];
-    if(send==="pool" && !broadcast_electrum_urls.length){ msg("wz-node-msg","add at least one sending server (Choose sending servers), or pick Same server"); return; }
+    if(send==="pool" && !broadcast_electrum_urls.length){ msg("wz-node-msg","add at least one sending server (change, under Public Tor servers), or pick the other route"); return false; }
     const revision=connectionRevision, network=activeNetwork();
     const node_private_broadcast = pbApplies(read,send) && document.getElementById("wz-pb").checked;
     const r=await busy(btn, api("/chain/node",{method:"POST",body:JSON.stringify({electrum_url,tor_enabled,clearnet_ack,local,broadcast_electrum_urls,node_private_broadcast})}));
-    if(network!==activeNetwork()) return;
+    if(network!==activeNetwork()) return false;
+    // The vault has a send route of its own from here on.
+    obSendSaved=true;
     // Edits made while the save was in flight stay unsaved; otherwise what is on the form
     // IS the saved state now (the status refresh below re-snapshots the server's view).
     wzConnDirty=connectionRevision!==revision;
-    if(!wzConnDirty){ savedConnectionForm=connectionFormSnapshot(); savedConnectionValues=connectionFormValues(); connEditOpen=false; }
+    if(!wzConnDirty){ savedConnectionForm=connectionFormSnapshot(); savedConnectionValues=connectionFormValues(); }
     document.getElementById("wz-node-msg").textContent="";
     renderConnectionDraft();
     toast(wzConnDirty?"connection saved — your newer edits are still unsaved":"connection saved — testing…","ok");
     loadChainStatus(true);
-  }catch(e){ msg("wz-node-msg", "Could not save the connection: "+e.message+". Review your draft and try again."); }
+    return true;
+  }catch(e){ msg("wz-node-msg", "Could not save the connection: "+e.message+". Review your draft and try again."); return false; }
 }
 // Human name for a script-type selector value ("wpkh" → "Native SegWit").
 function stLabel(st){
@@ -8133,21 +8866,52 @@ function discoveryLines(disc, utxos){
 // section and show what it found right here. A scan failure is NOT an import failure — the
 // wallet is saved either way, and plan can retry. The discovery (whole-wallet imports) is
 // only known here; it is kept for the step's re-renders until the next import.
-let srcDiscovery=null;
-async function scanSourceCoins(btn, typeLabel, discovery){
+let srcDiscovery=null, srcScanning=false;
+const fmtClock=secs=>{ const t=Math.max(0,Math.floor(secs)); return `${Math.floor(t/60)}:${String(t%60).padStart(2,"0")}`; };
+// `steps` is the import's step list; the key is saved by now. Order: the card first (the
+// stored key, "scanning for coins"), then the scan as the list's last step, then one line
+// saying what was found. Only the scan request's own answer ends the step: the progress route
+// feeds the count, which never goes down, and an answer that arrives after the end is dropped.
+async function scanSourceCoins(steps, discovery, opts={}){
   srcDiscovery=discovery||null;
+  srcScanning=true;
+  let r=null, failed=null, tick=null, over=false;
   try{
-    const r=await busy(btn, api("/wallets/old/sync",{method:"POST",body:"{}"}));
-    if(r.utxos>0){
-      msg("old-msg", `Source wallet imported (${typeLabel}) — found ${r.utxos} coin${r.utxos===1?"":"s"} totaling ${satsToBtc(r.total_sats)} BTC.`, true);
-      toast(`Source wallet imported — ${r.utxos} coin${r.utxos===1?"":"s"} · ${satsToBtc(r.total_sats)} BTC`,"ok");
-    } else {
-      msg("old-msg", `Source wallet imported (${typeLabel}) — the scan found no coins on its addresses. If you expected funds, ${/multisig/.test(typeLabel)?"compare its addresses above with Sparrow":`try the "Scan all types" option`}, or re-scan in plan.`, true);
-      toast("Source wallet imported — no coins found yet","warn",6500);
-    }
-  }catch(e){
-    msg("old-msg", `Source wallet imported and saved — but the coin scan failed (${e.message}). The import itself succeeded; retry the scan in plan.`, true);
-    toast("Source wallet imported — coin scan failed, retry in plan","warn",6500);
+    await loadWallets();
+    steps.enter("scan");
+    steps.note("Over Tor this can take a few minutes."+(opts.device?" You can unplug the device.":""));
+    const t0=Date.now(); let top=0;
+    const show=()=>steps.progress(top?`${top} checked`:"", fmtClock((Date.now()-t0)/1000));
+    const poll=async()=>{
+      try{
+        const p=await api("/wallets/old/sync/progress");
+        if(!over && p && p.running && +p.checked>top){ top=+p.checked; show(); }
+      }catch(_){}
+    };
+    show(); poll();
+    tick=setInterval(()=>{ show(); poll(); }, 1000);
+    r=await api("/wallets/old/sync",{method:"POST",body:"{}"});
+  }catch(e){ failed=e; }
+  finally{ over=true; if(tick) clearInterval(tick); srcScanning=false; }
+  if(failed){
+    steps.fail(`${failed.message} — the wallet is saved; scan again in plan.`);
+    toast("Source wallet saved — the coin scan failed, scan again in plan","warn",6500);
+    await loadWallets();
+    return;
+  }
+  await loadWallets();
+  // What the card now shows, so the line and the card cannot disagree; the scan's own count
+  // only if the coin list could not be read.
+  const n=srcCoins?srcCoins.length:(+r.utxos||0);
+  const sats=srcCoins?srcCoins.reduce((a,x)=>a+x.amount_sats,0):(+r.total_sats||0);
+  const addrs=srcCoins?new Set(srcCoins.map(x=>x.address)).size:0;
+  const after=r.checked>0?` after checking ${+r.checked} address${+r.checked===1?"":"es"}`:"";
+  if(n>0){
+    msg("old-msg", `Found ${n} coin${n===1?"":"s"}${addrs?` on ${addrs} address${addrs===1?"":"es"}`:""}${after}.`, true);
+    toast(`Source wallet saved — ${n} coin${n===1?"":"s"} · ${satsToBtc(sats)} BTC`,"ok");
+  } else {
+    msg("old-msg", `Found no coins${after}. If you expected funds, ${opts.multisig?"compare its addresses above with Sparrow":`try the "Scan all types" option`}, or scan again in plan.`, "note");
+    toast("Source wallet saved — no coins found yet","warn",6500);
   }
 }
 let oldImportOpen=false, newImportOpen=false, oldImportIntent="replace";
@@ -8264,14 +9028,15 @@ async function importWallet(role, btn){
     if(r.replaced) toast(`previous ${role==="old"?"source":"destination"} wallet replaced — only this latest import is used`,"warn",8000);
     if(role==="old"){
       oldImportOpen=false;
-      msg("old-msg", `Source wallet imported (${stLabel(st)}, account ${account}). Scanning the blockchain for its coins…`, true);
-      await scanSourceCoins(btn, `${stLabel(st)}, account ${account}`, null);
+      const steps=importSteps("old-msg"); steps.enter("save-old");
+      await scanSourceCoins(steps, null);
     } else {
       newImportOpen=false;
       msg("new-msg", `Destination wallet imported (${stLabel(st)}, account ${account}). Compare the fingerprint and first receive address above with your wallet software.`, true);
       toast(`Destination wallet imported (${stLabel(st)}, account ${account})`,"ok");
     }
-    loadWallets(); refreshWiz();
+    if(role!=="old") loadWallets();
+    refreshWiz();
   }catch(e){ msg(role+"-msg", e.message); }
 }
 // ---------- Multisig source (decision #20 / D118) ----------
@@ -8295,10 +9060,9 @@ async function importSourceMultisig(btn){
     srcMsLast=r;
     oldImportOpen=false;
     const policy=`${+r.threshold}-of-${+r.n} multisig`;
-    msg("old-msg", `Source wallet imported (${policy}). Compare its receive and change addresses above with Sparrow. Scanning the blockchain for its coins…`, true);
-    await loadWallets();
-    await scanSourceCoins(btn, policy, null);
-    loadWallets(); refreshWiz();
+    const steps=importSteps("old-msg"); steps.enter("save-old", policy);
+    await scanSourceCoins(steps, null, {multisig:true});
+    refreshWiz();
   }catch(e){ msg("old-msg", e.message); }
 }
 // The cosigners named in a stored descriptor: `[fingerprint/path]xpub` per key, in the
@@ -8392,7 +9156,7 @@ async function msFetchCosigner(btn){
   const account=Math.max(0, Math.round(+row.querySelector(".ms-acct").value||0));
   const path=msDefaultPath(account);
   const d=hwDevice();
-  const status=t=>msg("new-msg", t, true);
+  const status=t=>msg("new-msg", t, "note");
   try{
     let r;
     if(hwAvailable(d.id)){
@@ -8429,7 +9193,15 @@ async function importMultisig(btn){
       key:r.querySelector(".ms-key").value.trim(),
       fingerprint:r.querySelector(".ms-fp").value.trim()||null,
       path:r.querySelector(".ms-path").value.trim()||null,
-    })).filter(c=>c.key);
+    }));
+    // Every row counts: "2 of 3" with a row left empty must never import a 2-of-2
+    // (audit 2026-12-18). An empty row is filled in or removed by the user, not dropped here.
+    const empty=cosigners.findIndex(c=>!c.key);
+    if(empty>=0){
+      msg("new-msg",`Cosigner ${empty+1} has no key. Fill it in or remove that row: every row counts as a cosigner.`);
+      document.querySelectorAll("#ms-rows .ms-key")[empty]?.focus();
+      return;
+    }
     if(cosigners.length<2){ msg("new-msg","enter at least two cosigner keys"); return; }
     body={threshold:+document.getElementById("ms-k").value||1, cosigners, label};
   }
@@ -8446,7 +9218,7 @@ async function importMultisig(btn){
   }catch(e){ msg("new-msg", e.message); }
 }
 // The verification block under the card: canonical descriptor, cosigners (right after an
-// import), the first receive addresses, and a "Show on Trezor" per address. `ms` is the
+// import), the first receive addresses, and a "Show the address on my <device>" per address. `ms` is the
 // import response's summary, or null on a page reload (addresses are then re-derived
 // offline via /wallets/new/addresses).
 let msLast=null; // the last import's summary, so a wallet-list refresh keeps its cosigner lines
@@ -8538,12 +9310,15 @@ async function msVerifyOnDevice(index, btn){
 // the server-USB and paste paths. The module is same-origin (/hw/), loaded on demand; no
 // vendor site, no iframe.
 let hwMod=null;
+// Each device's mark is a plain outline of its shape, drawn in the text colour: not a vendor
+// logo (Leo's choice, first-box-run A2). `via` is the transport word the picker shows.
+// `asks` is what the device will ask before an import, in order, shown under the connect button.
 const HW_DEVICES={
-  trezor:{id:"trezor",label:"Trezor",definiteLabel:"the Trezor",pickerLabel:"Trezor",transport:"webusb",api:"usb",apiLabel:"WebUSB",companion:"Trezor Suite (and Trezor Bridge/trezord)",multisigPolicy:false,requiresHmac:false,serverUsbFallback:true,browserPassphrase:true},
-  ledger:{id:"ledger",label:"Ledger",pickerLabel:"Ledger",transport:"webhid",api:"hid",apiLabel:"WebHID",companion:"Ledger Live",multisigPolicy:true,requiresHmac:true,serverUsbFallback:false,browserPassphrase:false},
-  bitbox:{id:"bitbox",label:"BitBox02",pickerLabel:"BitBox02",transport:"webhid",api:"hid",apiLabel:"WebHID",companion:"BitBoxApp",multisigPolicy:true,requiresHmac:false,serverUsbFallback:false,browserPassphrase:false},
-  coldcard:{id:"coldcard",label:"Coldcard",pickerLabel:"Coldcard (USB)",transport:"webhid",api:"hid",apiLabel:"WebHID",companion:"another wallet app (such as Sparrow or Electrum)",multisigPolicy:false,requiresHmac:false,serverUsbFallback:false,browserPassphrase:false},
-  jade:{id:"jade",label:"Jade",pickerLabel:"Jade",transport:"webserial",api:"serial",apiLabel:"WebSerial",companion:"Blockstream Green (or another serial wallet app)",multisigPolicy:false,requiresHmac:false,serverUsbFallback:false,browserPassphrase:false},
+  trezor:{id:"trezor",asks:["Pick your Trezor in the browser's device window.", "Unlock it on the device. A Safe 7 also shows a pairing code the first time: type it here.", "If you use a passphrase (hidden wallet), the device asks for it on its own screen. Use the same one later for signing."],mark:'<rect x="7" y="2.75" width="10" height="18.5" rx="3"/><rect x="9.25" y="5.25" width="5.5" height="8.5" rx="1"/>',label:"Trezor",definiteLabel:"the Trezor",via:"WebUSB",transport:"webusb",api:"usb",apiLabel:"WebUSB",companion:"Trezor Suite (and Trezor Bridge/trezord)",multisigPolicy:false,requiresHmac:false,serverUsbFallback:true,browserPassphrase:true},
+  ledger:{id:"ledger",asks:["Unlock your Ledger and open its Bitcoin app.", "Pick the Ledger in the browser's device window."],mark:'<rect x="2.75" y="8.75" width="18.5" height="6.5" rx="1.75"/><rect x="5.25" y="10.75" width="7" height="2.5" rx=".6"/><circle cx="17" cy="12" r="1.4"/>',label:"Ledger",via:"WebHID",transport:"webhid",api:"hid",apiLabel:"WebHID",companion:"Ledger Live",multisigPolicy:true,requiresHmac:true,serverUsbFallback:false,browserPassphrase:false},
+  bitbox:{id:"bitbox",asks:["Pick your BitBox02 in the browser's device window.", "Unlock it on the device.", "It shows a pairing code each time: compare it with the one shown here and confirm on the device."],mark:'<rect x="8.25" y="2.75" width="7.5" height="15" rx="1.75"/><rect x="10.25" y="17.75" width="3.5" height="3.5" rx=".6"/><path d="M10.5 6.5h3"/>',label:"BitBox02",via:"WebHID",transport:"webhid",api:"hid",apiLabel:"WebHID",companion:"BitBoxApp",multisigPolicy:true,requiresHmac:false,serverUsbFallback:false,browserPassphrase:false},
+  coldcard:{id:"coldcard",asks:["Unlock your Coldcard with its PIN.", "Pick the Coldcard in the browser's device window. It asks nothing more: longship starts an encrypted session."],mark:'<rect x="6.25" y="2.75" width="11.5" height="18.5" rx="2"/><rect x="8.5" y="5" width="7" height="3.75" rx=".6"/><path d="M9.2 12h.01M12 12h.01M14.8 12h.01M9.2 15h.01M12 15h.01M14.8 15h.01M9.2 18h.01M12 18h.01M14.8 18h.01" stroke-width="1.9" stroke-linecap="round"/>',label:"Coldcard",via:"USB",transport:"webhid",api:"hid",apiLabel:"WebHID",companion:"another wallet app (such as Sparrow or Electrum)",multisigPolicy:false,requiresHmac:false,serverUsbFallback:false,browserPassphrase:false},
+  jade:{id:"jade",asks:["Unlock your Jade first, without its online PIN server (QR PIN unlock or SeedQR): longship blocks that server.", "Pick the Jade in the browser's device window."],mark:'<rect x="2.75" y="6.25" width="18.5" height="11.5" rx="3"/><rect x="5.25" y="8.75" width="9" height="6.5" rx="1"/><circle cx="17.5" cy="12" r="1.5"/>',label:"Jade",via:"WebSerial",transport:"webserial",api:"serial",apiLabel:"WebSerial",companion:"Blockstream Green (or another serial wallet app)",multisigPolicy:false,requiresHmac:false,serverUsbFallback:false,browserPassphrase:false},
 };
 let hwSelectedDevice="trezor";
 let hwLastConnectedInfo=null;
@@ -8555,10 +9330,7 @@ function hwClearPolicyRegistrations(){ hwPolicyRegistrations.clear(); }
 function hwDevice(id){ return HW_DEVICES[id||hwSelectedDevice]||HW_DEVICES.trezor; }
 function hwSupportsMultisigPolicy(deviceId){ return !!hwDevice(deviceId).multisigPolicy; }
 function hwMsVerifyBtnLabel(deviceId){
-  const d=hwDevice(deviceId);
-  if(d.serverUsbFallback) return `Show on ${d.label}`;
-  if(d.multisigPolicy) return `Verify on ${d.label}`;
-  return "Verify on device";
+  return `Show the address on my ${hwDevice(deviceId).label}`;
 }
 function hwCanSignTx(tx, deviceId){ return !isCoord(tx) || hwSupportsMultisigPolicy(deviceId); }
 function hwMultisigPolicyName(wallet){
@@ -8624,32 +9396,85 @@ function hwConnectedName(deviceId, info){
   const extra=info.label||(info.firmware?`${info.firmware}${info.version?" "+info.version:""}`:info.version);
   return extra && !String(extra).toLowerCase().includes(base.toLowerCase()) ? `${base} (${extra})` : (extra||base);
 }
+// The Sign dock names the picked device. The destination's address check can drive another
+// one (the device the wallet was imported from), and that one's model is not shown there.
 function hwRecordConnectedInfo(deviceId, info){
-  if(!info) return;
+  if(!info || deviceId!==hwSelectedDevice) return;
   hwLastConnectedInfo=info;
   const usbName=document.getElementById("usb-device-name");
   if(usbName) usbName.textContent=hwConnectedName(deviceId, info);
 }
-function hwPopulateDeviceSelects(){
-  const list=Object.values(HW_DEVICES);
-  for(const el of document.querySelectorAll(".hw-device-select")){
-    el.replaceChildren(...list.map(d=>{
-      const o=document.createElement("option");
-      o.value=d.id;
-      o.textContent=d.pickerLabel;
-      return o;
-    }));
-    el.value=hwSelectedDevice;
+// The picker is drawn once, in each of its six places. After that only `checked` changes:
+// redrawing a group would drop keyboard focus in the middle of an arrow-key move.
+function hwDrawDevicePickers(){
+  for(const el of document.querySelectorAll(".hw-pick")){
+    const compact=el.classList.contains("sm");
+    el.innerHTML=`<div class="hw-pick-row">${Object.values(HW_DEVICES).map(d=>{
+      const viaId=`${el.id}-${d.id}-via`;
+      return `<label class="hw-box"><input type="radio" name="${el.id}-choice" value="${d.id}" aria-label="${esc(d.label)}"${compact?"":` aria-describedby="${viaId}"`}${d.id===hwSelectedDevice?" checked":""}>`
+        +`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true" focusable="false">${d.mark}</svg>`
+        +`<b>${esc(d.label)}</b>${compact?"":`<small id="${viaId}">${esc(d.via)}</small>`}</label>`;
+    }).join("")}</div>`;
+    el.onchange=e=>{ if(e.target.checked) selectHwDevice(e.target.value); };
   }
 }
 function selectHwDevice(id){
   const next=HW_DEVICES[id]?id:"trezor";
   if(next!==hwSelectedDevice){ hwSelectedDevice=next; hwLastConnectedInfo=null; }
-  for(const el of document.querySelectorAll(".hw-device-select")) if(el.value!==hwSelectedDevice) el.value=hwSelectedDevice;
+  for(const r of document.querySelectorAll(".hw-pick input[type=radio]")) r.checked=r.value===hwSelectedDevice;
   hwSyncUi();
+}
+// The destination's address check (first-box-run 12). What it offers follows where the key
+// came from: a pasted key folds the check behind one line, a device import offers one button
+// for that device, a multisig keeps the picker beside its own verify flow.
+// `picker` is true once "use another device" was pressed for the destination in `key`.
+const destVerify={key:null, picker:false, wallet:null};
+function destVerifyMode(w){
+  if(!w) return null;
+  if(w.script_type==="wsh") return "multi";
+  return w.source==="trezor-usb"||w.source==="trezor-browser"||w.source==="hw-browser" ? "device" : "pasted";
+}
+// The device the check asks: the one the wallet row says it was imported from, until "use
+// another device". A row from before the vault recorded it names a device only through the
+// source `trezor-usb`; for any other the check asks the device picked on this page.
+function destVerifyDevice(){
+  const w=destVerify.wallet, imported=w && (w.device || (w.source==="trezor-usb" ? "trezor" : null));
+  return imported && !destVerify.picker ? hwDevice(imported) : hwDevice();
+}
+// Draw the check for the stored destination `w` (null: none). The fold and the opened
+// picker are kept across redraws of the same destination and reset for a new one.
+function destVerifyRender(w){
+  destVerify.wallet=w||null;
+  const key=w?w.descriptor:null, fold=document.getElementById("new-verify-fold"), out=document.getElementById("new-verify-device-msg");
+  if(destVerify.key!==key){
+    destVerify.key=key; destVerify.picker=false;
+    if(fold) fold.open=false;
+    if(out) out.innerHTML="";
+  }
+  hwSyncDestVerify();
+}
+function destVerifyUseAnother(){
+  destVerify.picker=true;
+  hwSyncDestVerify();
+  document.querySelector("#verify-hw-device input:checked")?.focus();
+}
+function hwSyncDestVerify(){
+  const mode=destVerifyMode(destVerify.wallet), d=destVerifyDevice(), pickerOpen=mode!=="device"||destVerify.picker;
+  const btn=document.getElementById("new-verify-device-btn"), facts=document.getElementById("new-facts");
+  if(btn && !btn.classList.contains("busy")) btn.textContent=`Show the address on my ${d.label}`;
+  if(facts && mode==="device") facts.textContent=`First receive address. Check it on your ${d.label}'s own screen: a compromised computer cannot draw there.`;
+  if(facts && mode==="pasted") facts.textContent="First receive address. Compare it with the one your wallet shows for this seed.";
+  const fold=document.getElementById("new-verify-fold"), controls=document.getElementById("new-verify-controls");
+  if(!fold || !controls) return;
+  fold.classList.toggle("hidden", mode!=="pasted");
+  const home=mode==="pasted" ? document.getElementById("new-verify-fold-slot") : document.getElementById("new-addr-verify");
+  if(controls.parentNode!==home) home.appendChild(controls);
+  document.getElementById("verify-hw-device").classList.toggle("hidden", !pickerOpen);
+  document.getElementById("new-verify-other-btn").classList.toggle("hidden", pickerOpen);
 }
 function hwSyncUi(){
   const d=hwDevice();
+  hwSyncDestVerify();
   const usbName=document.getElementById("usb-device-name");
   if(usbName) usbName.textContent=hwConnectedName(d.id, hwLastConnectedInfo);
   const msLbl=hwMsVerifyBtnLabel(d.id);
@@ -8743,7 +9568,7 @@ function hwThpOptions(status){
     credentials:hwThpCredentials,
     on_credential:c=>{ hwThpCredentials.push(c); },
     on_pairing_code:()=>hwThpPairingCode(status),
-    on_prompt:what=>{ if(HW_THP_PROMPTS[what]) status(HW_THP_PROMPTS[what]); },
+    on_prompt:what=>{ if(what==="passphrase") hwStep(status,"passphrase"); if(HW_THP_PROMPTS[what]) status(HW_THP_PROMPTS[what]); },
   };
 }
 // Device picker, protocol detection, then unlock (PIN on the device; on a Safe 7 also the
@@ -8751,6 +9576,7 @@ function hwThpOptions(status){
 async function hwConnect(c, status){
   status("choose your Trezor in the browser's device picker…");
   await c.connect_trezor(hwNet(), ()=>toast("Trezor disconnected","warn",5000), undefined, hwThpOptions(status));
+  hwStep(status,"unlock");
   status("unlocking — enter the PIN on the device if it asks…");
   await c.unlock(hwNet());
 }
@@ -8772,14 +9598,26 @@ async function hwConnectDevice(c, deviceId, status){
   if(d.id==="ledger"){
     try{ await c.connect_ledger(onClose); }catch(e){ aborted=true; hwFree(c); throw e; }
   } else if(d.id==="coldcard"){
-    try{ await c.connect_coldcard(onClose); }catch(e){ aborted=true; hwFree(c); throw e; }
+    // A Coldcard encrypts every command. `unlock` is the session-key handshake; until it ran,
+    // bhwi refuses each command with "Engine not ready" and sends nothing (pinned by
+    // scripts/hw-wasm-check.mjs). hwClient() makes a new client per open, so it runs once.
+    try{
+      await c.connect_coldcard(onClose);
+      hwStep(status,"session");
+      status("starting an encrypted session with the Coldcard…");
+      await c.unlock(hwNet());
+    }catch(e){ aborted=true; hwFree(c); throw e; }
   } else if(d.id==="bitbox"){
+    // Like the Coldcard, a BitBox02 takes no command before `unlock` ("not paired", pinned by
+    // scripts/hw-wasm-check.mjs). connect only opens the device; unlock asks for its password
+    // and then calls onPairing with the code, so the dialog and its Cancel wait on unlock.
     const pairAc=new AbortController();
     let pairModal=null, cancelPair=null, settled=false;
     const cancelled=new Promise((_,rej)=>{ cancelPair=rej; });
     const onPairing=code=>{
       if(pairAc.signal.aborted) return;
       const text=String(code||"").trim();
+      hwStep(status,"pairing");
       status(`${d.label} pairing code ready — compare with your ${d.label} screen and confirm on the device…`);
       if(pairModal) return;
       pairModal=dlg({
@@ -8796,14 +9634,18 @@ async function hwConnectDevice(c, deviceId, status){
         }
       });
     };
-    const connectP=Promise.resolve().then(()=>c.connect_bitbox(hwNet(), onClose, onPairing)).finally(()=>{ settled=true; });
-    connectP.catch(()=>{});
+    try{ await c.connect_bitbox(hwNet(), onClose, onPairing); }catch(e){ aborted=true; hwFree(c); throw e; }
+    hwStep(status,"unlock");
+    status("unlocking — enter the password on the BitBox02 if it asks…");
+    const unlockP=Promise.resolve().then(()=>c.unlock(hwNet())).finally(()=>{ settled=true; });
+    unlockP.catch(()=>{});
     try{
-      await Promise.race([connectP, cancelled]);
+      await Promise.race([unlockP, cancelled]);
     }catch(e){
       aborted=true;
+      // A cancelled unlock is still running in the module: free the client once it ends.
       if(settled) hwFree(c);
-      else connectP.then(()=>hwFree(c), ()=>hwFree(c));
+      else unlockP.then(()=>hwFree(c), ()=>hwFree(c));
       throw e;
     }finally{
       pairAc.abort();
@@ -8813,6 +9655,7 @@ async function hwConnectDevice(c, deviceId, status){
     const net=hwNet();
     try{
       await c.connect_jade(net, onClose);
+      hwStep(status,"unlock");
       status("unlocking Jade — enter your PIN or confirm on the Jade's screen…");
       try{
         await c.unlock(net);
@@ -8841,12 +9684,14 @@ async function hwOpenDevice(deviceId, status, opts={}){
   if(!hwAvailable(d.id)) throw new Error(hwTransportUnavailableMsg(d.id));
   const c=await hwClient();
   await hwConnectDevice(c, d.id, status);
-  hwRecordConnectedInfo(d.id, await hwInfo(c));
+  const info=await hwInfo(c);
+  hwRecordConnectedInfo(d.id, info);
+  if(info) hwStepTail(status,"connect",hwConnectedName(d.id, info));
   return c;
 }
 async function verifyDestAddressOnDevice(btn){
   const out=document.getElementById("new-verify-device-msg");
-  const d=hwDevice();
+  const d=destVerifyDevice();
   const setOut=html=>{ if(out) out.innerHTML=html; };
   const status=t=>setOut(esc(t));
   const w=(walletsRows.new||[])[0];
@@ -8877,7 +9722,7 @@ async function verifyDestAddressOnDevice(btn){
     hwRenderAddrComparison(shown, expected, d, path, setOut);
   }catch(e){
     setOut(`<span class="err">${esc(d.label)} verification failed: ${esc(hwErr(e, d.id))}</span>`);
-  }
+  }finally{ hwSyncDestVerify(); }
 }
 async function hwTrezor(status, opts={}){
   if(!hwAvailable("trezor")) throw new Error(hwTransportUnavailableMsg("trezor"));
@@ -8905,6 +9750,11 @@ async function hwTrezor(status, opts={}){
       await new Promise(r=>setTimeout(r,1500));
     }
   }
+  // The model is known only now; and a device with passphrase protection ON that takes the
+  // passphrase on its own screen gets a step for it (a Safe 7 asked during the unlock above,
+  // the others ask at the first key request).
+  if(info) hwStepTail(status,"connect",hwConnectedName("trezor", info));
+  if(info && info.passphrase_protection===true && info.needs_passphrase_sent!==true) hwStep(status,"passphrase");
   if(info && info.needs_passphrase_sent===true){
     const pass=await dlg({title:"Hidden wallet passphrase", body:"This Trezor expects the passphrase from this page. Leave it empty for the standard wallet. Use exactly the same passphrase when you sign later — a different one is a different wallet.", input:"passphrase (empty = standard wallet)", okText:"Continue", password:true});
     if(pass===null) throw new Error("cancelled");
@@ -8938,7 +9788,7 @@ async function hwSetPassphraseProtection(c, want, status){
 // otherwise. Either way the change is confirmed on the device's screen; on the browser path
 // nothing about it reaches the server.
 async function hwPassphraseSetting(btn, msgId){
-  const status=t=>msg(msgId, t, true);
+  const status=t=>msg(msgId, t, "note");
   const ask=on=>dlg({title:"Passphrase protection is "+(on?"ON":"OFF")+" on this Trezor",
     body: on
       ? "The device asks for a passphrase at the first key request of every session: an empty one is the standard wallet, anything else is a hidden wallet.\n\nTurning it OFF makes the device use the standard wallet only. Nothing is deleted — a hidden wallet's keys come from the seed plus its passphrase and are back as soon as protection is ON again and the same passphrase is entered.\n\nThe device asks you to confirm on its screen (PIN first if it asks)."
@@ -8975,22 +9825,29 @@ async function hwPassphraseSetting(btn, msgId){
 function hwPreload(){ if(hwAnyAvailable() && !hwMod) setTimeout(()=>{ hwClient().catch(()=>{}); }, 1500); }
 function hwRenderNotes(){
   const d=hwDevice(), ok=hwAvailable(d.id);
-  const note = ok
-    ? `${d.label} connects over ${d.apiLabel} in this browser (a device picker opens).`+(d.browserPassphrase?" Hidden wallet (passphrase)? The device asks on its own screen — use the same passphrase for the import and later for signing.":"")
-    : d.serverUsbFallback
+  const signNote=`${d.label} connects over ${d.apiLabel} in this browser (a device picker opens).`+(d.browserPassphrase?" Hidden wallet (passphrase)? The device asks on its own screen — use the same passphrase for the import and later for signing.":"");
+  const missing = d.serverUsbFallback
       ? `${d.apiLabel} is not available in this browser for ${d.label}. Buttons fall back to a ${d.label} plugged into the computer running longship; for a device on THIS computer, open this page in Chrome, Chromium, Brave or Edge over HTTPS or localhost, or paste a public key / use External PSBT paste.`
       : `${d.apiLabel} is not available in this browser for ${d.label}. Open this page in Chrome, Chromium, Brave or Edge over HTTPS or localhost, or paste a public key / use External PSBT paste.`;
-  for(const [id,m] of [["hw-note-old","old-msg"],["hw-note-new","new-msg"],["hw-note-sign","batch-msg"]]){
+  // Before an import: a numbered list of what the device will ask (first-box-run 07). The sign
+  // dock keeps its one sentence: nothing there reads a key.
+  const keyLine={old:"Longship reads the account's public key. Never a seed.",
+    new:`The ${d.label} shows the account's public key on its own screen: confirm it there, then compare it with the card here. Never a seed.`};
+  for(const [id,m,role] of [["hw-note-old","old-msg","old"],["hw-note-new","new-msg","new"],["hw-note-sign","batch-msg",null]]){
     const el=document.getElementById(id); if(!el) continue;
-    el.textContent=note+(d.browserPassphrase?" ":"");
+    if(ok && role){
+      const ol=document.createElement("ol"); ol.className="hw-asks";
+      for(const line of [...d.asks, keyLine[role]]){ const li=document.createElement("li"); li.textContent=line; ol.appendChild(li); }
+      el.replaceChildren(ol);
+    } else el.textContent=(ok?signNote:missing)+(d.browserPassphrase?" ":"");
     if(d.browserPassphrase){
-      const b=document.createElement("button"); b.className="linkbtn"; b.textContent="Check or change passphrase protection on the device";
+      const b=document.createElement("button"); b.type="button"; b.className="linkbtn"; b.textContent="Check or change passphrase protection on the device";
       b.onclick=()=>hwPassphraseSetting(b, m); el.appendChild(b);
     }
   }
 }
 function hwInitUi(){
-  hwPopulateDeviceSelects();
+  hwDrawDevicePickers();
   hwPreload();
   hwRenderNotes();
   chooseSigningMethod(signingMethod);
@@ -8999,6 +9856,9 @@ async function importHwWallet(role, btn){
   const d=hwDevice();
   if(hwAvailable(d.id)) return importHwBrowser(role, btn);
   if(!d.serverUsbFallback){ msg(role+"-msg", hwTransportUnavailableMsg(d.id)); return; }
+  // The device is plugged into the computer running longship: the page sees one request, so
+  // the list has one device step, then the save.
+  const steps=importSteps(role+"-msg");
   try{
     // The DESTINATION xpub is shown on the device's own screen (trusted display): the
     // device's screen is the one surface a compromised host cannot draw on, so the value
@@ -9009,52 +9869,63 @@ async function importHwWallet(role, btn){
     // Decision #14: "scan all types" from a device is the whole wallet — every address
     // type AND every account, discovered on the server against the device it drives.
     const discover = role==="old" && st==="all";
-    msg(role+"-msg", role==="new"
+    steps.enter("key");
+    steps(role==="new"
       ? `connecting to ${d.label} — the device will SHOW the destination xpub on its screen. Read it there, confirm on the device, then compare it against what appears below…`
       : discover
       ? `connecting to ${d.label} — scanning the whole wallet: every address type, account 0, 1, 2 … until the first unused one (unlock the device if asked; the device is asked once per account and each is checked against the chain)…`
       : `connecting to ${d.label} — fetching the ${stLabel(st)} account ${account} xpub from the device (unlock it if asked)…`);
     const r=await busy(btn, api("/wallets/"+role+"/import-trezor",{method:"POST",body:JSON.stringify({xpub:"",script_type:st,label:label||null,account,discover_accounts:discover})}));
-    await applyHwImport(role, st, r, btn, r.discovery||null, d.id);
-  }catch(e){ msg(role+"-msg", `${d.label} import failed: `+e.message); }
+    steps.enter("save-"+role);
+    await applyHwImport(role, st, r, steps, r.discovery||null, d.id);
+  }catch(e){ steps.fail(e.message); }
 }
 async function importHwBrowser(role, btn){
   const d=hwDevice();
-  const vaultGeneration=(await vaultStatus()).generation ?? null;
-  const st=document.getElementById(role+"-st").value;
-  const label=document.getElementById(role+"-label").value.trim();
-  const account=acctOf(role);
-  const types = st==="all" ? HW_ALL_TYPES : [st];
-  // Decision #14: "scan all types" on the source is the whole wallet — every address type
-  // AND every account. The device is reachable only from this page, so the page runs the
-  // discovery rounds (hwDiscoverAccounts) and hands the used accounts to the server.
-  const whole = role==="old" && st==="all";
-  const status=t=>msg(role+"-msg", t, true);
-  let discovery=null;
+  const steps=importSteps(role+"-msg");
+  steps.enter("connect");
+  let discovery=null, r, st;
   try{
-    const r=await busy(btn, (async()=>{
-      const c=await hwOpenDevice(d.id, status, {offerPassphrase:true});
+    const vaultGeneration=(await vaultStatus()).generation ?? null;
+    st=document.getElementById(role+"-st").value;
+    const label=document.getElementById(role+"-label").value.trim();
+    const account=acctOf(role);
+    const types = st==="all" ? HW_ALL_TYPES : [st];
+    // Decision #14: "scan all types" on the source is the whole wallet — every address type
+    // AND every account. The device is reachable only from this page, so the page runs the
+    // discovery rounds (hwDiscoverAccounts) and hands the used accounts to the server.
+    const whole = role==="old" && st==="all";
+    r=await busy(btn, (async()=>{
+      const c=await hwOpenDevice(d.id, steps, {offerPassphrase:true});
       try{
+        // A Trezor that is not a Safe 7 asks for the passphrase at the first key request:
+        // that step ends when the fingerprint comes back. Every other device is on the key.
+        const askedAtKey=steps.current()==="passphrase" && !hwIsThp(c);
+        if(!askedAtKey) steps.enter("key");
         const fingerprint=await c.get_master_fingerprint();
+        steps.enter("key");
+        steps.tail("key", fingerprint);
         let accounts=[];
         if(whole){
-          const res=await hwDiscoverAccounts(c, fingerprint, types, status);
+          const res=await hwDiscoverAccounts(c, fingerprint, types, steps);
           accounts=res.accounts; discovery=res.discovery;
         } else {
           for(const t of types){
-            status(role==="new"
+            steps(role==="new"
               ? `the ${d.label} will SHOW the destination xpub (${stLabel(t)}, account ${account}) on its screen — read it there, confirm on the device, then compare it against what appears below…`
               : `fetching the ${stLabel(t)} account ${account} xpub from ${d.label}${types.length>1?` (${accounts.length+1}/${types.length})`:""}…`);
             accounts.push({script_type:t, account, xpub: await c.get_extended_pubkey(hwPath(t,account), role==="new")});
           }
         }
+        steps.enter("save-"+role);
         // The vault these keys are for, as of BEFORE the device prompt: the server refuses
         // the import if the open vault changed meanwhile (another tab).
-        return await api("/wallets/"+role+"/import-device",{method:"POST",body:JSON.stringify({label:label||null, fingerprint, accounts, display_verified: role==="new", transport: d.transport, vault_generation: vaultGeneration})});
+        return await api("/wallets/"+role+"/import-device",{method:"POST",body:JSON.stringify({label:label||null, fingerprint, accounts, display_verified: role==="new", transport: d.transport, device: d.id, vault_generation: vaultGeneration})});
       }finally{ hwFree(c); }
     })());
-    await applyHwImport(role, st, r, btn, discovery, d.id);
-  }catch(e){ msg(role+"-msg", `${d.label} import failed: `+hwErr(e, d.id)); }
+  }catch(e){ steps.fail(hwErr(e, d.id)); return; }
+  try{ await applyHwImport(role, st, r, steps, discovery, d.id); }
+  catch(e){ steps.fail(e.message); }
 }
 // Decision #14: the page-driven BIP44 account discovery. Mirrors the server's own loop
 // (server-USB import): round k fetches account k of every address type still alive from
@@ -9093,32 +9964,35 @@ async function hwDiscoverAccounts(c, fingerprint, types, status){
   }
   return {accounts: found, discovery};
 }
-// Render a device import's response (either path): fill the form from what the device
-// actually returned so the user sees + verifies it, then scan (source) / confirm (destination).
-// The stored key itself is shown by loadWallets (one source of truth: the vault).
-async function applyHwImport(role, st, r, btn, discovery, deviceId){
+// A device import's answer (either path): fill the form from what the device actually
+// returned, then the scan (source) or the compare instruction (destination). The stored key
+// itself is shown by loadWallets (one source of truth: the vault).
+async function applyHwImport(role, st, r, steps, discovery, deviceId){
   const d=hwDevice(deviceId);
   const cap = (r.captured&&r.captured.length)?r.captured:null;
-  const who = role==="old" ? "Source" : "Destination";
-  const tail = role==="new" ? " Each migration output will use a fresh address from this wallet." : "";
-  const what = discovery ? "whole wallet" : `${stLabel(st)}, account ${cap?cap[0].account:acctOf(role)}`;
   if(cap){
     document.getElementById(role+"-xpub").value = cap[0].xpub;
     const fpEl=document.getElementById(role+"-fp"); if(fpEl) fpEl.value = cap[0].fingerprint;
     const oneType = cap.every(c=>c.script_type===cap[0].script_type);
     document.getElementById(role+"-st").value = oneType ? cap[0].script_type : "all";
     const acctEl=document.getElementById(role+"-acct"); if(acctEl && cap.length===1) acctEl.value = cap[0].account;
-    msg(role+"-msg", role==="new"
-      ? `Destination wallet imported from your ${d.label} (${what}, fingerprint ${cap[0].fingerprint}). COMPARE the account key in the card above with what the device just showed on its screen — they must match exactly. If the device showed nothing, or a different value, do NOT proceed: this page cannot prove the key is yours, only the device screen can.${tail}`
-      : `${who} wallet imported from your ${d.label} (${what}, fingerprint ${cap[0].fingerprint}) — ${cap.length===1?"the account key is":cap.length+" account keys are"} listed in the card above so you can verify ${cap.length===1?"it":"them"}.${tail}`, true);
-  } else {
-    msg(role+"-msg", `${who} wallet imported from your ${d.label} (${what}).${tail}`, true);
   }
   if(r.warning) toast("⚠ "+r.warning,"warn",14000);
   if(r.replaced) toast(`previous ${role==="old"?"source":"destination"} wallet replaced — only this latest import is used`,"warn",8000);
-  if(role==="old"){ oldImportOpen=false; await scanSourceCoins(btn, what, discovery); }
-  else { newImportOpen=false; toast(`Destination wallet imported (${what}) — verify it against the device screen`,"ok"); }
-  loadWallets();
+  if(role==="old"){
+    oldImportOpen=false;
+    await scanSourceCoins(steps, discovery, {device:true});
+  } else {
+    // The destination's last word is the instruction to compare, not a list of ticks.
+    const what = `${stLabel(st)}, account ${cap?cap[0].account:acctOf(role)}`;
+    const tail = " Each migration output will use a fresh address from this wallet.";
+    msg("new-msg", cap
+      ? `Destination wallet imported from your ${d.label} (${what}, fingerprint ${cap[0].fingerprint}). COMPARE the account key in the card above with what the device just showed on its screen — they must match exactly. If the device showed nothing, or a different value, do NOT proceed: this page cannot prove the key is yours, only the device screen can.${tail}`
+      : `Destination wallet imported from your ${d.label} (${what}).${tail}`, true);
+    newImportOpen=false;
+    toast(`Destination wallet imported (${what}) — verify it against the device screen`,"ok");
+    loadWallets();
+  }
   refreshWiz(); // wizard step validates on wallet presence
 }
 // The Source and Destination cards render from the vault: the ACTIVE wallet rows of each
@@ -9161,11 +10035,15 @@ let utxoCache = [];
 let utxoError=null, coinFilter="all", coinsExpanded=false, coinsLastScan=null, coinChartBound=false;
 const COINS_TOP=10, COINS_CHART_MAX=60;
 async function loadUtxos(){
+  const was = new Set(utxoCache.filter(x=>!x.planned).map(x=>x.outpoint));
   try{ utxoCache = await api("/wallets/old/utxos"); utxoError=null; }
   catch(e){ utxoError=e.message; utxoCache=[]; }
   // Prune selected set to outpoints that still exist & are unclaimed.
   const live = new Set(utxoCache.filter(x=>!x.planned).map(x=>x.outpoint));
   wiz.selectedUtxos = new Set([...wiz.selectedUtxos].filter(o=>live.has(o)));
+  // "Selected by size, …" holds while the selection is what the filter found. A coin that
+  // became available since was never offered to it, so the summary returns to its plain words.
+  if([...live].some(o=>!was.has(o))) wiz.selectedBy=null;
   drawCoinChart();
   renderUtxoTable();
   // When the source was last scanned: the sync route records it in the log.
@@ -9176,9 +10054,23 @@ const COIN_FILTERS=[["all","All",()=>true],["avail","Available",c=>!c.planned],[
 function coinReused(c){ return c.coins_on_address>1 || (c.address_history_count!=null && c.address_history_count>1); }
 function coinOrder(){ return [...utxoCache].sort((a,b)=>b.amount_sats-a.amount_sats); }
 function coinSelectedSet(){ return wiz.coinSelection==="all" ? new Set(utxoCache.filter(x=>!x.planned).map(x=>x.outpoint)) : wiz.selectedUtxos; }
+// A typed BTC amount in whole sats, read from its digits (no float multiply): "" is no bound,
+// null is not an amount. A comma counts as the decimal point.
+function btcFieldSats(v){
+  v=String(v||"").trim().replace(",","."); if(!v) return "";
+  const m=/^(\d*)(?:\.(\d{0,8}))?$/.exec(v); if(!m || !(m[1]||m[2])) return null;
+  return Number((m[1]||"0")+(m[2]||"").padEnd(8,"0"));
+}
+// The size filter as typed (first-box-run 14). `bad` is a field that is no amount, or a
+// "from" above its "to": then nothing matches.
+function coinSizeFilter(){
+  const fromText=document.getElementById("cf-from").value.trim().replace(",","."), toText=document.getElementById("cf-to").value.trim().replace(",",".");
+  const from=btcFieldSats(fromText), to=btcFieldSats(toText), crossed=typeof from==="number" && typeof to==="number" && from>to;
+  return {from, to, fromText, toText, badFrom:from===null||crossed, badTo:to===null||crossed, bad:from===null||to===null||crossed, on:fromText!==""||toText!==""};
+}
 function utxoFiltered(){
-  const min=+document.getElementById("uf-min").value||0;
-  const max=+document.getElementById("uf-max").value||Infinity;
+  const size=coinSizeFilter(); if(size.bad) return [];
+  const min=size.from===""?0:size.from, max=size.to===""?Infinity:size.to;
   const conf=+document.getElementById("uf-conf").value||0;
   const type=document.getElementById("uf-type").value;
   const addr=(document.getElementById("uf-addr").value||"").toLowerCase();
@@ -9187,6 +10079,56 @@ function utxoFiltered(){
     chip(x) && x.amount_sats>=min && x.amount_sats<=max && x.confirmations>=conf &&
     (!type || (type==="change")===!!x.is_change) &&
     (!addr || x.address.toLowerCase().includes(addr) || x.outpoint.toLowerCase().includes(addr)));
+}
+// Whether anything narrows the list: the size fields, the folded filters, or a chip other than All.
+function coinListNarrowed(){ return coinSizeFilter().on || coinOtherFilters(); }
+function coinOtherFilters(){ return coinFilter!=="all" || ["uf-conf","uf-type","uf-addr"].some(id=>{ const v=document.getElementById(id).value.trim(); return v!=="" && v!=="0"; }); }
+// What a filter action works on: the available coins the list shows, also those past the top ten.
+function coinMatches(){ return utxoFiltered().filter(x=>!x.planned); }
+// How a filter action's selection was made, for the summary: the size range as typed.
+function coinFilterWords(){
+  const z=coinSizeFilter(), other=coinOtherFilters();
+  if(!z.on) return "Selected by the list filters.";
+  const range=z.fromText&&z.toText ? `${z.fromText} to ${z.toText}` : z.fromText ? `from ${z.fromText}` : `up to ${z.toText}`;
+  return `Selected by size, ${range} BTC${other?", and the other list filters":""}.`;
+}
+// The filter actions: the selection becomes, gains or loses exactly the matching available coins.
+function selectMatching(how){
+  if(wizLockedAt()) return;
+  const ops=coinMatches().map(x=>x.outpoint); if(!ops.length) return;
+  const next=how==="only" ? new Set() : new Set(coinSelectedSet());
+  for(const op of ops){ if(how==="remove") next.delete(op); else next.add(op); }
+  wiz.selectedUtxos=next; wiz.coinSelection="custom"; wiz.selectedBy=how==="only" ? coinFilterWords() : null;
+  renderUtxoTable(); schedulePlanPreview();
+}
+// "Move everything": the size fields go out of view with this mode, so they are emptied first.
+function moveEverything(){ if(wizLockedAt()) return; document.getElementById("cf-from").value=""; document.getElementById("cf-to").value=""; selAll(true); }
+// "Clear filter": both size fields empty, the selection as it was.
+function clearCoinSize(){ document.getElementById("cf-from").value=""; document.getElementById("cf-to").value=""; renderUtxoTable(); }
+// The box in the header: the coins shown while a filter is on, every available coin otherwise.
+function pickShown(on){ if(coinListNarrowed()) selectMatching(on?"add":"remove"); else selAll(on); }
+// The size fields' marks, the match line and its buttons, from the filters and the plan lock.
+function renderCoinMatch(){
+  const z=coinSizeFilter(), narrowed=coinListNarrowed(), m=coinMatches(), sel=coinSelectedSet(), locked=!!wizLockedAt();
+  const from=document.getElementById("cf-from"), to=document.getElementById("cf-to");
+  from.setAttribute("aria-invalid",String(z.badFrom)); to.setAttribute("aria-invalid",String(z.badTo)); from.disabled=to.disabled=document.getElementById("cf-clear").disabled=locked;
+  document.getElementById("coin-match").classList.toggle("hidden",!utxoCache.length || !narrowed);
+  const sats=m.reduce((a,x)=>a+x.amount_sats,0), on=m.filter(x=>sel.has(x.outpoint)).length, one=m.length===1;
+  document.getElementById("coin-match-say").innerHTML = !m.length ? "No coins match."
+    : `<b>${m.length} ${one?"coin matches":"coins match"}</b> · ${cBtc(sats)} · ${one?(on?"selected now":"not selected now"):`${on} of them selected now`}`;
+  const only=document.getElementById("coin-match-only");
+  only.textContent=!m.length ? "Select only these" : one ? "Select only this coin" : `Select only these ${m.length}`;
+  for(const id of ["coin-match-only","coin-match-add","coin-match-remove"]) document.getElementById(id).disabled=locked || !m.length;
+  const note=document.getElementById("coin-filter-note");
+  note.classList.toggle("hidden", !utxoCache.length || (!narrowed && wiz.coinSelection==="all"));
+  note.textContent="The filter changes what is listed. Your selection changes only when you press a button or tick a box."
+    +(narrowed && m.length ? ` The box in the header ticks the ${m.length} ${one?"coin":"coins"} shown, not all ${utxoCache.filter(x=>!x.planned).length}.` : "");
+  // The box in the header: with a filter on it stands for the coins shown, otherwise for every available coin.
+  const pa=document.getElementById("pick-all"), avail=utxoCache.filter(x=>!x.planned), of=narrowed?m:avail, ticked=narrowed?on:sel.size;
+  if(pa){
+    pa.setAttribute("aria-label", narrowed ? `Select the ${m.length} ${one?"coin":"coins"} shown` : "Select all available coins");
+    pa.checked=of.length>0 && ticked===of.length; pa.indeterminate=ticked>0 && ticked<of.length; pa.disabled=locked || (narrowed && !m.length);
+  }
 }
 function coinSelectionBody(){
   if(wiz.coinSelection!=="custom") return null;
@@ -9198,13 +10140,13 @@ function renderUtxoTable(){ renderCoinsSummary(); renderCoinPreviewBars(); rende
 function pickUtxo(op,on){
   if(wizLockedAt()) return;
   if(wiz.coinSelection==="all") wiz.selectedUtxos=new Set(utxoCache.filter(x=>!x.planned).map(x=>x.outpoint));
-  wiz.coinSelection="custom";
+  wiz.coinSelection="custom"; wiz.selectedBy=null;
   if(on) wiz.selectedUtxos.add(op); else wiz.selectedUtxos.delete(op);
   renderUtxoTable(); schedulePlanPreview();
 }
 function selAll(on){
   if(wizLockedAt()) return;
-  wiz.coinSelection=on?"all":"custom"; wiz.selectedUtxos=new Set();
+  wiz.coinSelection=on?"all":"custom"; wiz.selectedUtxos=new Set(); wiz.selectedBy=null;
   renderUtxoTable(); schedulePlanPreview();
 }
 async function genPlan(btn){
@@ -9224,47 +10166,62 @@ async function genPlan(btn){
 // summary, the fee / skipped-coin notes and toasts, then the Review step.
 async function afterPlanGenerated(p){
   showPlanSummary(p);
-  const fb = p.fee_source==="fallback"
-    ? ` ⚠ ${p.fee_note||"fee estimate unavailable"} — planned at the 5 sat/vB DEFAULT; on mainnet this can stick inside the send windows. Set a manual fee range and redraw.`
-    : p.fee_source==="live" && +p.fee_sat_per_vb<1
-    ? ` Fees are low right now (${esc((+p.fee_sat_per_vb).toFixed(3).replace(/\.?0+$/,""))} sat/vB): each transaction pays that estimate or up to 25% more. No fee is ever raised after signing, so if fees climb before a send it may take longer to confirm.`
-    : p.fee_source==="live-clamped"
-    ? " ⚠ the node's fee estimate exceeded the safety cap — every fee band was capped at the ceiling; a hostile or broken server may be feeding inflated rates; verify your node before proceeding."
-    : "";
-  // D65: coins left behind as uneconomical (count + sats, never silent) and the fee
-  // warning a manual range earns above the plan-level guard. A refusal never gets here:
-  // the server's message (numbers + remedies) lands in the catch below as-is.
-  const sk=p.skipped_coins||{count:(p.skipped_dust||[]).length,sats:0};
-  const une=sk.uneconomical||{count:sk.count,sats:sk.sats,outpoints:p.skipped_dust||[]};
-  const unc=sk.unconfirmed||{count:0,sats:0,outpoints:[]}; // D68
-  const dust = une.count
-    ? ` ⚠ skipped: ${une.count} coin${une.count===1?"":"s"} (${(+une.sats).toLocaleString()} sats) — uneconomical at ${+p.fee_sat_per_vb} sat/vB, left on the old seed.`
-    : "";
-  if(dust) toast(`⚠ ${une.count} coin${une.count===1?"":"s"} (${(+une.sats).toLocaleString()} sats) skipped as uneconomical at this fee rate — not moved`,"warn",9000);
-  // D68: a zero-confirmation coin is set aside, never planned — it enters the next plan
-  // once a block includes it (every sync refreshes the count).
-  const unconf = unc.count
-    ? ` ⚠ set aside: ${unc.count} unconfirmed coin${unc.count===1?"":"s"} (${(+unc.sats).toLocaleString()} sats) — plannable once mined.`
-    : "";
-  if(unconf) toast(`⚠ ${unc.count} unconfirmed coin${unc.count===1?"":"s"} (${(+unc.sats).toLocaleString()} sats) set aside — never planned until mined; sync again after the next block`,"warn",9000);
-  const feeWarn = p.fee_warning ? ` ⚠ fee warning: ${p.fee_warning}` : "";
-  if(feeWarn) toast("⚠ "+p.fee_warning,"warn",10000);
-  const stale = (p.stale_addresses_skipped&&p.stale_addresses_skipped.length)
-    ? ` ⚠ ${p.stale_addresses_skipped.length} destination address(es) already had on-chain history and were SKIPPED (an earlier tranche, or this wallet in use elsewhere) — the plan advanced past them.`
-    : "";
-  if(stale) toast("⚠ destination addresses with history were skipped — is the destination wallet also in use elsewhere?","warn",10000);
-  const fresh = p.address_freshness==="unchecked"
-    ? " ⚠ destination address freshness could NOT be verified against the chain (node unreachable) — addresses were committed on the local cursor alone. Mainnet refuses in this case."
-    : "";
-  msg("plan-gen-msg","plan generated (id "+p.plan_id+") — review it below →"+fb+feeWarn+dust+unconf+stale+fresh, !fb&&!feeWarn&&!dust&&!unconf&&!stale&&!fresh);
-  const skipped=[...(une.outpoints||[]),...(unc.outpoints||[])];
-  if(skipped.length) document.getElementById("plan-gen-msg").insertAdjacentHTML("beforeend",`<details class="advanced"><summary>Inspect coins left out of this plan</summary>${skipped.map(op=>`<div class="tx-io-item">${entityRef(op,"outpoint",true)}</div>`).join("")}</details>`);
+  // Nothing stays under the Create button but a failure (first-box-run 16).
+  const under=document.getElementById("plan-gen-msg"); under.textContent=""; under.className=""; under.setAttribute("role","status");
+  planNotes={planId:p.plan_id??null, notes:planNotesFrom(p)};
+  // D65 / D68: coins left behind are never silent; the toasts say it at once, the notes keep it.
+  const {une,unc}=planSkipped(p);
+  if(une.count) toast(`⚠ ${une.count} coin${une.count===1?"":"s"} (${(+une.sats).toLocaleString()} sats) skipped as uneconomical at this fee rate — not moved`,"warn",9000);
+  if(unc.count) toast(`⚠ ${unc.count} unconfirmed coin${unc.count===1?"":"s"} (${(+unc.sats).toLocaleString()} sats) set aside — never planned until mined; sync again after the next block`,"warn",9000);
+  if(p.fee_warning) toast("⚠ "+p.fee_warning,"warn",10000);
+  if(p.stale_addresses_skipped&&p.stale_addresses_skipped.length) toast("⚠ destination addresses with history were skipped — is the destination wallet also in use elsewhere?","warn",10000);
   toast(`plan generated: ${p.tx_count} txs over ${fmtDur(p.completion_unix-nowS())}`,"ok");
   // D57: a fresh plan is the ONLY thing that re-opens Review / Sign / Start after a reset
   // or a completed predecessor. Re-read status (lock + currency) and resume the live
   // poller, which stops itself once a plan completes.
   await refreshWiz(); startLiveUpdates();
   wizGo(2,{section:"review"});
+}
+// first-box-run 16: what creating a plan had to say, one note each with its own level:
+// "info" (grey) or "warn" (amber). A refused or failed request is no note: it is the red
+// message under the Create button. The vault keeps the facts with the plan, so GET /plan
+// gives the same notes on every visit (none for a plan made before it kept them). So a note
+// speaks of when the plan was made: its words stay true however long ago that was.
+let planNotes={planId:null, notes:[]};
+function planSkipped(p){
+  const sk=p.skipped_coins||{count:(p.skipped_dust||[]).length,sats:0};
+  return {une:sk.uneconomical||{count:sk.count,sats:sk.sats,outpoints:p.skipped_dust||[]}, unc:sk.unconfirmed||{count:0,sats:0,outpoints:[]}}; // D65, D68
+}
+function planNotesFrom(p){
+  const notes=[], warn=(lead,body,coins)=>notes.push({level:"warn",lead,body,coins:coins||[]});
+  const {une,unc}=planSkipped(p), rate=esc(String(+p.fee_sat_per_vb)), sats=x=>(+x.sats).toLocaleString();
+  const stale=(p.stale_addresses_skipped||[]).length;
+  if(stale) warn(stale===1?"1 destination address was skipped.":`${stale} destination addresses were skipped.`,
+    `${stale===1?"It":"They"} already had history on the chain, so the plan started at the next unused address. Is the destination wallet in use somewhere else?`);
+  if(une.count) warn(`${+une.count} coin${une.count===1?" was":"s were"} left out as uneconomical.`,
+    `At ${rate} sat/vB ${une.count===1?"it":"each"} would lose too much to fees, so ${sats(une)} sats were left on the source wallet.`, une.outpoints);
+  if(unc.count) warn(`${+unc.count} unconfirmed coin${unc.count===1?" was":"s were"} set aside.`,
+    `${sats(unc)} sats. A coin is planned only once a block includes it. After that, sync the source wallet and ${unc.count===1?"it":"they"} can go into a later plan.`, unc.outpoints);
+  if(p.fee_warning) warn("The fees in this plan are above the guard.", esc(p.fee_warning)+".");
+  if(p.fee_source==="fallback") warn("No fee estimate: planned at the 5 sat/vB default.",
+    `${esc(p.fee_note||"The fee estimate was unavailable")}. On mainnet a fee this far off can leave a send stuck in its send window. Until Start, Edit plan… can set a fee range.`);
+  if(p.fee_source==="live-clamped") warn("The node's fee estimate was capped.",
+    "It was above the safety ceiling, so every fee band was capped there. A hostile or broken server can report inflated rates: check your node before you sign.");
+  if(p.address_freshness==="unchecked") warn("Destination addresses were not checked against the chain.",
+    "The node could not be reached, so the plan uses the next addresses by this vault's own count. Mainnet refuses a plan in this case.");
+  if(p.fee_source==="live" && +p.fee_sat_per_vb<1) notes.push({level:"info", coins:[],
+    lead:`Fees were low when this plan was made (${esc((+p.fee_sat_per_vb).toFixed(3).replace(/\.?0+$/,""))} sat/vB).`,
+    body:"Each transaction pays that estimate or up to 25% more. No fee is raised after signing, so a send may take longer to confirm if fees climb."});
+  return notes;
+}
+function renderPlanNotes(){
+  const card=document.getElementById("plan-notes"), p=wiz.status&&wiz.status.plan;
+  const mine=planIsCurrent(p) && (p.id==null || planNotes.planId==null || p.id===planNotes.planId);
+  const html=mine?planNotes.notes.map(n=>`<div class="note ${n.level==="warn"?"wn ":""}plan-note" data-level="${n.level}"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-${n.level==="warn"?"alert":"info"}"/></svg><span><b>${n.lead}</b> ${n.body}${
+    n.coins.length?`<details class="advanced"><summary>Show the ${n.coins.length===1?"coin":`${n.coins.length} coins`}</summary>${n.coins.map(op=>`<div class="tx-io-item">${entityRef(op,"outpoint",true)}</div>`).join("")}</details>`:""}</span></div>`).join(""):"";
+  const list=document.getElementById("plan-notes-list");
+  if(list.innerHTML!==html) list.innerHTML=html;
+  card.classList.toggle("hidden", !html);
 }
 function showPlanSummary(p){
   // A just-generated plan is current by definition: no history notice on its review.
@@ -9283,12 +10240,13 @@ function clearReviewNumbers(){
   for(const id of ["p-amount","p-score","p-txs","p-fee","p-dur","p-outs"]) document.getElementById(id).textContent="—";
   for(const id of ["p-dates","p-pace","p-timeline","p-fee-table","p-flows","p-notes","p-checks"]) document.getElementById(id).replaceChildren();
   document.getElementById("p-pace").className="card hidden";
-  document.getElementById("p-amount-l").textContent="in the plan"; document.getElementById("p-fee-l").textContent="in fees"; document.getElementById("p-outs-l").textContent="outputs";
-  document.getElementById("p-score-sub").textContent="not a measure of anonymity";
+  planNotes={planId:null, notes:[]}; reviewChartModel=null;
+  document.getElementById("p-amount-l").textContent="in the plan"; document.getElementById("p-fee-l").textContent=""; document.getElementById("p-outs-l").textContent="outputs";
+  document.getElementById("p-score-sub").textContent="heuristic score · not a measure of anonymity";
 }
-// D104 + Redesign 06: Saved review in 8+4 desktop layout — left (c8): hero summary, Schedule,
-// Transactions card; right (c4): Usual range (.gz visual gauge + Plan-gated Redraw) and
-// Privacy estimate and limits.
+// D104 + first-box-run 18: Saved review as rows — the summary's four figures, Schedule beside
+// Usual range (.gz visual gauge + Plan-gated Redraw), the notes, Privacy estimate and limits,
+// Transactions.
 async function loadPlanSummary(){
   const request=++reviewRequest, context=viewContext(), status=document.getElementById("review-status");
   reviewReady=false; renderPlanCurrency(); status.textContent="Refreshing the saved plan…"; status.className="c-hint";
@@ -9309,11 +10267,12 @@ async function loadPlanSummary(){
     // D125: Start → the last window's close, the measure the dial screen and the range use
     // (duration_secs starts at the first window and leaves out the wait before it).
     document.getElementById("p-dur").textContent=fmtDur(planFromStart(d));
-    document.getElementById("p-amount").innerHTML=isNum(d.total_input_sats)?`${cBtc(+d.total_input_sats)}${cUsd(+d.total_input_sats)}${d.amounts_complete===false?" · partial":""}`:"unknown";
-    document.getElementById("p-fee").innerHTML=isNum(d.total_fee_sats)?`<span class="b num">${(+d.total_fee_sats).toLocaleString()}</span> sats${cUsd(+d.total_fee_sats)}${esc(partialNote(d))}`:"unknown";
+    document.getElementById("p-amount").innerHTML=isNum(d.total_input_sats)?cBtc(+d.total_input_sats):"unknown";
+    document.getElementById("p-fee").innerHTML=isNum(d.total_fee_sats)?`<span class="num">${(+d.total_fee_sats).toLocaleString()}</span> <span class="unit">sats</span>`:"unknown";
     document.getElementById("p-score").textContent=isNum(p.privacy_score)?(+p.privacy_score).toFixed(2):"—";
-    document.getElementById("p-score-sub").textContent=(isNum(p.privacy_score)?`${(+p.privacy_score).toFixed(2)} / 1.0 · `:"")+"not a measure of anonymity";
+    document.getElementById("p-score-sub").textContent=(isNum(p.privacy_score)?"/ 1.0 ":"")+"heuristic score · not a measure of anonymity";
     document.getElementById("p-notes").textContent=p.privacy_notes||"";
+    planNotes={planId:p.plan_id??null, notes:planNotesFrom(p)};
     const schedKind=document.getElementById("p-sched-kind");
     if(schedKind) schedKind.textContent=d.started_at?"send windows, local times":"send windows, counted from Start";
     document.getElementById("p-sched-sub").textContent=d.started_at?"started":"not started";
@@ -9326,6 +10285,8 @@ async function loadPlanSummary(){
   }catch(e){
     if(!current()) return false;
     clearReviewNumbers(); reviewReady=false; reviewedPlanId=null; renderPlanCurrency();
+    // The message and "Refresh review" sit in the Saved plan card: keep it on screen.
+    document.getElementById("plan-empty").classList.add("hidden"); document.getElementById("plan-body").classList.remove("hidden");
     status.textContent="Could not load the saved plan. Use Refresh review to try again. "+e.message;
     status.className="c-hint err";
     return false;
@@ -9338,14 +10299,16 @@ function renderPlanStats(d, planRow){
   const txs=d.txs||[], n=txs.length;
   const inSum=+d.total_input_sats||0, fee=+d.total_fee_sats||0;
   const oneCoin=n>0 && txs.every(t=>(t.inputs||[]).length===1);
-  document.getElementById("p-amount-l").textContent=n?`in ${n} coin${n===1?"":"s"}${oneCoin?", one coin per transaction":""}`:"in the plan";
+  // Under each figure: what it is made of. Dollars only when a price is set (D110).
+  const under=parts=>parts.filter(Boolean).join(" · ");
+  document.getElementById("p-amount-l").innerHTML=under([isNum(d.total_input_sats)?esc(usdText(+d.total_input_sats)):"", n?`in ${n} coin${n===1?"":"s"}${oneCoin?", one coin per transaction":""}`:"in the plan", d.amounts_complete===false?"partial":""]);
   const pct=inSum&&d.amounts_complete!==false ? (100*fee/inSum).toFixed(2) : null;
   const limit=+d.fee_limit_pct||0;
   const overGuard=limit && inSum && d.amounts_complete!==false && fee*100 > inSum*limit;
-  document.getElementById("p-fee-l").innerHTML=`in fees${pct!==null?` · ${esc(pct)}% of the amount`:""}${overGuard?` · <span class="wb-warn">above the ${esc(String(limit))}% guard — committed only because a manual fee range was set</span>`:""}`;
+  document.getElementById("p-fee-l").innerHTML=under([pct!==null?`${esc(pct)}% of the amount`:"", isNum(d.total_fee_sats)?esc(usdText(+d.total_fee_sats)):"", overGuard?`<span class="wb-warn">above the ${esc(String(limit))}% guard — committed only because a manual fee range was set</span>`:"", esc(partialNote(d)).trim()]);
   const per=txs.map(t=>(t.outputs||[]).length), outs=per.reduce((a,b)=>a+b,0);
   document.getElementById("p-outs").textContent=n?String(outs):"—";
-  document.getElementById("p-outs-l").textContent=n?`outputs · ${Math.min(...per)}–${Math.max(...per)} per coin${d.output_shape==="whole"?" · whole coins":""}`:"outputs";
+  document.getElementById("p-outs-l").textContent=n?`outputs · ${Math.max(...per)===1?"one":`${Math.min(...per)}–${Math.max(...per)}`} per coin${d.output_shape==="whole"?" · whole coins":""}`:"outputs";
   const anchor=d.started_at?d.started_at:d.plan_created_at;
   const opens=txs.map(t=>t.not_before).sort((a,b)=>a-b);
   const span=opens.length?opens[opens.length-1]-opens[0]:0, gap=n>1?span/(n-1):0;
@@ -9446,8 +10409,28 @@ function renderTimelineInto(id, p){
   const el=document.getElementById(id); if(!el) return;
   el.tabIndex=0; el.setAttribute("role","region"); el.setAttribute("aria-label","Migration schedule · scroll horizontally on small screens");
   el.classList.add("c-chart-wrap");
-  if(!(p.txs||[]).length){ el.innerHTML='<div class="empty-state muted">Create a plan to see its schedule here.</div>'; return; }
-  el.innerHTML=vizChartSvg(vizModel(p));
+  if(!(p.txs||[]).length){ reviewChartModel=null; el.innerHTML='<div class="empty-state muted">Create a plan to see its schedule here.</div>'; return; }
+  reviewChartModel=vizModel(p);
+  drawReviewChart(el);
+  // The chart is drawn in the next frame, not inside the observer's own delivery: drawing
+  // changes the observed box, and a change made during delivery is raised by the browser as a
+  // window error ("ResizeObserver loop completed with undelivered notifications"), which the
+  // page would report to the vault's log as a script error.
+  if(!reviewChartWatch && window.ResizeObserver){
+    const redraw=()=>{ reviewChartFrame=0; if(reviewChartModel && el.clientWidth && el.clientWidth!==reviewChartW) drawReviewChart(el); };
+    reviewChartWatch=new ResizeObserver(()=>{ if(!reviewChartFrame) reviewChartFrame=requestAnimationFrame(redraw); });
+    reviewChartWatch.observe(el);
+  }
+}
+// first-box-run 18: the review's chart is drawn at its card's width, one unit a pixel, so it
+// fills the card from Start to the last window at every width and its text keeps its size.
+// It is drawn again when the card's width changes. A long plan gets thinner rows, so the
+// card beside it (Usual range) is not stretched far past its own content.
+let reviewChartModel=null, reviewChartW=0, reviewChartWatch=null, reviewChartFrame=0;
+function drawReviewChart(el){
+  const m=reviewChartModel, n=m.txs.length;
+  reviewChartW=el.clientWidth;
+  el.innerHTML=vizChartSvg(m,{width:Math.max(280,reviewChartW||720), rowH:n>12?Math.max(7,Math.min(19,Math.round(228/n))):19, toEnd:true});
 }
 // D110: a Sparrow-style picture of one transaction — the coin(s) it spends on the left, the
 // transaction in the middle, every output to the new wallet and the fee on the right, each
@@ -9550,7 +10533,7 @@ function cToggleRow(tr){
 document.addEventListener("click",e=>{
   const tr=e.target.closest("tr.c-row");
   if(!tr || e.target.closest("a,button,input,select,textarea,summary")) return;
-  if(tr.closest("#sign-list")){ selectSignTx(+tr.dataset.tx, true); return; }
+  if(tr.closest("#sign-list")){ toggleSignTx(+tr.dataset.tx); return; }
   if(tr.closest("#viz-rows")){ openTxInspector(+tr.dataset.tx, tr); return; }
   cToggleRow(tr);
 });
@@ -9559,7 +10542,7 @@ document.addEventListener("keydown",e=>{
   const tr=e.target.closest?.("tr.c-row");
   if(tr && e.target===tr){
     e.preventDefault();
-    if(tr.closest("#sign-list")){ selectSignTx(+tr.dataset.tx, true); return; }
+    if(tr.closest("#sign-list")){ toggleSignTx(+tr.dataset.tx); signRowEl(+tr.dataset.tx)?.focus({preventScroll:true}); return; }
     if(tr.closest("#viz-rows")){ openTxInspector(+tr.dataset.tx, tr); return; }
     cToggleRow(tr);
   }
@@ -9688,7 +10671,7 @@ async function loadActivity(){
   const apiLevel=level==="problem"?"problem":level==="note"?"attention":"";
   const request=++activityRequest, context=viewContext();
   const status=document.getElementById("activity-status");
-  if(!activityData && !status.querySelector(":scope > .ls-wait")){ status.textContent="loading…"; lsWaiting(status, true); }
+  if(!activityData) lsWaitSay(status, "loading…");
   const current=()=>request===activityRequest && context===viewContext();
   try{
     const r=await api(`/events?annotate=true&limit=${limit}`+(apiLevel?`&level=${encodeURIComponent(apiLevel)}`:"")+(kind?`&kind=${encodeURIComponent(kind)}`:""));
@@ -10037,7 +11020,10 @@ async function syncOld(btn){
 }
 let signDockTab="prep", signDockUserPicked=false, signDockSheetOpen=false;
 let signingMethod=null, signingPlanStarted=false;
-let signData=null, signFilter="all", signSelectedId=null, signingNowId=null, signBatch=null, signStopRequested=false;
+// `signSelectedId` is the open row of the signing queue: the selected transaction is the one
+// whose details are open under its row. `signDefaultPicked` says the queue has had its say
+// (a row opened by default, or the user opened or closed one), so a load opens nothing more.
+let signData=null, signFilter="all", signSelectedId=null, signDefaultPicked=false, signingNowId=null, signBatch=null, signStopRequested=false;
 let signSelectedText="", signingNowText="";
 const signSelectedPsbtCache=new Map();
 const SIGN_UNSIGNED=["queued","building","awaiting_signature","failed"];
@@ -10055,13 +11041,14 @@ function sigBadge(s){
   return `<span class="chip sig-badge ${have>=need?"ok":have>0?"wn":""}">${have} of ${need} signatures</span>`;
 }
 const ORDINAL=["first","second","third","fourth","fifth","sixth","seventh","eighth","ninth","tenth","eleventh","twelfth","thirteenth","fourteenth","fifteenth"];
+const BRING_SIGNED_BACK="drop the signed .psbt file in the External tab, or paste the result there.";
 // The plain next step for a multisig transaction at `s` signatures.
 function coordNext(s){
-  if(!s || !isNum(s.need)) return "Sign it in Sparrow with your cosigners, then drop the .psbt file or paste the result here.";
+  if(!s || !isNum(s.need)) return `Sign it in Sparrow with your cosigners, then ${BRING_SIGNED_BACK}`;
   const have=+s.have||0, need=+s.need;
   if(have>=need) return "All signatures are in: it is checked against the plan and held for its window.";
-  if(have===0) return `Sign it in Sparrow — one cosigner or all ${need} — then paste or drop the result here.`;
-  return `Sign with your ${ORDINAL[have]||"next"} cosigner in Sparrow, then paste again.`+(need-have>1?` ${need-have} more signatures needed.`:"");
+  if(have===0) return `Sign it in Sparrow — one cosigner or all ${need} — then ${BRING_SIGNED_BACK}`;
+  return `Sign with your ${ORDINAL[have]||"next"} cosigner in Sparrow, then ${BRING_SIGNED_BACK}`+(need-have>1?` ${need-have} more signatures needed.`:"");
 }
 function toggleSignSheet(force){
   const dock=document.getElementById("sign-dock"), btn=document.getElementById("sign-sheet-toggle");
@@ -10073,8 +11060,21 @@ function toggleSignSheet(force){
 function openPhoneSignPaste(){
   selectSignTab("ext", true);
   toggleSignSheet(true);
+  toggleExtPaste(true);
   const ta=document.getElementById("batch-signed");
   if(ta) setTimeout(()=>ta.focus(), 40);
+}
+// Step 2's paste box waits behind "Paste signed text instead": files are the usual way back.
+// Closing it keeps whatever was pasted.
+function toggleExtPaste(force){
+  const box=document.getElementById("ext-paste"), btn=document.getElementById("ext-paste-toggle");
+  if(!box || !btn) return;
+  const open=typeof force==="boolean" ? force : box.classList.contains("hidden");
+  box.classList.toggle("hidden", !open);
+  btn.setAttribute("aria-expanded", String(open));
+  btn.textContent=open?"Hide the paste box":"Paste signed text instead";
+  if(open && typeof force!=="boolean") document.getElementById("batch-signed").focus();
+  syncWizardPrimary();
 }
 function openNextSignTab(){
   const rows=(signData&&signData.rows)||[], dev=hwDevice();
@@ -10116,10 +11116,10 @@ function renderExternalSignHelp(rows){
   if(extHelp) extHelp.textContent=signingPlanStarted
     ? "This migration has already started. Newly validated signatures become eligible for the existing schedule; there is no second Start step."
     : anyCoord
-      ? "Multisig transactions are signed here, one cosigner per paste or all of them. Drop signed .psbt files or paste below."
+      ? "Multisig transactions are signed here, one cosigner at a time or all of them. Download them, sign in Sparrow, then bring the signed files back."
       : hwAvailable(d.id)
-        ? `Copy or download each prepared PSBT into your signer, then drop signed .psbt files or paste the results below. Whatever was signed on ${d.label} stays held.`
-        : `Browser ${d.apiLabel} signing is unavailable here for ${d.label}. Copy or download each prepared PSBT, sign it in your wallet, then drop the .psbt file or paste below.`;
+        ? `Download the prepared transactions, sign them in your signer, then bring the signed files back. Whatever was signed on ${d.label} stays held.`
+        : `Browser ${d.apiLabel} signing is unavailable here for ${d.label}. Download the prepared transactions, sign them in your wallet, then bring the signed files back.`;
 }
 function chooseSigningMethod(method){
   const explicit=!!method;
@@ -10130,15 +11130,149 @@ function chooseSigningMethod(method){
   else if(explicit && method==="external" && !prepRunning()){ selectSignTab("ext", true); }
   wbSignStrip();
 }
+// Which row is open after a load: the one on the device, else the one already open. Once per
+// plan the first prepared transaction (it waits for a signature) opens by itself; after that
+// nothing does, so a row the user closed stays closed.
 function pickDefaultSignTx(rows){
   if(!rows.length) return null;
   if(signingNowId!=null && rows.some(x=>x.id===signingNowId)) return signingNowId;
   if(signSelectedId!=null && rows.some(x=>x.id===signSelectedId)) return signSelectedId;
+  if(signDefaultPicked) return null;
   const firstAwait=rows.find(x=>x.state==="awaiting_signature");
-  if(firstAwait) return firstAwait.id;
-  const firstUnsign=rows.find(x=>!signedLike(x));
-  return (firstUnsign||rows[0]).id;
+  if(firstAwait) signDefaultPicked=true;
+  return firstAwait?firstAwait.id:null;
 }
+// The open row's details are one box, `#sign-open`. It sits under the row it belongs to: in
+// a `tr.c-detail` after the table row, or after the queue card below 720 px. Closed, it waits
+// in `#sign-open-park`, so its parts are in the document either way.
+const signPhoneMq=window.matchMedia("(max-width:720px)");
+let signDetailTr=null;
+function signDetailRow(){
+  if(!signDetailTr){ signDetailTr=document.createElement("tr"); signDetailTr.className="c-detail"; signDetailTr.innerHTML='<td colspan="6"></td>'; }
+  return signDetailTr;
+}
+function signRowEl(id){
+  if(id==null) return null;
+  return document.querySelector(signPhoneMq.matches?`#sign-phone-list [data-phone-tx="${+id}"]`:`#sign-list tr.c-row[data-tx="${+id}"]`);
+}
+function placeSignOpen(){
+  const box=document.getElementById("sign-open"), park=document.getElementById("sign-open-park"), tr=signDetailRow(), row=signRowEl(signSelectedId);
+  if(!row){ if(box.parentNode!==park) park.append(box); tr.remove(); return; }
+  if(signPhoneMq.matches){ if(row.nextElementSibling!==box) row.after(box); tr.remove(); return; }
+  if(box.parentNode!==tr.firstChild) tr.firstChild.append(box);
+  if(row.nextElementSibling!==tr) row.after(tr);
+}
+signPhoneMq.addEventListener("change", placeSignOpen);
+// Write a part of the open row only when it changed: a redraw then leaves a text selection and
+// a scroll position inside it alone.
+function signSet(id, html){ const el=document.getElementById(id); if(el && el._h!==html){ el.innerHTML=html; el._h=html; } }
+// Redraw a list of keyed rows in place. A row whose markup did not change keeps its element;
+// a changed one is swapped where it stands and keeps the keyboard focus. `keep` (the open
+// row's details) is never touched.
+function signPatch(parent, items, attr, keep){
+  const want=new Set(items.map(([id])=>String(id))), old=new Map();
+  for(const c of [...parent.children]){
+    if(c===keep) continue;
+    const k=c.getAttribute(attr);
+    if(k===null || !want.has(k) || old.has(k)) c.remove(); else old.set(k,c);
+  }
+  let prev=null;
+  for(const [id,html] of items){
+    let el=old.get(String(id));
+    if(!el || el._h!==html){
+      const t=document.createElement("template"); t.innerHTML=html;
+      const fresh=t.content.firstElementChild; fresh._h=html;
+      if(el){ const focused=document.activeElement===el; el.replaceWith(fresh); if(focused) fresh.focus({preventScroll:true}); }
+      el=fresh;
+    }
+    let ref=prev?prev.nextElementSibling:parent.firstElementChild;
+    if(ref===keep) ref=keep.nextElementSibling;
+    if(ref!==el) parent.insertBefore(el, ref);
+    prev=el;
+  }
+}
+// The part of the window a queue row can be seen in: under the phone's top bar, above the
+// phone's signing sheet and tab bar.
+function signViewEdges(){
+  let top=0, bottom=window.innerHeight;
+  for(const el of document.querySelectorAll("#phone-top, #sign-dock, #phone-tabbar")){
+    const cs=getComputedStyle(el); if(cs.display==="none") continue;
+    const r=el.getBoundingClientRect();
+    if(el.id==="phone-top") top=Math.max(top, r.bottom);
+    else if(cs.position==="fixed") bottom=Math.min(bottom, r.top);
+  }
+  return [top+8, bottom-8];
+}
+// Draw the queue when the user did not ask for it (a load, details that arrived). Details
+// that open, grow or close above the window then do not move what the user is looking at. One
+// row keeps its place on screen: the first one fully in view, or the open row while the user
+// reads its details and only the row itself has left the top. Rows are found again by their
+// number, because a redraw replaces the ones that changed. With the whole queue above what is
+// in view (below 1024 px the dock sits under it), the queue's end keeps its place.
+function signKeepView(draw){
+  const [topEdge, bottomEdge]=signViewEdges(), card=document.querySelector(".sign-queue-card");
+  const reading=document.getElementById("sign-open").getBoundingClientRect().bottom>topEdge+60; // more than a row of it
+  let id=null;
+  for(const el of document.querySelectorAll(signPhoneMq.matches?"#sign-phone-list [data-phone-tx]":"#sign-list tr.c-row")){
+    const r=el.getBoundingClientRect(), n=+(el.dataset.tx||el.dataset.phoneTx);
+    if(r.height>0 && r.bottom<=bottomEdge && (r.top>=topEdge || (reading && n===+signSelectedId))){ id=n; break; }
+  }
+  const at=()=>{ const el=id===null?card:signRowEl(id); if(!el) return null; const r=el.getBoundingClientRect(); return id===null?r.bottom:r.top; };
+  const c=card.getBoundingClientRect(), keep=id!==null || (c.top<topEdge && c.bottom<=bottomEdge), was=at();
+  draw();
+  const now=at();
+  if(keep && now!==null && now!==was) window.scrollBy({top:now-was, left:0, behavior:"instant"});
+}
+// The same for the lines above the queue (the Start card, "all signed", the history note): when
+// they come, go or change height above the window, the page moves by as much. In view they just
+// appear, so a user at the top of the step sees them.
+function signKeepBelow(draw){
+  const below=document.getElementById("sign-grid"), was=below.getBoundingClientRect().top;
+  draw();
+  const now=below.getBoundingClientRect().top;
+  if(was<signViewEdges()[0] && now!==was) window.scrollBy({top:now-was, left:0, behavior:"instant"});
+}
+// A click or a key on a queue row: open it, or close it when it is the open one. The row keeps
+// its place on screen: whatever closed above it is scrolled away. If its details then end
+// below the visible part of the window, the page moves just far enough to show them, and
+// never so far that the row itself leaves. While a transaction is on the device its row stays
+// the open one: it holds the values the user compares with the device.
+function toggleSignTx(id){
+  if(signingNowId!=null && +signSelectedId===+signingNowId) return;
+  const was=signRowEl(id); if(!was) return;
+  const top0=was.getBoundingClientRect().top;
+  if(+id===+signSelectedId) closeSignTx(); else { signDefaultPicked=true; selectSignTx(+id, true); }
+  const el=signRowEl(id); if(!el) return;
+  let dy=el.getBoundingClientRect().top-top0;
+  if(+id===+signSelectedId){
+    const [topEdge, bottomEdge]=signViewEdges();
+    const over=document.getElementById("sign-open").getBoundingClientRect().bottom-dy-bottomEdge;
+    if(over>0) dy+=Math.max(0, Math.min(over, top0-topEdge));
+  }
+  if(dy) window.scrollBy({top:dy, left:0, behavior:"instant"});
+}
+function closeSignTx(){
+  signSelectedId=null; signDefaultPicked=true;
+  wbSignTable(); renderSignSelected(); renderExtDock(psbtItems); wbSignStrip();
+}
+// Escape closes the open row from the row itself or from inside its details. Arrow up and
+// down move between rows, and take the open row with them when one is open.
+document.addEventListener("keydown",e=>{
+  if(e.defaultPrevented || !e.target.closest) return;
+  const row=e.target.closest("#sign-list tr.c-row, #sign-phone-list [data-phone-tx]"), id=row?+(row.dataset.tx||row.dataset.phoneTx):null;
+  if(e.key==="Escape" && signSelectedId!=null && (e.target.closest("#sign-open") || id===+signSelectedId)){
+    e.preventDefault();
+    const open=signSelectedId; toggleSignTx(open); signRowEl(open)?.focus({preventScroll:true});
+    return;
+  }
+  if((e.key==="ArrowDown" || e.key==="ArrowUp") && row && e.target===row && row.matches("tr")){
+    e.preventDefault();
+    const rows=[...document.querySelectorAll("#sign-list tr.c-row")], to=rows[rows.indexOf(row)+(e.key==="ArrowDown"?1:-1)];
+    if(!to) return;
+    if(signSelectedId==null || signingNowId!=null){ to.focus(); return; }
+    toggleSignTx(+to.dataset.tx); signRowEl(+to.dataset.tx)?.focus({preventScroll:true});
+  }
+});
 function selectSignTx(id, fromUser=false){
   const tx=signRow(id); if(!tx) return;
   signSelectedId=tx.id;
@@ -10154,7 +11288,7 @@ function selectSignTx(id, fromUser=false){
       else if(signDockTab==="prep") selectSignTab("usb", true);
     }
   }
-  renderPsbtRows(psbtItems);
+  renderExtDock(psbtItems);
   wbSignStrip();
 }
 async function fetchSelectedTxPsbt(tx){
@@ -10166,20 +11300,17 @@ async function fetchSelectedTxPsbt(tx){
   try{
     const r=await api(`/txs/${tx.id}/psbt`);
     signSelectedPsbtCache.set(tx.id, {key:cacheKey, data:r});
-    if(signSelectedId===tx.id) renderSignSelected();
+    if(signSelectedId===tx.id) signKeepView(renderSignSelected);
   }catch(_){}
 }
 function renderSignSelected(){
-  const card=document.getElementById("sign-selected-card");
-  if(!card) return;
   const {st,d,rows}=signData||{st:null,d:null,rows:[]};
   const tx=signRow(signSelectedId);
   if(!tx || !rows.length){
-    card.classList.add("hidden");
     signSelectedText="";
+    placeSignOpen();
     return;
   }
-  card.classList.remove("hidden");
   const nowEl=document.getElementById("sign-now");
   if(nowEl && !nowEl.classList.contains("hidden") && signingNowId===null){
     const shownTx=nowEl.querySelector(".signing-now")?.getAttribute("data-signing-tx");
@@ -10217,10 +11348,9 @@ function renderSignSelected(){
   const warnings=[];
   if(psbtData && psbtData.amounts_known===false) warnings.push(`<p class="err" style="margin:0">Input amounts and fee could not be resolved for this transaction — verify them on the device itself before signing.</p>`);
   if(view && view.matches_plan===false) warnings.push(`<p class="err" style="margin:0">These outputs do NOT match your plan. Do not confirm on the device — cancel there and reset the plan.</p>`);
-  const bodyEl=document.getElementById("sign-sel-body");
   // When active Trezor signing is displaying full device-order I/O in #sign-now for this tx,
   // keep the box-and-arrow UTXO flow below without duplicating the text I/O lines.
-  bodyEl.innerHTML=warnings.join("")+(has?wbTxFlow(flowSource):'<p class="c-hint" style="margin:0">Input and output details unavailable.</p>');
+  signSet("sign-sel-body", warnings.join("")+(has?wbTxFlow(flowSource):'<p class="c-hint" style="margin:0">Input and output details unavailable.</p>'));
   const meta=[];
   if(isNum(tx.not_before) && isNum(tx.not_after)){
     const len=esc(fmtSpan(Math.max(0, tx.not_after-tx.not_before)));
@@ -10231,12 +11361,25 @@ function renderSignSelected(){
   if(isNum(flowSource.fee_sats)) meta.push(`<span>Fee <span class="wn num">${Number(flowSource.fee_sats).toLocaleString()} sats</span></span>`);
   if(isNum(flowSource.input_sats)) meta.push(`<span>Total spent <span class="b num">${btc8(flowSource.input_sats)} BTC</span></span>`);
   if(tx.txid) meta.push(`<span>Txid ${entityRef(tx.txid,"tx",true)}</span>`);
-  document.getElementById("sign-sel-meta").innerHTML=meta.join("");
+  // Multisig: how many signatures it has and the plain next step (decision #20).
+  if(coord && tx.state==="awaiting_signature"){
+    const sigs=tx.row&&tx.row.signatures;
+    meta.push(`<span class="sign-sel-ms">${sigBadge(sigs)||'<span class="chip sig-badge wn">multisig</span>'}<span class="ms-next">${esc(coordNext(sigs))}</span></span>`);
+  }
+  signSet("sign-sel-meta", meta.join(""));
   const acts=[];
+  // A prepared transaction offers its unsigned PSBT here, to copy or to take as a binary .psbt
+  // file, whichever dock tab is chosen; not while the device is asking about it.
+  const hasPsbt=psbtItems.some(b=>+b.id===+tx.id);
+  if(!history && tx.state==="awaiting_signature" && hasPsbt && !onDevice){
+    acts.push(`<button type="button" class="btn ghost gh sm" data-psbt-copy="${+tx.id}"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-copy"/></svg><span>Copy PSBT</span></button>`,
+      `<button type="button" class="btn ghost gh sm" data-psbt-download="${+tx.id}"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-download"/></svg><span>Download .psbt</span></button>`);
+  }
   if(!history && tx.state==="queued" && !prepRunning()){
     acts.push(`<button type="button" class="btn ghost gh sm" data-sign-build="${+tx.id}">Prepare this one</button>`);
   }
-  document.getElementById("sign-sel-actions").innerHTML=acts.join("");
+  signSet("sign-sel-actions", acts.join(""));
+  placeSignOpen();
 }
 function copySelectedTxDetails(btn){
   const text=signSelectedText || signingNowText;
@@ -10257,17 +11400,17 @@ async function loadSign(){
     const byId=new Map(rows.map(r=>[r.id,r]));
     signData={st, d, rows:(d&&d.txs||[]).map(tx=>({...tx, row:byId.get(tx.id)||null, state:(byId.get(tx.id)||tx).state}))};
     signSelectedId=pickDefaultSignTx(signData.rows);
-    wbSignSummary(); wbSignTable(); renderSignSelected();
+    signKeepView(()=>{ wbSignSummary(); wbSignTable(); renderSignSelected(); });
     if(signSelectedId!=null){ const sel=signRow(signSelectedId); if(sel && sel.state==="awaiting_signature") fetchSelectedTxPsbt(sel); }
     renderExternalSignHelp(signData.rows);
-    document.getElementById("sign-history-note").classList.toggle("hidden", !history);
+    signKeepBelow(()=>document.getElementById("sign-history-note").classList.toggle("hidden", !history));
     document.getElementById("build-all-btn").disabled = history;
     const tickBtn=document.getElementById("tick-btn"); if(tickBtn) tickBtn.disabled = history;
     placeWizardNav();
     if(history || !st.plan){
       renderPrep(null);
       document.getElementById("batch-area").classList.add("hidden");
-      renderStartCard(document.getElementById("start-card-7"), st);
+      renderSignStart(st);
       if(!signDockUserPicked) selectSignTab(autoSelectSignTab(), false);
       wbSignStrip();
       return;
@@ -10275,10 +11418,10 @@ async function loadSign(){
     if(!signDockUserPicked || prepRunning()) selectSignTab(autoSelectSignTab(), false);
     // Keep the batch area in sync with whatever is awaiting signature (incl. "nothing").
     loadAwaitingIntoBatch(st);
-    renderStartCard(document.getElementById("start-card-7"), st);
+    renderSignStart(st);
     wbSignStrip();
     prepResume();
-  }catch(e){ document.getElementById("sign-list").innerHTML=`<p class="c-hint err">${esc(e.message)}</p>`; }
+  }catch(e){ signSelectedId=null; placeSignOpen(); document.getElementById("sign-list").innerHTML=`<p class="c-hint err">${esc(e.message)}</p>`; }
 }
 // The user's OWN explorer, a per-vault setting (D88) — null until one is saved, and then
 // no reference renders a link at all. Links are navigation only: no fetch, iframe,
@@ -10344,7 +11487,7 @@ function buildPriceSettingRequest(mode, manualRaw, fetchSource, customRaw){
   }
   if(mode==="mempool" || (mode==="fetch" && fetchSource==="custom")){
     const src=String(customRaw||"").trim();
-    if(!src) return {error:"Enter your mempool instance's address, for example http://umbrel.local:3006/.", focus:"custom"};
+    if(!src) return {error:"Enter your mempool instance's address, for example http://192.168.1.10:4080/.", focus:"custom"};
     return {body:{mode:"fetch",source:src}};
   }
   if(mode==="fetch") return {body:{mode:"fetch",source:fetchSource||"kraken"}};
@@ -10438,59 +11581,83 @@ function transactionReferences(tx){
 // SD card take. Nothing leaves the page but the download.
 function downloadOnePsbtById(id){
   const item=psbtItems.find(b=>+b.id===+id);
-  const el=document.getElementById("bp-"+id);
-  const b64=((item&&item.psbt)||(el&&el.value)||"").trim();
-  if(!b64 || id==null){ msg("batch-msg","nothing to download yet — prepare this transaction first"); return; }
-  let bytes;
-  try{ const raw=atob(b64); bytes=Uint8Array.from(raw,c=>c.charCodeAt(0)); }
-  catch(_){ msg("batch-msg","this PSBT could not be turned into a file — use Copy instead"); return; }
-  const s=(item&&item.signatures)||txSigs(id);
-  const url=URL.createObjectURL(new Blob([bytes],{type:"application/octet-stream"}));
-  const a=document.createElement("a"); a.href=url; a.download=`longship-tx-${+id}${s&&+s.have>0?`-${+s.have}of${+s.need}`:""}.psbt`;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(()=>URL.revokeObjectURL(url), 30000);
-  msg("batch-msg",`Downloaded ${a.download}. Open it in Sparrow, sign, then drop the saved file here or paste the result below.`,true);
+  if(!item){ msg("batch-msg","nothing to download yet — prepare this transaction first"); return; }
+  const bytes=psbtBytes(item);
+  if(!bytes){ msg("batch-msg","this PSBT could not be turned into a file — use Copy instead"); return; }
+  const name=psbtFileName(item);
+  saveFile([bytes], "application/octet-stream", name);
+  msg("batch-msg",`Downloaded ${name}. Open it in your signer, sign, then bring the saved file back in step 2.`,true);
 }
-// Read one or more signed PSBT files (binary "psbt\xff" or text base64/hex, single or batch)
-// into #batch-signed; the same validation as a paste follows.
-async function loadBatchSignedFiles(fileList){
+// What one signed file holds, as the lines POST /txs/submit-batch takes: a binary PSBT
+// ("psbt\xff") becomes one base64 line; a text file gives its lines (base64 or hex).
+async function signedLinesOf(file){
+  if(file.size>1048576) throw new Error("larger than any PSBT longship prepares");
+  const buf=new Uint8Array(await file.arrayBuffer());
+  let lines;
+  if(buf.length>=5 && buf[0]===0x70 && buf[1]===0x73 && buf[2]===0x62 && buf[3]===0x74 && buf[4]===0xff){
+    let raw=""; for(let i=0;i<buf.length;i+=0x8000) raw+=String.fromCharCode(...buf.subarray(i,i+0x8000));
+    lines=[btoa(raw)];
+  } else {
+    lines=[...new Set(new TextDecoder().decode(buf).split(/\r?\n/).map(l=>l.trim()).filter(Boolean))];
+  }
+  if(!lines.length) throw new Error("no signed transaction in this file");
+  return lines;
+}
+// One answer of POST /txs/submit-batch. Decision #20: a multisig result with fewer than k
+// signatures is merged and kept.
+const batchPartly=x=>x.ok && !x.already && (x.partial===true || x.state==="awaiting_signature" || !!(x.signatures && isNum(x.signatures.need) && +x.signatures.have<+x.signatures.need));
+// The lines worth reading afterwards: what was refused, with the reason, and a multisig
+// transaction's next step. What was simply held is counted in the summary and the progress.
+function batchResultLines(res, from){
+  const lead=from?`${esc(from)}: `:"";
+  return res.map(x=>batchPartly(x)
+    ? `<div style="color:var(--needs-you);font-size:12px;padding:2px 0">◐ tx #${+x.id} — ${x.signatures?`${+x.signatures.have} of ${+x.signatures.need} signatures`:"signatures"} merged and kept · ${esc(coordNext(x.signatures))}</div>`
+    : x.ok ? ""
+    : `<div style="color:var(--failed);font-size:12px;padding:2px 0;overflow-wrap:anywhere">✗ ${lead}${esc(x.error)}</div>`).join("");
+}
+function batchTally(res, into={signed:0, partly:0, already:0, refused:0}){
+  for(const x of res){
+    if(!x.ok) into.refused++; else if(x.already) into.already++; else if(batchPartly(x)) into.partly++; else into.signed++;
+    if(x.ok && x.id!=null) signSelectedPsbtCache.delete(+x.id);
+  }
+  return into;
+}
+const batchSummary=t=>`${t.signed} signed & held${t.partly?`, ${t.partly} partly signed (multisig)`:""}${t.already?`, ${t.already} already signed`:""}${t.refused?`, ${t.refused} refused`:""}`;
+// Signed files, dropped or chosen (J3): each is validated and held at once, one request per
+// file, and reported as it finishes. Pasted text is left alone; it has its own button.
+let extHolding=false;
+async function holdSignedFiles(fileList){
   const files=[...(fileList||[])];
   if(!files.length) return;
-  const ta=document.getElementById("batch-signed");
-  const existing=ta.value.split("\n").map(l=>l.trim()).filter(Boolean);
-  const seen=new Set(existing);
-  const added=[], skipped=[];
-  for(const file of files){
-    if(file.size>1048576){ skipped.push(`${file.name} (larger than any PSBT longship prepares)`); continue; }
-    const buf=new Uint8Array(await file.arrayBuffer());
-    let entries=[];
-    if(buf.length>=5 && buf[0]===0x70 && buf[1]===0x73 && buf[2]===0x62 && buf[3]===0x74 && buf[4]===0xff){
-      let raw=""; for(let i=0;i<buf.length;i+=0x8000) raw+=String.fromCharCode(...buf.subarray(i,i+0x8000));
-      entries=[btoa(raw)];
-    } else {
-      entries=new TextDecoder().decode(buf).split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
+  if(extHolding){ msg("batch-msg","Still checking the last files. Bring these again when that has finished."); return; }
+  extHolding=true;
+  const out=document.getElementById("batch-results"), dz=document.getElementById("psbt-dropzone"), tally=batchTally([]);
+  out.innerHTML=""; dz.setAttribute("aria-busy","true");
+  const refuse=(file, why)=>{ tally.refused++; out.insertAdjacentHTML("beforeend", batchResultLines([{ok:false, error:why}], file.name)); };
+  try{
+    for(let i=0;i<files.length;i++){
+      const file=files[i];
+      msg("batch-msg",`Checking ${file.name} (${i+1} of ${files.length})…`,"note");
+      let res;
+      try{
+        const lines=await signedLinesOf(file);
+        res=(await api("/txs/submit-batch",{method:"POST",body:JSON.stringify({items:lines.map(l=>({result:l}))})})).results||[];
+      }catch(e){ refuse(file, e.message); continue; }
+      batchTally(res, tally);
+      out.insertAdjacentHTML("beforeend", batchResultLines(res, file.name));
+      if(res.some(x=>x.ok && !x.already)) await loadSign(); // the queue, the bar and the count move with each file
     }
-    for(const line of entries){
-      if(!seen.has(line)){ seen.add(line); existing.push(line); added.push(line); }
-    }
-  }
-  ta.value=existing.join("\n");
-  const submitLbl=document.getElementById("ext-submit-btn")?.textContent?.trim()||"Validate & hold signed results";
-  if(added.length){
-    const what=files.length===1?files[0].name:`${files.length} files (${added.length} signed result${added.length===1?"":"s"})`;
-    msg("batch-msg",`Read ${what}. Press ${submitLbl} to check ${added.length===1?"it":"them"}.`+(skipped.length?` Skipped: ${skipped.join(", ")}.`:""), skipped.length===0);
-  } else if(skipped.length){
-    msg("batch-msg",`Could not read ${skipped.join(", ")} — pick signed .psbt files.`);
-  } else {
-    msg("batch-msg","No new signed results found in the chosen file(s).",true);
-  }
+  }finally{ extHolding=false; dz.removeAttribute("aria-busy"); }
+  const summary=batchSummary(tally);
+  msg("batch-msg", summary, tally.refused===0);
+  toast("signed files: "+summary, tally.refused===0?"ok":"err", tally.refused===0?4200:6500);
   syncWizardPrimary();
 }
 async function buildTx(id, btn){
   try{ await busy(btn, api(`/txs/${id}/build`,{method:"POST",body:"{}"}));
     signSelectedId=+id;
     signSelectedPsbtCache.delete(+id);
-    msg("batch-msg",`Transaction #${+id} prepared — verify the details on the left, then sign`,true);
+    msg("batch-msg",`Transaction #${+id} prepared — verify the details under its row in the queue, then sign`,true);
     await loadSign();
     selectSignTx(+id, true);
   }catch(e){ toast("build failed: "+e.message,"err",6500); }
@@ -10544,6 +11711,8 @@ function showSigningNow(d, position, total, state, why){
   </div>`;
   el.classList.remove("hidden");
   wbSignSummary(); wbSignTable(); renderSignSelected(); wbSignStrip();
+  // The values to compare with the device are in the open row: bring it into view.
+  if(state==="confirm") document.getElementById("sign-open").scrollIntoView({block:"nearest", behavior:"instant"});
 }
 // Batch: every PSBT awaiting signature through one device session (one confirmation each).
 // Stops at a rejection/disconnect, or after the current one when the user asks ("Stop
@@ -10564,13 +11733,13 @@ async function signAllHw(btn){
     stop.classList.remove("hidden"); stop.disabled=false; stop.textContent="Stop after this one";
     try{
       await busy(btn, (async()=>{
-        const c=await hwOpenDevice(d.id, t=>msg("batch-msg",t,true));
+        const c=await hwOpenDevice(d.id, t=>msg("batch-msg",t,"note"));
         let msWallet=null, deviceFp=null;
         try{
           for(const it of items){
             const position=ok+partial+fail+1; signBatch.position=position; wbSignStrip();
             const isMs=isMsItem(it);
-            msg("batch-msg",`signing tx #${it.id} (${position}/${items.length}) — compare it on the left with ${d.label}, then confirm there…`,true);
+            msg("batch-msg",`signing tx #${it.id} (${position}/${items.length}) — compare its open row in the queue with ${d.label}, then confirm there…`,"note");
             // The transaction on screen BEFORE the device asks (D95). If its details cannot be
             // fetched the panel says so; the device's own screen stays the authority either way.
             const txDetail=await api(`/txs/${it.id}/psbt`).catch(()=>({id:it.id}));
@@ -10581,7 +11750,7 @@ async function signAllHw(btn){
               if(isMs && canMs){
                 if(deviceFp===null) deviceFp=String(await c.get_master_fingerprint()||"").toLowerCase();
                 if(!msWallet) msWallet=await hwActiveMultisigWallet("old", deviceFp);
-                const reg=await hwEnsurePolicyRegistration(c, d.id, msWallet, t=>msg("batch-msg",t,true), deviceFp);
+                const reg=await hwEnsurePolicyRegistration(c, d.id, msWallet, t=>msg("batch-msg",t,"note"), deviceFp);
                 // bhwi-wasm sign_psbt order: (psbt, policy_name, wallet_descriptor, wallet_hmac_hex)
                 signed=await c.sign_psbt(it.psbt, reg.policyName, reg.walletDescriptor, reg.walletHmacHex);
               } else {
@@ -10619,50 +11788,94 @@ async function signAllHw(btn){
 // "Stop after this one": the batch finishes the transaction on the device, then stops.
 function stopAfterThisOne(btn){ signStopRequested=true; btn.disabled=true; btn.textContent="Stopping after this one…"; }
 async function copyPsbt(id,btn){
-  const el=document.getElementById("bp-"+id);
   const item=psbtItems.find(b=>+b.id===+id);
-  const val=(el&&el.value)||(item&&item.psbt)||"";
-  if(!val) return;
-  if(el){ el.select(); el.setSelectionRange(0,el.value.length); }
+  if(!item||!item.psbt) return;
+  const no=psbtNo(item);
   try{
-    await navigator.clipboard.writeText(val);
+    await navigator.clipboard.writeText(item.psbt);
     if(btn){
       const idle=btn.dataset.copyIdle||btn.innerHTML; btn.dataset.copyIdle=idle;
       btn.textContent="✓ Copied";
       setTimeout(()=>{if(btn.isConnected) btn.innerHTML=idle;},1800);
     }
-    msg("batch-msg",`Unsigned transaction #${id} copied. Sign it in your wallet, then drop or paste the signed result below.`,true);
-  }catch(_){ msg("batch-msg",`Clipboard access failed. Transaction #${id} is selected — use your browser’s Copy command.`); }
+    msg("batch-msg",`Unsigned transaction #${no} copied. Sign it in your signer, then bring the signed result back in step 2.`,true);
+  }catch(_){ msg("batch-msg",`Clipboard access failed. Download transaction #${no} as a .psbt file instead.`); }
 }
-let psbtItems=[]; // the unsigned PSBTs on screen, for Copy & .psbt/.txt download
-function renderPsbtRows(items){
-  // items: [{id, psbt, signing, signatures}]. Render each cleanly inside the External tab
-  // with Copy + binary Download .psbt, highlighting the selected row with zero duplication.
-  psbtItems=items.map(b=>({id:+b.id, psbt:String(b.psbt||""), signing:b.signing||txSigning(b.id), signatures:b.signatures||txSigs(b.id)}));
-  const sorted=psbtItems.slice().sort((a,b)=>(a.id===signSelectedId?-1:b.id===signSelectedId?1:0));
-  const container=document.getElementById("batch-psbts");
-  if(container){
-    container.innerHTML = sorted.map(b=>{
-      const coord=b.signing==="coordinator";
-      const row=signRow(b.id), num=row?txNo(row):b.id;
-      const sel=b.id===signSelectedId;
-      const badge=coord?(sigBadge(b.signatures)||'<span class="chip sig-badge wn">multisig</span>'):"";
-      const help=coord?`<p class="psbt-row-help">${esc(coordNext(b.signatures))}</p>`:"";
-      return `<div class="psbt-row${sel?" sel":""}" data-psbt-tx="${+b.id}">
-        <div class="psbt-row-top">
-          <span class="num st">#${esc(num)}</span>${badge}
-          <input readonly spellcheck="false" autocomplete="off" aria-label="Unsigned PSBT for transaction ${+b.id}" class="in mono" value="${esc(b.psbt)}" id="bp-${+b.id}">
-        </div>
-        ${help}
-        <div class="psbt-row-actions">
-          <button type="button" class="btn ghost gh sm" data-psbt-copy="${+b.id}" onclick="copyPsbt(${+b.id},this)"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-copy"/></svg><span>Copy</span></button>
-          <button type="button" class="btn ghost gh sm" data-psbt-download="${+b.id}" onclick="downloadOnePsbtById(${+b.id})"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-download"/></svg><span>Download .psbt</span></button>
-        </div>
-      </div>`;
-    }).join("");
+// The unsigned PSBTs of the prepared transactions, in signing order: what the External tab's
+// downloads and every Copy and .psbt button give.
+let psbtItems=[];
+function psbtNo(b){ const row=signRow(b.id); return row&&Number.isFinite(+txNo(row))?+txNo(row):+b.id; }
+// `longship-tx-07.psbt`: the number is the one the queue shows, padded so a folder sorts in
+// signing order. A partly signed multisig transaction says how far it is.
+function psbtFileName(b){
+  const width=Math.max(2, String(((signData&&signData.rows)||[]).length).length), s=b.signatures;
+  return `longship-tx-${String(psbtNo(b)).padStart(width,"0")}${s&&+s.have>0&&+s.have<+s.need?`-${+s.have}of${+s.need}`:""}.psbt`;
+}
+function psbtBytes(b){
+  try{ const raw=atob(String(b.psbt||"").trim()); return raw?Uint8Array.from(raw,c=>c.charCodeAt(0)):null; }catch(_){ return null; }
+}
+function saveFile(parts, type, name){
+  const url=URL.createObjectURL(new Blob(parts,{type}));
+  const a=document.createElement("a"); a.href=url; a.download=name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url), 30000);
+}
+// A .zip built here, in the page: every file stored as it is (no compression), so it needs no
+// library. `files` is [{name, bytes}] with plain ASCII names.
+const CRC32_TABLE=(()=>{ const t=new Uint32Array(256); for(let n=0;n<256;n++){ let c=n; for(let k=0;k<8;k++) c=c&1?0xEDB88320^(c>>>1):c>>>1; t[n]=c>>>0; } return t; })();
+function crc32(bytes){ let c=0xFFFFFFFF; for(let i=0;i<bytes.length;i++) c=CRC32_TABLE[(c^bytes[i])&255]^(c>>>8); return (c^0xFFFFFFFF)>>>0; }
+function zipStored(files, when=new Date()){
+  const time=(when.getHours()<<11)|(when.getMinutes()<<5)|(when.getSeconds()>>1);
+  const date=((Math.max(1980, when.getFullYear())-1980)<<9)|((when.getMonth()+1)<<5)|when.getDate();
+  const parts=[], dir=[]; let at=0;
+  for(const f of files){
+    const name=new TextEncoder().encode(f.name), size=f.bytes.length, crc=crc32(f.bytes);
+    // What the file's own header and its directory entry share: version needed, flags, method 0
+    // (stored), time, date, CRC-32, packed size, size, name length, extra length.
+    const common=new DataView(new ArrayBuffer(26));
+    common.setUint16(0,20,true); common.setUint16(6,time,true); common.setUint16(8,date,true);
+    common.setUint32(10,crc,true); common.setUint32(14,size,true); common.setUint32(18,size,true); common.setUint16(22,name.length,true);
+    const local=new DataView(new ArrayBuffer(4)); local.setUint32(0,0x04034b50,true);
+    const head=new DataView(new ArrayBuffer(6)); head.setUint32(0,0x02014b50,true); head.setUint16(4,20,true);
+    const tail=new DataView(new ArrayBuffer(14)); tail.setUint32(10,at,true);
+    parts.push(local, common, name, f.bytes);
+    dir.push(head, common, tail, name);
+    at+=30+name.length+size;
   }
-  const dlAll=document.getElementById("psbt-download");
-  if(dlAll) dlAll.classList.toggle("hidden", psbtItems.length<2);
+  const dirSize=dir.reduce((n,p)=>n+p.byteLength,0);
+  const end=new DataView(new ArrayBuffer(22));
+  end.setUint32(0,0x06054b50,true); end.setUint16(8,files.length,true); end.setUint16(10,files.length,true); end.setUint32(12,dirSize,true); end.setUint32(16,at,true);
+  return new Blob([...parts, ...dir, end],{type:"application/zip"});
+}
+function renderExtDock(items){
+  // items: [{id, psbt, signing, signatures}], the prepared transactions still to sign.
+  psbtItems=items.map(b=>({id:+b.id, psbt:String(b.psbt||""), signing:b.signing||txSigning(b.id), signatures:b.signatures||txSigs(b.id)})).sort((a,b)=>psbtNo(a)-psbtNo(b));
+  const n=psbtItems.length;
+  const none=document.getElementById("ext-none"), zip=document.getElementById("psbt-zip"), txt=document.getElementById("psbt-txt");
+  if(none) none.classList.toggle("hidden", n>0);
+  if(zip){
+    zip.classList.toggle("hidden", n===0);
+    zip.querySelector("span").textContent=n===1?`Download transaction #${psbtNo(psbtItems[0])} (.psbt)`:`Download all ${n} (.zip)`;
+  }
+  if(txt) txt.classList.toggle("hidden", n<2);
+  // One transaction: the row open in the queue when it is prepared, else the next one to sign.
+  const one=psbtItems.find(b=>b.id===signSelectedId)||psbtItems[0]||null;
+  const oneRow=document.getElementById("ext-one"), oneHelp=document.getElementById("ext-one-help");
+  if(oneRow){
+    oneRow.classList.toggle("hidden", !one);
+    oneHelp.classList.toggle("hidden", n<2);
+    const copy=document.getElementById("ext-one-copy"), file=document.getElementById("ext-one-file");
+    if(one){
+      document.getElementById("ext-one-n").textContent="#"+psbtNo(one);
+      // "Copied" belongs to the transaction it was pressed for.
+      if(copy.dataset.psbtCopy!==String(one.id) && copy.dataset.copyIdle) copy.innerHTML=copy.dataset.copyIdle;
+      copy.dataset.psbtCopy=one.id; file.dataset.psbtDownload=one.id;
+      copy.setAttribute("aria-label",`Copy the unsigned PSBT of transaction ${psbtNo(one)}`);
+      file.setAttribute("aria-label",`Download transaction ${psbtNo(one)} as a .psbt file`);
+    }
+    // With one transaction left, the step's own button already is that file.
+    file.classList.toggle("hidden", n<2);
+  }
   const submitBtn=document.getElementById("ext-submit-btn");
   if(submitBtn){
     const focusItem=psbtItems.find(b=>b.id===signSelectedId)||psbtItems[0]||null;
@@ -10671,16 +11884,27 @@ function renderPsbtRows(items){
   renderSignPhoneQuick();
   syncWizardPrimary();
 }
-// The unsigned PSBTs as one text file, one per line (the same bytes the Copy buttons give);
-// for signers that take a file rather than a paste. Nothing leaves the page but the download.
+// Every prepared transaction as its own binary .psbt file, in one .zip. With a single
+// transaction left, the file itself. Nothing leaves the page but the download.
+function downloadAllPsbts(){
+  if(!psbtItems.length){ msg("batch-msg","nothing prepared yet — prepare the transactions first"); return; }
+  if(psbtItems.length===1){ downloadOnePsbtById(psbtItems[0].id); return; }
+  const files=[];
+  for(const b of psbtItems){
+    const bytes=psbtBytes(b);
+    if(!bytes){ msg("batch-msg",`Transaction #${psbtNo(b)} could not be turned into a file, so nothing was downloaded. Use the text file instead.`); return; }
+    files.push({name:psbtFileName(b), bytes});
+  }
+  const name=`longship-unsigned-psbts-${activeNetwork()||"net"}.zip`;
+  saveFile([zipStored(files)], "application/zip", name);
+  msg("batch-msg",`Downloaded ${files.length} unsigned transactions as ${name}. Unpack it, sign each .psbt file in your signer, then bring the signed files back in step 2.`,true);
+}
+// The unsigned PSBTs as one text file, one base64 PSBT per line; for signers that take text.
 function downloadPsbts(){
   if(!psbtItems.length){ msg("batch-msg","nothing prepared yet — prepare the transactions first"); return; }
-  const text=psbtItems.map(b=>b.psbt).join("\n")+"\n";
-  const url=URL.createObjectURL(new Blob([text],{type:"text/plain"}));
-  const a=document.createElement("a"); a.href=url; a.download=`longship-unsigned-psbts-${activeNetwork()||"net"}.txt`;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(()=>URL.revokeObjectURL(url), 30000);
-  msg("batch-msg",`Downloaded ${psbtItems.length} unsigned PSBT${psbtItems.length===1?"":"s"} as ${a.download}. Sign them in your wallet, then drop or paste the signed results below.`,true);
+  const name=`longship-unsigned-psbts-${activeNetwork()||"net"}.txt`;
+  saveFile([psbtItems.map(b=>b.psbt).join("\n")+"\n"], "text/plain", name);
+  msg("batch-msg",`Downloaded ${psbtItems.length} unsigned PSBT${psbtItems.length===1?"":"s"} as ${name}. Sign them in your signer, then bring the signed results back in step 2.`,true);
 }
 // Render the batch area from the LIVE awaiting list. The zero branch is load-bearing: the
 // old version did nothing at all when the count hit 0, so after submitting the last signed
@@ -10700,12 +11924,13 @@ async function loadAwaitingIntoBatch(st){
     if(generation!==awaitingRequest) return null;
     if(awaitingReadFailed){ msg("batch-msg","Prepared transactions refreshed. Your pasted results are unchanged.",true); awaitingReadFailed=false; }
     count=r.count||0;
-    renderPsbtRows(count>0?r.items:[]);  // never leave a stale unsigned row
+    renderExtDock(count>0?r.items:[]);  // never leave a stale unsigned PSBT on offer
+    signKeepView(renderSignSelected);   // the open row offers its own PSBT
   }catch(e){ if(generation===awaitingRequest){ awaitingReadFailed=true; msg("batch-msg","Could not refresh prepared transactions: "+e.message+". Your pasted results have been kept."); } return null; }
   if(count>0){
     area.classList.remove("hidden");
     input.classList.remove("hidden");
-    done.classList.add("hidden");
+    signKeepBelow(()=>done.classList.add("hidden"));
     return count;
   }
   if(!st){ try{ st=await api("/setup/status"); }catch(e){ st=null; } }
@@ -10717,12 +11942,12 @@ async function loadAwaitingIntoBatch(st){
   // (a retried failure is queued again and needs the user right here).
   if(total>0 && held+conf>=total){
     area.classList.remove("hidden"); input.classList.add("hidden");
-    done.innerHTML=`<svg class="ic" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-check"/></svg><span>${esc(st?.plan?.started_at?`Signing is finished. The migration has already started; ${FOLLOW_PROGRESS_MSG}`:`All ${total} transactions are signed and held. Continue to Start for the final review. Nothing is sent until you press Start.`)}</span>`;
-    done.classList.remove("hidden");
+    const says=`<svg class="ic" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-check"/></svg><span>${esc(st?.plan?.started_at?`Signing is finished. The migration has already started; ${FOLLOW_PROGRESS_MSG}`:`All ${total} transactions are signed and held. Continue to Start for the final review. Nothing is sent until you press Start.`)}</span>`;
+    signKeepBelow(()=>{ done.innerHTML=says; done.classList.remove("hidden"); });
   } else {
     area.classList.remove("hidden");
     input.classList.remove("hidden");
-    done.classList.add("hidden");
+    signKeepBelow(()=>done.classList.add("hidden"));
   }
   syncWizardPrimary();
   return count;
@@ -10819,7 +12044,7 @@ function prepPoll(){
 }
 async function prepFinished(b){
   if(b && +b.built>0){
-    msg("batch-msg",`prepared ${+b.built} transaction${+b.built===1?"":"s"} — sign them on your hardware wallet, or copy each PSBT to your signer and paste the results`, !+b.failed);
+    msg("batch-msg",`prepared ${+b.built} transaction${+b.built===1?"":"s"} — sign them on your hardware wallet, or download them in the External tab and bring the signed files back`, !+b.failed);
     toast(`prepared ${+b.built} transaction${+b.built===1?"":"s"} ready to sign`,"ok");
   } else if(b && !+b.failed){
     // Nothing newly built: show the ones already awaiting signature, or the completion state.
@@ -10849,28 +12074,15 @@ async function submitBatch(btn){
     const items=lines.map(l=>({result:l}));
     const r=await busy(btn, api("/txs/submit-batch",{method:"POST",body:JSON.stringify({items})}));
     const res=r.results||[];
-    // Per-line feedback: validated (green, matched id), already-signed (neutral), failed (red).
-    // Decision #20: a multisig line with fewer than k signatures is merged and kept.
-    const partly=x=>x.ok && !x.already && (x.partial===true || x.state==="awaiting_signature" || !!(x.signatures && isNum(x.signatures.need) && +x.signatures.have<+x.signatures.need));
-    document.getElementById("batch-results").innerHTML = res.map(x=>{
-      if(partly(x))
-        return `<div style="color:var(--needs-you);font-size:12px;padding:2px 0">◐ tx #${+x.id} — ${x.signatures?`${+x.signatures.have} of ${+x.signatures.need} signatures`:"signatures"} merged and kept · ${esc(coordNext(x.signatures))}</div>`;
-      if(x.ok && x.already)
-        return `<div style="color:var(--stone);font-size:12px;padding:2px 0">⊙ tx #${x.id} — already signed (no-op)</div>`;
-      if(x.ok)
-        return `<div style="color:var(--confirmed);font-size:12px;padding:2px 0">✓ validated + matched to tx #${x.id} — held for schedule</div>`;
-      return `<div style="color:var(--failed);font-size:12px;padding:2px 0">✗ ${esc(x.error)}</div>`;
-    }).join("");
+    document.getElementById("batch-results").innerHTML=batchResultLines(res);
     // Clear exactly the lines that matched (fresh + already-signed); leave failures for retry.
     const matched=new Set(res.filter(x=>x.ok).map(x=>x.line));
     const keep=lines.filter(l=>!matched.has(l));
     ta.value=keep.join("\n");
-    const fails=res.filter(x=>!x.ok).length, partN=res.filter(partly).length;
-    const signedN=res.length ? res.filter(x=>x.ok && !x.already && !partly(x)).length : (r.signed||0);
-    const summary=`${signedN} signed & held${partN?`, ${partN} partly signed (multisig)`:""}${r.already?`, ${r.already} already signed`:""}${fails?`, ${fails} failed`:""}`;
-    msg("batch-msg", summary, fails===0);
-    toast("batch: "+summary, fails===0?"ok":"err", fails===0?4200:6500);
-    for(const x of res){ if(x.ok && x.id!=null) signSelectedPsbtCache.delete(+x.id); }
+    const tally=res.length ? batchTally(res) : {signed:r.signed||0, partly:0, already:r.already||0, refused:0};
+    const summary=batchSummary(tally);
+    msg("batch-msg", summary, tally.refused===0);
+    toast("batch: "+summary, tally.refused===0?"ok":"err", tally.refused===0?4200:6500);
     await loadSign();
   }catch(e){ msg("batch-msg","batch submit failed: "+e.message); toast("batch submit failed: "+e.message,"err",6500); }
 }
@@ -10909,9 +12121,10 @@ async function engineAct(a){
 // done — wizGo alone would refuse 8 while maxDone is still 6 (a silent no-op, found in
 // review 2026-10-03). Still no Start: that button is on step 8 behind its own dialog.
 function goToStartReview(){ wiz.maxDone=Math.max(wiz.maxDone,3); wizGo(4); }
+function renderSignStart(st){ signKeepBelow(()=>renderStartCard(document.getElementById("start-card-7"), st)); }
 async function renderStartCards(st){
   if(!st){ try{ st=await api("/setup/status"); }catch(e){ return; } }
-  for(const id of ["start-card-7","start-card-8"]) renderStartCard(document.getElementById(id), st);
+  renderSignStart(st); renderStartCard(document.getElementById("start-card-8"), st);
   if(wiz.step===3) wbSignStrip();
 }
 // The Start strip (D104): hidden once started (or with no plan). On Sign it is the step's
@@ -11001,6 +12214,7 @@ function invalidatePlanPreview(){
   syncPlanPhoneSummary();
 }
 function schedulePlanPreview(){
+  if(wizLockedAt()) return; // a locked plan has no live estimate (first-box-run 16)
   invalidatePlanPreview();
   clearTimeout(previewTimer);
   previewTimer=setTimeout(()=>loadDialPreview(false), 350);
@@ -11064,6 +12278,7 @@ function feeRangeFromInputs(){
   return [lo,hi];
 }
 async function loadDialPreview(refreshFee){
+  if(wizLockedAt()) return; // every coin of a locked plan is planned: the server would refuse
   const el=document.getElementById("dial-preview"), generation=++previewRequest;
   el.setAttribute("aria-busy","true"); el.className="est-body pending"; el.textContent="Updating estimate for your selected coins…";
   document.getElementById("dial-guide").textContent="";
@@ -11124,6 +12339,7 @@ function syncPlanPhoneSummary(){
   if(feeEl){
     const lo=document.getElementById("fee-lo")?.value.trim(), hi=document.getElementById("fee-hi")?.value.trim();
     if(lo && hi) feeEl.innerHTML=`<span class="num">${esc(lo)}–${esc(hi)}</span> sat/vB`;
+    else if(wizLockedAt()) feeEl.textContent="saved with the plan";
     else if(previewAll && isNum(previewAll.fee_sat_per_vb)) feeEl.innerHTML=`<span class="num">${esc(String(+previewAll.fee_sat_per_vb))}</span> sat/vB`;
     else if(previewFee && isNum(previewFee.rate)) feeEl.innerHTML=`<span class="num">${esc(String(+previewFee.rate))}</span> sat/vB`;
     else feeEl.textContent="from your node";
@@ -11292,7 +12508,7 @@ async function toolXpubScan(btn){
     if(sel==="custom" && !/^\d+(?:\/\d+)*$/.test(sub_path)){document.getElementById("tool-sub-custom").focus();throw new Error("Enter a non-hardened sub-path such as 0 or 0/5.");}
     const gap_limit=toolInteger("tool-gap","Gap limit",1,200);
     const body={xpub,script_type:document.getElementById("tool-st").value,sub_path,gap_limit};
-    msg("tool-msg","Scanning through your configured node…",true); out.innerHTML=skel(4); syncToolResultsVisibility();
+    msg("tool-msg","Scanning through your configured node…","note"); out.innerHTML=skel(4); syncToolResultsVisibility();
     const started=Date.now();
     const r=await busy(btn,api("/tools/xpub-scan",{method:"POST",body:JSON.stringify(body)}));
     if(!current()) return;
@@ -11326,13 +12542,13 @@ async function toolHwScan(btn){
     if(hwAvailable(d.id)){
       const types = script_type==="all" ? HW_ALL_TYPES : [script_type];
       r=await busy(btn, (async()=>{
-        const c=await hwOpenDevice(d.id, t=>{if(current())msg("tool-tz-msg",t,true);}, {offerPassphrase:true});
+        const c=await hwOpenDevice(d.id, t=>{if(current())msg("tool-tz-msg",t,"note");}, {offerPassphrase:true});
         try{
           const fingerprint=await c.get_master_fingerprint();
           const accounts=[];
           for(const t of types){
             if(!current()) return null;
-            msg("tool-tz-msg",`fetching the ${stLabel(t)} account xpub (${accounts.length+1}/${types.length})${show_display?" — confirm on the device":""}…`,true);
+            msg("tool-tz-msg",`fetching the ${stLabel(t)} account xpub (${accounts.length+1}/${types.length})${show_display?" — confirm on the device":""}…`,"note");
             accounts.push({script_type:t, xpub: await c.get_extended_pubkey(hwPath(t,account), show_display)});
           }
           if(!current()) return null;
@@ -11423,7 +12639,7 @@ async function openPace(trigger){
   const card=document.getElementById("pace-card"), scrim=document.getElementById("pace-scrim");
   const pv=document.getElementById("pace-v"), pp=document.getElementById("pace-preview"), pa=document.getElementById("pace-apply");
   if(pv) pv.textContent="—";
-  if(pp){ pp.className="pace-preview pending"; pp.textContent="Loading…"; lsWaiting(pp, true); }
+  if(pp){ pp.className="pace-preview pending"; lsWaitSay(pp, "Loading…"); }
   if(pa) pa.disabled=true;
   if(scrim) scrim.classList.remove("hidden");
   card.classList.remove("hidden");
@@ -11494,7 +12710,7 @@ function paceMoved(v, immediate){
   if(!p){ out.textContent="—"; return; }
   if(!p.can_change){ out.className="pace-preview"; out.textContent=`The pace cannot change now: ${p.why_not}.`; return; }
   if(v===+p.dial){ out.className="pace-preview"; out.textContent="This is the pace the plan runs at now. Move the slider to see a real draw at another pace."; return; }
-  out.className="pace-preview pending"; out.textContent="Drawing the schedule…"; lsWaiting(out, true);
+  out.className="pace-preview pending"; lsWaitSay(out, "Drawing the schedule…");
   const seq=++pace.seq;
   pace.timer=setTimeout(async()=>{
     try{
@@ -11653,7 +12869,15 @@ function showWelcome(on){
     // next vault's tx with the same numeric id inherits the previous vault's transaction
     // under "verify these values in your signer" (review 2026-10-04 #3).
     clearPlanViews();
-    connEditOpen=false; connWasOk=false; connState="unknown"; connTestedAt=0; connReport=null; lastChainStatus=null; wzConnDirty=false; savedConnectionForm=null; savedConnectionValues=null; clearDetectedNodes(); onboardingCompleted=true; onboardingStep=1; onboardingSaving=false; resetOnboardingStep2Form(); oldImportOpen=false; newImportOpen=false; oldImportIntent="replace"; walletsState=null; walletsRows={old:[],new:[]}; hwLastConnectedInfo=null; hwClearPolicyRegistrations(); srcMsLast=null; msLast=null; srcDiscovery=null;
+    // The coin choice and the list's filters were made for the vault that closed: the next
+    // one starts with every coin moving and nothing typed (first-box-run 14).
+    wiz.coinSelection="all"; wiz.selectedUtxos=new Set(); wiz.selectedBy=null; utxoCache=[]; coinFilter="all";
+    for(const id of ["cf-from","cf-to","uf-conf","uf-type","uf-addr"]) document.getElementById(id).value="";
+    // The closed vault's connection test ends here: no late answer and no Tor retry of it may
+    // stand for the vault opened next.
+    ++torProbeSeq; if(torRetryTimer){ clearTimeout(torRetryTimer); torRetryTimer=null; }
+    connPollStop(); connChecks=null;
+    obSendSaved=false; connReadOpen=false; wzSetSend(""); connState="unknown"; connTestedAt=0; connReport=null; lastChainStatus=null; wzConnDirty=false; savedConnectionForm=null; savedConnectionValues=null; clearDetectedNodes(); onboardingCompleted=true; onboardingStep=1; onboardingSaving=false; resetOnboardingStep2Form(); oldImportOpen=false; newImportOpen=false; oldImportIntent="replace"; walletsState=null; walletsRows={old:[],new:[]}; hwLastConnectedInfo=null; hwClearPolicyRegistrations(); srcMsLast=null; msLast=null; srcDiscovery=null;
     const vdm=document.getElementById("new-verify-device-msg"); if(vdm) vdm.replaceChildren();
     lsResetWaitSlots();
     const trackN=document.getElementById("track-n"); if(trackN) trackN.textContent="—";
@@ -11915,7 +13139,8 @@ async function init(force){
     if(!onboardingCompleted){
       onboardingStep=1;
       resetOnboardingStep2Form();
-      connEditOpen=false; connWasOk=false; connTestedAt=0; connState="unknown";
+      obSendSaved=false; connReadOpen=false; connTestedAt=0; connState="unknown";
+      await loadSavedSendRoute();
       show("onboarding");
       lsLoaderLandingDecided(false);
       await refreshWiz();
@@ -12488,9 +13713,14 @@ function vizBarStateClass(tx, m){
   if(tx.state==="signed" && tx.open>m.now) return " held";
   return " held";
 }
-function vizChartSvg(m){
-  const txs=m.txs, W=1100, padL=40, padR=24, top=26, rowH=19, Hh=top+txs.length*rowH+30;
-  const t0=m.from??m.start, t1=Math.max(m.end,m.started?m.now:m.end), span=Math.max(1,t1-t0);
+// `o` (the Review step only): `width` draws the chart that many units wide with narrow side
+// margins, `rowH` sets the row pitch (numbers are then printed for the rows that have room),
+// `toEnd` ends the axis at the last window's close instead of at now.
+function vizChartSvg(m, o){
+  o=o||{};
+  const txs=m.txs, W=o.width||1100, padL=o.width?26:40, padR=o.width?4:24, top=26, rowH=o.rowH||19, barH=Math.min(9,rowH-3), inset=(rowH-barH)/2, Hh=top+txs.length*rowH+30;
+  const seqX=o.width?padL-6:padL-10, seqEvery=rowH>=13?1:5, markR=Math.min(4,rowH/2);
+  const t0=m.from??m.start, t1=o.toEnd?Math.max(m.end,t0+1):Math.max(m.end,m.started?m.now:m.end), span=Math.max(1,t1-t0);
   const x=t=>padL+Math.max(0,Math.min(1,(t-t0)/span))*(W-padL-padR);
   let g="";
   let lastEnd=-Infinity;
@@ -12505,26 +13735,27 @@ function vizChartSvg(m){
   }
   if(!m.started) g+=`<text class="axis-title" x="${W-padR}" y="${Hh-6}" text-anchor="end">Time after Start</text>`;
   txs.forEach((tx,i)=>{
-    const y=top+i*rowH+5, bx=x(tx.open), bw=Math.max(6,x(tx.close)-bx), winCls=vizBarStateClass(tx, m);
+    const y=top+i*rowH+inset, mid=y+barH/2, bx=x(tx.open), bw=Math.max(6,x(tx.close)-bx), winCls=vizBarStateClass(tx, m);
     let marks="";
-    if(tx.sent_at) marks+=`<line class="sent mark" x1="${x(tx.sent_at)}" y1="${y-3}" x2="${x(tx.sent_at)}" y2="${y+12}"/>`;
+    if(tx.sent_at) marks+=`<line class="sent mark" x1="${x(tx.sent_at)}" y1="${y-3}" x2="${x(tx.sent_at)}" y2="${y+barH+3}"/>`;
     const confAt=tx.state==="confirmed"?(tx.confirmed_at??(tx.block&&tx.block.at)??null):null;
-    if(confAt) marks+=`<circle class="conf mark" cx="${x(confAt)}" cy="${y+4.5}" r="4"/>`;
+    if(confAt) marks+=`<circle class="conf mark" cx="${x(confAt)}" cy="${mid}" r="${markR}"/>`;
     if(tx.state==="confirming" || tx.state==="broadcasting"){
       const at=tx.state==="confirming"?((tx.block&&tx.block.at)??tx.sent_at??null):(tx.sent_at??null);
       const px=at?Math.min(W-padR-5, x(at)+(tx.state==="broadcasting"?8:0)):Math.min(W-padR-5, bx+bw+7);
-      marks+=`<circle class="pending${tx.state==="confirming"?" live":""} mark" cx="${px}" cy="${y+4.5}" r="3.5"/>`;
+      marks+=`<circle class="pending${tx.state==="confirming"?" live":""} mark" cx="${px}" cy="${mid}" r="${Math.min(3.5,markR)}"/>`;
     }
     if(tx.address_used){
       const sx=Math.min(W-padR-5, bx+bw+8);
-      marks+=`<circle class="stopped-mark mark" cx="${sx}" cy="${y+4.5}" r="3.5"/>`;
+      marks+=`<circle class="stopped-mark mark" cx="${sx}" cy="${mid}" r="${Math.min(3.5,markR)}"/>`;
     }
     if(tx.state==="failed"||tx.state==="conflicted"){
       const fx=Math.min(W-padR-4,(tx.failed_at?x(tx.failed_at):x(tx.close))+8);
-      marks+=`<g class="mark"><line class="fail" x1="${fx-3.5}" y1="${y+1}" x2="${fx+3.5}" y2="${y+8}"/><line class="fail" x1="${fx+3.5}" y1="${y+1}" x2="${fx-3.5}" y2="${y+8}"/></g>`;
+      marks+=`<g class="mark"><line class="fail" x1="${fx-3.5}" y1="${mid-3.5}" x2="${fx+3.5}" y2="${mid+3.5}"/><line class="fail" x1="${fx+3.5}" y1="${mid-3.5}" x2="${fx-3.5}" y2="${mid+3.5}"/></g>`;
     }
     const isHot=vizInspectId!=null && vizInspectId===tx.id;
-    g+=`<g class="viz-row${isHot?" hot":""}" data-tx="${tx.id}" data-c-tip="1" tabindex="0" role="button" aria-label="Transaction ${txNo(tx)}, ${esc(vizState(tx))}"><rect class="viz-row-bg" x="${padL}" y="${y-5}" width="${W-padL-padR}" height="${rowH}" rx="4"/><text class="seq" x="${padL-10}" y="${y+8}" text-anchor="end">${txNo(tx)}</text><rect class="win${winCls}" x="${bx}" y="${y}" width="${bw}" height="9" rx="2"/>${marks}</g>`;
+    const seq=seqEvery===1||i===0||(i+1)%seqEvery===0?`<text class="seq" x="${seqX}" y="${mid+3.5}" text-anchor="end">${txNo(tx)}</text>`:"";
+    g+=`<g class="viz-row${isHot?" hot":""}" data-tx="${tx.id}" data-c-tip="1" tabindex="0" role="button" aria-label="Transaction ${txNo(tx)}, ${esc(vizState(tx))}"><rect class="viz-row-bg" x="${padL}" y="${y-inset}" width="${W-padL-padR}" height="${rowH}" rx="4"/>${seq}<rect class="win${winCls}" x="${bx}" y="${y}" width="${bw}" height="${barH}" rx="2"/>${marks}</g>`;
   });
   if(m.started && m.now>=t0 && m.now<=t1){ const nx=x(m.now); g+=`<line class="now" x1="${nx}" y1="${top-8}" x2="${nx}" y2="${Hh-22}"/><text class="nowlbl" x="${nx+7}" y="${top+6}">now</text>`; }
   return `<svg class="c-chart viz-chart" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Schedule: planned windows, sends and confirmations">${g}</svg>`;
@@ -13028,7 +14259,7 @@ function walletKv(w, extra){
   } else {
     rows.push(["Address type", esc(walletTypeLabel(w)+singleSigNote)]);
     rows.push(["Account", `<span class="mono">${esc(w.account||0)}</span>${w.path?` · path <span class="mono">${esc(w.path)}</span>`:""}`]);
-    rows.push(["Fingerprint", fp?`<span class="mono">${esc(fp)}</span> · imported from ${esc(walletSource(w.source))}`:`<span class="c-faint">not in the descriptor — add it for signing</span> · imported from ${esc(walletSource(w.source))}`]);
+    rows.push(["Fingerprint", fp?`<span class="mono">${esc(fp)}</span> · imported from ${esc(walletSource(w.source))}`:`<span class="c-faint">not in the descriptor${extra&&extra.destSingle?"":" — add it for signing"}</span> · imported from ${esc(walletSource(w.source))}`]);
     rows.push(["Account key", `<span class="wz-key-val">${esc(key||w.descriptor)}</span>`]);
   }
   if(w.label) rows.push(["Label", esc(w.label)]);
@@ -13041,8 +14272,19 @@ function renderSourceStep(rows, coins){
   const stored=rows.length>0, n=coins?coins.length:0;
   const sats=(coins||[]).reduce((a,x)=>a+x.amount_sats,0), unconf=(coins||[]).filter(x=>x.confirmations<1).length;
   const hl=document.getElementById("old-headline"), facts=document.getElementById("old-facts"), pill=document.getElementById("old-status-pill");
-  if(pill) pill.innerHTML=stored?`<span class="s ok"><i></i>stored in this vault</span>`:`<span class="s o st"><i></i>not imported yet</span>`;
+  // While the scan runs the card says so and makes no claim about coins; a redraw keeps the
+  // wait line it already shows. Afterwards the pill carries the coins and their total.
+  const scanning=stored && srcScanning;
+  if(pill){
+    const s=pill.querySelector(".s");
+    if(scanning && s && s.querySelector(":scope > .ls-wait")) lsWaitSay(s, "scanning for coins");
+    else pill.innerHTML=scanning ? `<span class="s o st">${lsWait()}scanning for coins</span>`
+      : !stored ? `<span class="s o st"><i></i>not imported yet</span>`
+      : coins && n>0 ? `<span class="s ok"><i></i>${n} coin${n===1?"":"s"} · ${btc8(sats)} BTC</span>`
+      : `<span class="s ok"><i></i>stored in this vault</span>`;
+  }
   if(!stored){ hl.innerHTML=`<span class="fig2">No source wallet yet</span>`; }
+  else if(scanning){ hl.innerHTML=`<span class="fig2">Source stored</span>`; }
   else if(coins && n>0){ hl.innerHTML=`<span class="fig2 num">${btc8(sats)}</span><span class="st">BTC</span>`; }
   else if(coins){ hl.innerHTML=`<span class="fig2">No coins found yet</span>`; }
   else { hl.innerHTML=`<span class="fig2">Source stored</span>`; }
@@ -13051,7 +14293,8 @@ function renderSourceStep(rows, coins){
   const w=single[0]||rows[0]||null, fp=w?walletFingerprint(w):null, types=new Set(single.map(r=>r.script_type));
   if(stored){
     const parts=[];
-    if(coins && n>0) parts.push(`${n} coin${n===1?"":"s"}${unconf?`, ${unconf} unconfirmed`:", all confirmed"}`);
+    if(scanning) parts.push("scanning its addresses for coins");
+    else if(coins && n>0) parts.push(`${n} coin${n===1?"":"s"}${unconf?`, ${unconf} unconfirmed`:", all confirmed"}`);
     else if(coins) parts.push("no coins on the source wallet's addresses yet");
     else parts.push("its coin list could not be read — re-scan in plan");
     const msText=msRows.map(r=>esc(multisigPolicyText(r))).join(" + ");
@@ -13092,6 +14335,8 @@ function renderSourceStep(rows, coins){
   }
   const addMsBtn=document.getElementById("old-add-multisig-btn");
   if(addMsBtn) addMsBtn.classList.toggle("hidden", !(single.length>0 && msRows.length===0));
+  // One scan at a time: a second import would share this card's scan state and its message line.
+  for(const b of [addMsBtn, document.getElementById("old-replace-btn")]) if(b) b.disabled=scanning;
   document.getElementById("old-import-sub").textContent = stored ? "importing again replaces the stored source wallet · a multisig is kept next to a single-sig one, one multisig per BIP48 account" : "a public key, a hardware wallet or a multisig descriptor · never a seed";
   // Pre-fill the fingerprint from the stored descriptor so a later paste can sign.
   if(stored && fp && !document.getElementById("old-xpub").value){ const fpEl=document.getElementById("old-fp"); if(fpEl && !fpEl.value) fpEl.value=fp; }
@@ -13110,15 +14355,18 @@ function renderDestinationStep(rows){
     facts.textContent="Imported from a coordinator descriptor · only this latest import is ever paid.";
   } else {
     hl.innerHTML=`<div class="wz-addr-hero"><code id="new-first-addr" class="mono c-faint">deriving…</code><button type="button" class="wza-copy hidden" id="new-first-addr-copy" data-copy="" data-copy-kind="address" aria-label="Copy the first receive address">copy</button></div>`;
-    facts.textContent="First receive address. Compare it with the one your wallet shows for this seed.";
   }
+  // Only a device import may claim the device showed it.
+  const sub=document.getElementById("new-sub");
+  if(sub) sub.textContent={device:"a fresh wallet, verified on your device", pasted:"a fresh wallet, from a pasted key", multi:"a fresh multisig wallet"}[destVerifyMode(w)]||"a fresh wallet";
+  destVerifyRender(w);
   clearGateMessage("new-msg", stored);
   note.classList.toggle("hidden",!stored);
   const alertSvg=`<svg class="ic" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-alert"/></svg>`;
   note.innerHTML = !stored ? "" : isMulti
     ? `${alertSvg}<span><b>Verify the destination.</b> Address 0 above must match the first receive address your coordinator shows for this wallet, and the device screen. If either differs, do not continue.</span>`
     : fromDevice
-    ? `${alertSvg}<span><b>Verify the destination.</b> Compare its account key (or first receive address via Verify on device) with what your hardware wallet showed on its own screen — they must match exactly. This page cannot prove the key is yours; only the device screen can.</span>`
+    ? `${alertSvg}<span><b>Verify the destination.</b> Compare its account key (or its first receive address, with the “Show the address” button above) with what your hardware wallet shows on its own screen — they must match exactly. This page cannot prove the key is yours; only the device screen can.</span>`
     : `${alertSvg}<span><b>Verify the destination.</b> Compare the master fingerprint and the first receive address above with what your wallet software shows for this seed. If anything differs, do not continue.</span>`;
   document.getElementById("new-stored").classList.toggle("hidden",!stored);
   const addrVerify=document.getElementById("new-addr-verify");
@@ -13201,8 +14449,28 @@ function renderCoinsSummary(){
     bar.textContent="";
     if(phoneSub) phoneSub.textContent=utxoError?"unavailable":"no coins yet";
     if(phoneAmt) phoneAmt.textContent="—";
+  } else if(wizLockedAt()){
+    // first-box-run 16: with the plan locked nothing is selected. The headline counts the saved
+    // plan's coins (one per transaction), and one line says what is left outside the plan.
+    const d=currentPlanDetail(), pl=wiz.status.plan;
+    const inPlan=d&&isNum(d.tx_count)?+d.tx_count:isNum(pl.tx_count)?+pl.tx_count:planned;
+    const planSats=d&&isNum(d.total_input_sats)?+d.total_input_sats:total-avail.reduce((a,x)=>a+x.amount_sats,0);
+    const leftSats=avail.reduce((a,x)=>a+x.amount_sats,0);
+    hl.innerHTML=`<span class="fig2 num">${inPlan}</span> <span class="st">coin${inPlan===1?"":"s"} in the saved plan ·</span> ${cBtc(planSats)}${cUsd(planSats)}`;
+    const f=[`<span>${!avail.length
+      ?(n===1?"The one coin on the source wallet is in the plan. None are left to plan.":`All ${n} coins on the source wallet are in the plan. None are left to plan.`)
+      :`${avail.length} coin${avail.length===1?"":"s"}, ${btc8(leftSats)} BTC, ${avail.length===1?"is":"are"} not in the plan.`}</span>`];
+    if(unconf) f.push(`<span class="warn"><b>${unconf}</b> unconfirmed</span>`);
+    if(reused) f.push(`<span class="warn"><b>${reused}</b> on a reused address</span>`);
+    const msCoins=utxoCache.filter(x=>x.script_type==="wsh").length;
+    if(msCoins) f.push(msCoins<n?`<span><b>${msCoins}</b> multisig · signed in Sparrow</span>`:`<span>all multisig · signed in Sparrow</span>`);
+    facts.innerHTML=f.join("");
+    bar.textContent="";
+    if(phoneSub) phoneSub.textContent=`${inPlan} in the saved plan`;
+    if(phoneAmt) phoneAmt.innerHTML=cBtc(planSats);
   } else {
     hl.innerHTML=`<span class="fig2 num">${sel.size}</span> <span class="st">of ${avail.length} available coin${avail.length===1?"":"s"} selected ·</span> ${cBtc(selSats)}${cUsd(selSats)}`;
+    const rest=avail.length-sel.size; // available coins the selection leaves on the source wallet
     const f=[`<span><b>${n}</b> coin${n===1?"":"s"} on the source wallet · ${cBtc(total)}${cUsd(total)}</span>`];
     if(planned) f.push(`<span><b>${planned}</b> already in the plan</span>`);
     if(unconf) f.push(`<span class="warn"><b>${unconf}</b> unconfirmed · the planner sets them aside</span>`);
@@ -13212,18 +14480,21 @@ function renderCoinsSummary(){
     else if(msCoins) f.push(`<span>all multisig · signed in Sparrow</span>`);
     facts.innerHTML=f.join("");
     bar.textContent = all ? ""
-      : sel.size ? "Custom selection. Hidden or filtered-out coins keep their selection state." : "Nothing will be planned until you select coins.";
+      : !sel.size ? "Nothing will be planned until you select coins."
+      : wiz.selectedBy ? `${wiz.selectedBy} ${rest===0?"No available coin is left out.":rest===1?"The other coin stays on the source wallet.":`The other ${rest} coins stay on the source wallet.`}`
+      : "Custom selection. Hidden or filtered-out coins keep their selection state.";
     if(phoneSub) phoneSub.textContent=`${sel.size} of ${avail.length} selected`;
     if(phoneAmt) phoneAmt.innerHTML=cBtc(selSats);
   }
   document.getElementById("coin-mode").classList.toggle("hidden",!n);
   document.getElementById("coin-mode-all").setAttribute("aria-pressed",String(all));
   document.getElementById("coin-mode-custom").setAttribute("aria-pressed",String(!all));
-  document.getElementById("utxo-sel-warn").classList.toggle("hidden", all || !sel.size || sel.size>=avail.length);
+  document.getElementById("utxo-sel-warn").classList.toggle("hidden", !!wizLockedAt() || all || !sel.size || sel.size>=avail.length);
   const syncBtn=document.getElementById("coins-sync");
   if(syncBtn){ syncBtn.classList.toggle("ghost", n>0); syncBtn.classList.toggle("gh", n>0); }
   document.getElementById("coins-chart-sec").classList.toggle("hidden",!n);
   document.getElementById("coin-filter-panel").classList.toggle("hidden",!n);
+  document.getElementById("coin-size").classList.toggle("hidden",!n || all);
   if(sel.size) for(const id of ["sync-msg","plan-gen-msg"]){ const m=document.getElementById(id); if(m && m.textContent.startsWith("No coins selected")) m.textContent=""; }
   syncWizardPrimary();
 }
@@ -13261,20 +14532,20 @@ function coinRow(x, on, multiAcct){
 }
 function renderCoinList(){
   const list=document.getElementById("utxo-list"), more=document.getElementById("coins-more"), chips=document.getElementById("coin-chips");
-  const sel=coinSelectedSet(), avail=utxoCache.filter(x=>!x.planned);
+  const sel=coinSelectedSet();
   const all=utxoFiltered(), rows=coinsExpanded?all:all.slice(0,COINS_TOP);
   const multiAcct=new Set(utxoCache.map(x=>x.wallet_id)).size>1; // decision #14: show which account each coin sits on
   chips.innerHTML = utxoCache.length ? COIN_FILTERS.map(([id,l,f])=>`<button type="button" class="c-chip" data-coin-filter="${id}" aria-pressed="${coinFilter===id}">${l}<small class="num">${utxoCache.filter(f).length}</small></button>`).join("") : "";
-  document.getElementById("coins-count").textContent = !utxoCache.length ? "" : coinFilter==="all" ? String(utxoCache.length) : `${all.length} of ${utxoCache.length}`;
+  document.getElementById("coins-count").textContent = !utxoCache.length ? "" : coinListNarrowed() ? `${all.length} of ${utxoCache.length}` : String(utxoCache.length);
   more.classList.toggle("hidden", all.length<=COINS_TOP);
-  if(!utxoCache.length){ list.innerHTML=`<p class="c-hint">${utxoError?"The coin list could not be read.":"No coins yet — press Sync source wallet."}</p>`; return; }
-  if(!rows.length){ list.innerHTML=`<p class="c-hint">No coins match the filters.</p>`; return; }
+  if(!utxoCache.length){ list.innerHTML=`<p class="c-hint">${utxoError?"The coin list could not be read.":"No coins yet — press Sync source wallet."}</p>`; renderCoinMatch(); return; }
+  if(!rows.length){ list.innerHTML=`<p class="c-hint">No coins match the filters.</p>`; renderCoinMatch(); return; }
   const sum=all.reduce((a,x)=>a+x.amount_sats,0);
   const locked=!!wizLockedAt();
-  list.innerHTML=`<div class="c-table-wrap"><table class="c-table wza-table"><thead><tr><th class="pick"><input type="checkbox" id="pick-all" aria-label="Select all available coins" ${locked?"disabled":""} onchange="selAll(this.checked)"></th><th>Amount</th><th>Confirmed</th><th>Type</th><th>Address</th><th>Status</th></tr></thead><tbody>`
+  list.innerHTML=`<div class="c-table-wrap"><table class="c-table wza-table"><thead><tr><th class="pick"><input type="checkbox" id="pick-all" aria-label="Select all available coins" ${locked?"disabled":""} onchange="pickShown(this.checked)"></th><th>Amount</th><th>Confirmed</th><th>Type</th><th>Address</th><th>Status</th></tr></thead><tbody>`
     + rows.map(x=>coinRow(x, sel.has(x.outpoint), multiAcct)).join("")
     + `</tbody><tfoot><tr><td></td><td colspan="5"><b>${all.length} coin${all.length===1?"":"s"}</b>${rows.length<all.length?` · top ${rows.length} shown`:""} · <b class="num">${btc8(sum)}</b> BTC · <span class="num">${sum.toLocaleString()}</span> sats</td></tr></tfoot></table></div>`;
-  const pa=document.getElementById("pick-all"); pa.checked=avail.length>0 && sel.size===avail.length; pa.indeterminate=sel.size>0 && sel.size<avail.length; pa.disabled=locked;
+  renderCoinMatch();
   document.getElementById("coins-more-btn").textContent = coinsExpanded ? `Show the top ${COINS_TOP}` : `Show all ${all.length}`;
   document.getElementById("coins-more-note").textContent = coinsExpanded ? "" : `${all.length-COINS_TOP} smaller coin${all.length-COINS_TOP===1?" is":"s are"} not listed; they stay in the selection and in the chart above.`;
 }
@@ -13286,24 +14557,25 @@ function drawCoinChart(){
   const all=coinOrder(), coins=all.slice(0,COINS_CHART_MAX), total=all.reduce((a,x)=>a+x.amount_sats,0);
   if(!coins.length){ wrap.innerHTML=""; hint.textContent=""; return; }
   const sel=coinSelectedSet();
-  const W=900, rowH=24, top=8, H=top+coins.length*rowH+6, x0=150, maxW=440, max=coins[0].amount_sats||1;
-  let g=`<line class="axis" x1="${x0}" y1="${top-4}" x2="${x0}" y2="${H-4}"/>`;
+  // Screen pixels down the rows, percentages of the plot along the bars (see .wza-pad).
+  const rowH=24, top=8, H=top+coins.length*rowH+6, padL=100, max=coins[0].amount_sats||1;
+  let g=`<line class="axis" x1="0" y1="${top-4}" x2="0" y2="${H-4}"/>`;
   coins.forEach((c,k)=>{
-    const y=top+k*rowH, w=Math.max(4, c.amount_sats/max*maxW), on=sel.has(c.outpoint), pct=total?(c.amount_sats/total*100).toFixed(1):"0.0";
+    const y=top+k*rowH, w=Math.max(1, c.amount_sats/max*100).toFixed(2)+"%", on=sel.has(c.outpoint), pct=total?(c.amount_sats/total*100).toFixed(1):"0.0";
     const hist=c.address_history_count, flag=hist!=null&&hist>1 ? `address used ${hist}×` : c.coins_on_address>1 ? `${c.coins_on_address} coins on this address` : "";
     g+=`<g class="coin ${c.planned?"planned":on?"":"off"}" data-op="${esc(c.outpoint)}" data-c-tip="1" tabindex="${c.planned?-1:0}" role="button" aria-pressed="${on}" aria-label="${esc(coinAria(c,k,on))}">`
-      +`<rect x="0" y="${y}" width="${W}" height="${rowH}" fill="transparent"/>`
-      +`<text class="amt" x="${x0-12}" y="${y+16}" text-anchor="end">${btc8(c.amount_sats)}</text>`
-      +`<rect class="cbar" x="${x0}" y="${y+6}" width="${w.toFixed(1)}" height="12" rx="2" style="width:0"/>`
-      +`<text class="share" x="${(x0+w+8).toFixed(1)}" y="${y+16}">${pct}%</text>`
-      +`<text class="conf" x="${x0+maxW+58}" y="${y+16}">${c.confirmations>0?c.confirmations.toLocaleString()+" conf":"pending"}</text>`
-      +(flag?`<circle class="flagdot" cx="${x0+maxW+150}" cy="${y+12}" r="4"/><text class="flag" x="${x0+maxW+160}" y="${y+16}">${esc(flag)}</text>`:"")
+      +`<rect x="${-padL}" y="${y}" width="100%" height="${rowH}" fill="transparent"/><rect x="100%" y="${y}" width="${padL+146}" height="${rowH}" fill="transparent" transform="translate(${-padL} 0)"/>`
+      +`<text class="amt" x="-12" y="${y+16}" text-anchor="end">${btc8(c.amount_sats)}</text>`
+      +`<rect class="cbar" x="0" y="${y+6}" width="${w}" height="12" rx="2" style="width:0"/>`
+      +`<text class="share" x="${w}" dx="8" y="${y+16}">${pct}%</text>`
+      +`<text class="conf" x="100%" dx="52" y="${y+16}">${c.confirmations>0?c.confirmations.toLocaleString()+" conf":"pending"}</text>`
+      +(flag?`<circle class="flagdot" cx="100%" cy="${y+12}" r="4" transform="translate(136 0)"/><text class="flag" x="100%" dx="146" y="${y+16}">${esc(flag)}</text>`:"")
       +`</g>`;
   });
-  wrap.innerHTML=`<svg class="c-chart wza-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Coins by size, largest first">${g}</svg>`;
+  wrap.innerHTML=`<div class="wza-pad"><svg class="c-chart wza-chart" height="${H}" role="img" aria-label="Coins by size, largest first">${g}</svg></div>`;
   // Bars ease in: drawn at zero width, released to their width on the next frame.
   const bars=[...wrap.querySelectorAll(".cbar")]; wrap.getBoundingClientRect();
-  requestAnimationFrame(()=>bars.forEach(b=>{ b.style.width=b.getAttribute("width")+"px"; }));
+  requestAnimationFrame(()=>bars.forEach(b=>{ b.style.width=b.getAttribute("width"); }));
   const big=Math.round(coins[0].amount_sats/(total||1)*100);
   hint.innerHTML=all.length>1?`The largest coin is <span class="num">${big}%</span> of the value.`:"";
 }
@@ -13341,14 +14613,20 @@ function coinTip(op){
 // pace 1…10 from /plan/preview, the chosen pace marked, a faint line for the other output
 // shape when its preview is in. Redrawn only when the data changes; the marker eases. ----
 let wbChartKey="";
+// [title, value, marker label, axis label]. The fee axis leaves the unit to the title: a
+// number with " sats" is wider than the room left of the plot. The marker label keeps the unit
+// while the whole label is 12 characters or fewer, which is what fits beside the marker in the
+// narrowest panel at every pace.
 const WB_PANELS=[
-  ["Duration", d=>dialTypical(d), v=>v>0?fmtSpan(v):"0"],
-  ["Total fee", d=>+d.total_fee_sats, v=>Math.round(v).toLocaleString()+" sats"],
-  ["Privacy score", d=>+d.privacy_score, v=>v.toFixed(2)],
+  ["Duration", d=>dialTypical(d), v=>v>0?fmtSpan(v):"0", null],
+  ["Total fee, sats", d=>+d.total_fee_sats, v=>{ const n=Math.round(v).toLocaleString(); return n.length<=7?n+" sats":n; }, v=>Math.round(v).toLocaleString()],
+  ["Privacy score", d=>+d.privacy_score, v=>v.toFixed(2), null],
 ];
-const WB_CHART={W:1100,H:230,gap:36,padL:64,padR:18,top:40,bot:34};
+// One panel, in screen pixels: padL and padR are the panel's CSS padding (.wb-panel), so the
+// SVG's own width is the plot and a pace sits at a percentage of it.
+const WB_CHART={H:230,padL:64,top:40,bot:34};
 function wbTradeDials(p){ return ((p&&p.dials)||[]).filter(d=>isNum(d.dial)).sort((a,b)=>a.dial-b.dial); }
-function wbPanelGeom(i){ const c=WB_CHART, pw=(c.W-2*c.gap)/3, x0=i*(pw+c.gap); return {x0, pw, x:d=>x0+c.padL+(d-1)/9*(pw-c.padL-c.padR)}; }
+function wbPaceX(d){ return ((d-1)/9*100).toFixed(3)+"%"; }
 function wbPanelScale(i, cur, other){
   const get=WB_PANELS[i][1], c=WB_CHART;
   const vals=[...cur.map(get), ...(other&&i>0?other.map(get):[])].filter(Number.isFinite);
@@ -13363,24 +14641,30 @@ function wbTradeChart(){
   if(cur.length<2){ wrap.innerHTML='<p class="c-hint" style="margin:0">One pace only — nothing to compare.</p>'; wbChartKey=""; return; }
   const dial=+document.getElementById("dial").value, whole=previewAll.output_shape==="whole";
   const key=JSON.stringify([whole, cur.map(d=>[dialTypical(d),d.completion_range_secs,d.total_fee_sats,d.privacy_score]), other&&other.map(d=>[d.total_fee_sats,d.privacy_score])]);
-  if(key!==wbChartKey || !wrap.querySelector("svg.wb-trade")){
-    const c=WB_CHART; let g="";
-    WB_PANELS.forEach(([title,get,fmt],i)=>{
-      const {x0,pw,x}=wbPanelGeom(i), {lo,hi,y}=wbPanelScale(i,cur,other);
-      g+=`<text class="ttl" x="${x0}" y="18">${title}</text><text class="ax" x="${x0+pw-c.padR}" y="18" text-anchor="end">by pace 1 to 10</text>`;
-      g+=`<line class="grid" x1="${x0+c.padL}" y1="${y(hi)}" x2="${x0+pw-c.padR}" y2="${y(hi)}"/><line class="grid" x1="${x0+c.padL}" y1="${y(lo)}" x2="${x0+pw-c.padR}" y2="${y(lo)}"/>`;
-      g+=`<text class="ax" x="${x0+c.padL-8}" y="${y(hi)+4}" text-anchor="end">${esc(fmt(hi))}</text><text class="ax" x="${x0+c.padL-8}" y="${y(lo)+4}" text-anchor="end">${esc(fmt(lo))}</text>`;
-      for(let d=1; d<=10; d++) g+=`<text class="ax" x="${x(d)}" y="${c.H-12}" text-anchor="middle">${d}</text>`;
+  if(key!==wbChartKey || !wrap.querySelector(".wb-trade")){
+    const c=WB_CHART; let panels="";
+    WB_PANELS.forEach(([title,get,fmt,axis],i)=>{
+      const {lo,hi,y}=wbPanelScale(i,cur,other), ax=axis||fmt;
+      // The lines live in a nested SVG whose viewBox is stretched sideways only: x is the pace
+      // (0…9), y stays in pixels; the stroke does not scale (.ln, non-scaling-stroke).
+      const pts=ds=>ds.map(d=>`${d.dial-1},${y(get(d))}`).join(" ");
+      let g=`<text class="ttl" x="${-c.padL}" y="18">${title}</text><text class="ax" x="100%" y="18" text-anchor="end">pace 1 to 10</text>`;
+      g+=`<line class="grid" x1="0" y1="${y(hi)}" x2="100%" y2="${y(hi)}"/><line class="grid" x1="0" y1="${y(lo)}" x2="100%" y2="${y(lo)}"/>`;
+      g+=`<text class="ax" x="-8" y="${y(hi)+4}" text-anchor="end">${esc(ax(hi))}</text><text class="ax" x="-8" y="${y(lo)+4}" text-anchor="end">${esc(ax(lo))}</text>`;
+      for(let d=1; d<=10; d++) g+=`<text class="ax tk" x="${wbPaceX(d)}" y="${c.H-12}" text-anchor="middle">${d}</text>`;
+      let lines="";
       // D125: where 8 plans in 10 land at each pace, behind the typical line.
       const band=i===0?cur.filter(d=>Array.isArray(d.completion_range_secs)):[];
-      if(band.length===cur.length) g+=`<polygon class="band" points="${[...band.map(d=>`${x(d.dial)},${y(+d.completion_range_secs[1])}`), ...band.slice().reverse().map(d=>`${x(d.dial)},${y(+d.completion_range_secs[0])}`)].join(" ")}"/>`;
-      if(other && i>0) g+=`<polyline class="ln off" points="${other.map(d=>`${x(d.dial)},${y(get(d))}`).join(" ")}"/>`;
-      g+=`<polyline class="ln" points="${cur.map(d=>`${x(d.dial)},${y(get(d))}`).join(" ")}"/>`;
-      cur.forEach(d=>{ g+=`<circle class="pt" cx="${x(d.dial)}" cy="${y(get(d))}" r="2.5"/>`; });
+      if(band.length===cur.length) lines+=`<polygon class="band" points="${[...band.map(d=>`${d.dial-1},${y(+d.completion_range_secs[1])}`), ...band.slice().reverse().map(d=>`${d.dial-1},${y(+d.completion_range_secs[0])}`)].join(" ")}"/>`;
+      if(other && i>0) lines+=`<polyline class="ln off" points="${pts(other)}"/>`;
+      lines+=`<polyline class="ln" points="${pts(cur)}"/>`;
+      g+=`<svg width="100%" height="${c.H+6}" viewBox="0 0 9 ${c.H+6}" preserveAspectRatio="none" overflow="visible">${lines}</svg>`;
+      cur.forEach(d=>{ g+=`<circle class="pt" cx="${wbPaceX(d.dial)}" cy="${y(get(d))}" r="2.5"/>`; });
       g+=`<g class="mark wb-mark-x" data-panel="${i}"><line class="chosen" x1="0" y1="${c.top-6}" x2="0" y2="${c.H-c.bot+4}"/></g>`;
-      g+=`<g class="mark wb-mark-pt" data-panel="${i}"><circle class="cpt" cx="0" cy="0" r="5"/><text class="cl" x="10" y="20"></text></g>`;
+      g+=`<g class="mark wb-mark-pt" data-panel="${i}"><circle class="cpt" cx="0" cy="0" r="5"/><text class="cl" x="0" y="0"></text></g>`;
+      panels+=`<div class="wb-panel"><svg class="wb-plot" height="${c.H+6}" aria-hidden="true" focusable="false">${g}</svg></div>`;
     });
-    wrap.innerHTML=`<svg class="c-chart wb-trade" viewBox="0 0 ${c.W} ${c.H+6}" role="img" aria-label="Duration, total fee and privacy score for each pace, 1 to 10">${g}</svg>`;
+    wrap.innerHTML=`<div class="wb-trade" role="img" aria-label="Duration, total fee and privacy score for each pace, 1 to 10">${panels}</div>`;
     wbChartKey=key;
     const me=whole?"whole coins":"split outputs", them=whole?"split outputs":"whole coins", coins=+previewAll.utxo_count||0;
     document.getElementById("dial-chart-legend").innerHTML=`<span><i class="wb-lg-line"></i>${me}</span>${other?`<span><i class="wb-lg-ghost"></i>${them}</span>`:""}${wrap.querySelector("polygon.band")?'<span><i class="wb-lg-band"></i>8 in 10 plans</span>':""}<span><i class="wb-lg-chosen"></i>chosen pace</span>`;
@@ -13389,16 +14673,25 @@ function wbTradeChart(){
   }
   wbMoveMarker(dial, cur, other);
 }
-// The marker eases to the chosen pace: the groups keep their identity and only their
-// transform changes (a CSS transition on .mark, off under prefers-reduced-motion).
+// The marker moves to the chosen pace without a redraw: the groups keep their identity and
+// only their position attributes change. The label sits right of the marker up to pace 4 and
+// left of it from pace 5: in the narrowest panel that is the side with more room, so the
+// label never runs past the panel's edge.
 function wbMoveMarker(dial, cur, other){
   const wrap=document.getElementById("dial-chart"), d=cur.find(x=>x.dial===dial); if(!d) return;
   WB_PANELS.forEach(([title,get,fmt],i)=>{
-    const {x}=wbPanelGeom(i), {y}=wbPanelScale(i,cur,other);
-    const cx=x(dial), cy=y(get(d)), end=dial>=9, low=cy>WB_CHART.H-WB_CHART.bot-26;
-    const mx=wrap.querySelector(`.wb-mark-x[data-panel="${i}"]`), mp=wrap.querySelector(`.wb-mark-pt[data-panel="${i}"]`);
-    if(mx) mx.style.transform=`translate(${cx}px,0)`;
-    if(mp){ mp.style.transform=`translate(${cx}px,${cy}px)`; const t=mp.querySelector("text"); t.textContent=fmt(get(d)); t.setAttribute("x",end?-10:10); t.setAttribute("y",low?-12:20); t.setAttribute("text-anchor",end?"end":"start"); }
+    const {y}=wbPanelScale(i,cur,other);
+    const cx=wbPaceX(dial), cy=y(get(d)), left=dial>=5;
+    // Right of the marker the label sits under the point, left of it above: the lines rise to
+    // the right, so those are the clear corners. Near the plot's floor or top it takes the other.
+    const up=left ? cy>=WB_CHART.top+8 : cy>WB_CHART.H-WB_CHART.bot-26;
+    const mx=wrap.querySelector(`.wb-mark-x[data-panel="${i}"] line`), mp=wrap.querySelector(`.wb-mark-pt[data-panel="${i}"]`);
+    if(mx){ mx.setAttribute("x1",cx); mx.setAttribute("x2",cx); }
+    if(mp){
+      const dot=mp.querySelector("circle"), t=mp.querySelector("text");
+      dot.setAttribute("cx",cx); dot.setAttribute("cy",cy);
+      t.textContent=fmt(get(d)); t.setAttribute("x",cx); t.setAttribute("dx",left?-10:10); t.setAttribute("y",cy+(up?-12:20)); t.setAttribute("text-anchor",left?"end":"start");
+    }
   });
 }
 // ---- Review & Sign: one transaction's inputs → outputs as `.c-io` lines, every value
@@ -13502,6 +14795,7 @@ function wbSignTable(){
   const history=planIsHistory(st&&st.plan);
   document.getElementById("sign-list-sub").textContent=rows.length?`${rows.length} · in signing order`:"in signing order";
   if(!rows.length){
+    signSelectedId=null; placeSignOpen();
     el.innerHTML=`<p class="c-hint" style="margin-top:4px">${esc(history?HISTORY_MSG:(st&&st.plan?"The plan's transactions could not be read. Refresh to try again.":`No transactions to sign yet. ${NO_PLAN_CREATE_MSG}`))}</p>`;
     if(phoneEl) phoneEl.innerHTML="";
     chips.innerHTML="";
@@ -13510,7 +14804,10 @@ function wbSignTable(){
   const F=[["all","All",()=>true],["left","Still to sign",x=>!signedLike(x)],["signed","Signed, held",signedLike]];
   chips.innerHTML=F.map(([id,l,f])=>`<button type="button" class="pl${signFilter===id?" on":""}" data-sign-filter="${id}" aria-pressed="${signFilter===id}">${l} <span class="c">${rows.filter(f).length}</span></button>`).join("");
   const f=(F.find(x=>x[0]===signFilter)||F[0])[2];
-  const list=rows.filter(f);
+  // The transaction on the device is listed under every filter: its row holds the values the
+  // user compares with the device. An open row that the filter no longer lists closes.
+  const list=rows.filter(x=>f(x) || x.id===signingNowId);
+  if(signSelectedId!=null && !list.some(x=>x.id===signSelectedId)){ signSelectedId=null; placeSignOpen(); }
   if(!list.length){
     el.innerHTML=`<p class="c-hint" style="margin-top:4px">Nothing in this view.</p>`;
     if(phoneEl) phoneEl.innerHTML=`<p class="c-hint" style="margin-top:4px">Nothing in this view.</p>`;
@@ -13528,19 +14825,23 @@ function wbSignTable(){
     return {tx, onDevice, isSel, coord, deviceMs, sigs, isNext, label, stCls};
   });
   const body=items.map(({tx, onDevice, isSel, coord, deviceMs, sigs, isNext, label, stCls})=>{
+    // A multisig transaction still to sign carries its signature count beside its status.
+    // It sits under the label, so the table gets no wider.
+    const msBadge=coord && !signedLike(tx) && !onDevice ? `<span class="sign-ms"> ${sigBadge(sigs)||'<span class="chip sig-badge wn">multisig</span>'}</span>` : "";
     const when=signedLike(tx)&&tx.row&&tx.row.updated_at
-      ? `<span class="num">${esc(cWhen(tx.row.updated_at))}</span> <span class="c-faint">· checked</span>`
+      ? `<span class="num">${esc(cWhen(tx.row.updated_at))}</span> <span class="c-faint sq-checked">· checked</span>`
       : onDevice ? `<span class="wb-warn">handed to the device</span>`
-      : coord && deviceMs ? `${sigBadge(sigs)||'<span class="chip sig-badge wn">multisig</span>'} <span class="c-faint">on ${esc(dev.label)}</span>`
-      : coord ? `${sigBadge(sigs)||'<span class="chip sig-badge wn">multisig</span>'} <span class="c-faint">in Sparrow</span>`
+      : coord && deviceMs ? `<span class="c-faint">on ${esc(dev.label)}</span>`
+      : coord ? `<span class="c-faint">in Sparrow</span>`
       : isNext && hwOk ? `<span class="c-faint">on ${esc(dev.label)}</span>`
       : tx.state==="awaiting_signature" ? `<span class="c-faint">waiting its turn</span>`
       : `<span class="c-faint">—</span>`;
-    return `<tr class="c-row${isSel?" sel":""}${onDevice?" cur":""}" data-tx="${+tx.id}" tabindex="0" aria-selected="${isSel}"><td><span class="c-st ${esc(stCls)}"><i></i>${esc(label)}</span></td><td class="num st">${txNo(tx)}</td><td>${(tx.inputs||[]).length} → ${(tx.outputs||[]).length}</td><td>${isNum(tx.fee_sats)?`<span class="num">${Number(tx.fee_sats).toLocaleString()}</span> <span class="unit">sats</span>`:"unknown"}</td><td>${when}</td><td class="r">${isNum(tx.input_sats)?cBtc(tx.input_sats):"unknown"}</td></tr>`;
-  }).join("");
-  el.innerHTML=`<div class="c-table-wrap"><table class="c-table sign-table"><thead><tr><th>Status</th><th>#</th><th>In → out</th><th>Fee</th><th>Signed</th><th class="r">Amount</th></tr></thead><tbody>${body}</tbody></table></div>`;
+    return [tx.id, `<tr class="c-row${isSel?" sel":""}${onDevice?" cur":""}" data-tx="${+tx.id}" tabindex="0" aria-selected="${isSel}" aria-expanded="${isSel}"><td><span class="c-st ${esc(stCls)}"><i></i>${esc(label)}</span>${msBadge}</td><td class="num st">${txNo(tx)}</td><td class="sq-io">${(tx.inputs||[]).length} → ${(tx.outputs||[]).length}</td><td class="sq-fee">${isNum(tx.fee_sats)?`<span class="num">${Number(tx.fee_sats).toLocaleString()}</span> <span class="unit">sats</span>`:"unknown"}</td><td class="sq-when">${when}</td><td class="r">${isNum(tx.input_sats)?cBtc(tx.input_sats):"unknown"}</td></tr>`];
+  });
+  if(!el.querySelector("table.sign-table")) el.innerHTML=`<div class="c-table-wrap"><table class="c-table row-table sign-table"><thead><tr><th>Status</th><th>#</th><th class="sq-io">In → out</th><th class="sq-fee">Fee</th><th>Signed</th><th class="r">Amount</th></tr></thead><tbody></tbody></table></div>`;
+  signPatch(el.querySelector("table.sign-table tbody"), body, "data-tx", signDetailRow());
   if(phoneEl){
-    phoneEl.innerHTML=items.map(({tx, onDevice, isSel, coord, deviceMs, sigs, isNext, label, stCls})=>{
+    signPatch(phoneEl, items.map(({tx, onDevice, isSel, coord, deviceMs, sigs, isNext, label, stCls})=>{
       const sub=signedLike(tx)&&tx.row&&tx.row.updated_at ? `${cWhen(tx.row.updated_at)} · checked`
         : onDevice ? "handed to the device"
         : coord && deviceMs && sigs ? `${+sigs.have} of ${+sigs.need} signatures · on ${dev.label}`
@@ -13550,9 +14851,10 @@ function wbSignTable(){
         : isNext && hwOk ? `on ${dev.label}`
         : tx.state==="awaiting_signature" ? "waiting its turn" : "";
       const amt=isNum(tx.input_sats)?btc8(tx.input_sats):"unknown";
-      return `<button type="button" class="sign-phone-row${isSel?" sel":""}" data-phone-tx="${+tx.id}" aria-pressed="${isSel}"><span class="sign-pr-num">${txNo(tx)}</span><span class="sign-pr-mid"><span class="c-st ${esc(stCls)}"><i></i>${esc(label)}</span>${sub?`<span class="xs st">${esc(sub)}</span>`:""}</span><span class="sign-pr-amt num">${esc(amt)}</span></button>`;
-    }).join("");
+      return [tx.id, `<button type="button" class="sign-phone-row${isSel?" sel":""}" data-phone-tx="${+tx.id}" aria-expanded="${isSel}"><span class="sign-pr-num">${txNo(tx)}</span><span class="sign-pr-mid"><span class="c-st ${esc(stCls)}"><i></i>${esc(label)}</span>${sub?`<span class="xs st">${esc(sub)}</span>`:""}</span><span class="sign-pr-amt num">${esc(amt)}</span></button>`];
+    }), "data-phone-tx", document.getElementById("sign-open"));
   }
+  placeSignOpen();
 }
 function renderSignPhoneQuick(){
   const q=document.getElementById("sign-dock-phone-quick");
@@ -13648,13 +14950,20 @@ function wbSignStrip(){
   else if(prep){ title=`Preparing · ${+prepBatch.done||0} of ${+prepBatch.total||0}`; d="Nothing is signed or sent. You can leave this page: preparing goes on, and this step picks it up again."; }
   else if(queued){ title=`${queued} transaction${queued===1?"":"s"} to prepare`+(awaiting?` · ${awaiting} prepared`:"")+(awaitingCoord?` · ${awaitingCoord} multisig in Sparrow`:""); d="Preparing builds the unsigned transactions from the plan; nothing is signed or sent."+(awaitingCoord?" Prepared multisig transactions can be signed in the External tab meanwhile.":""); }
   else if(awaiting){ cls="sign-dock-status ok"; title=`All ${total} prepared · ${left} still to sign`+(awaitingCoord?` · ${awaitingCoord} multisig in Sparrow`:"");
-    d=awaitingCoord && !awaitingDev ? `${awaitingCoord===1?"This transaction spends a multisig coin":"These transactions spend multisig coins"}: download or copy each PSBT in the External tab, sign it in Sparrow with your cosigners and drop or paste the result back.`
+    d=awaitingCoord && !awaitingDev ? `${awaitingCoord===1?"This transaction spends a multisig coin":"These transactions spend multisig coins"}: download them in the External tab, sign in Sparrow with your cosigners and bring the signed files back.`
       : awaitingCoord && hwOk ? `Sign all on ${dev.label} signs the ${awaitingDev} single-sig transaction${awaitingDev===1?"":"s"} and skips the ${awaitingCoord} multisig one${awaitingCoord===1?"":"s"}: sign ${awaitingCoord===1?"that":"those"} in Sparrow (External tab).`
-      : hwOk?`Preparing builds the unsigned transactions; nothing is signed or sent until you confirm on ${dev.label}.`:"Copy or download the PSBTs in the External tab, sign them there, and drop or paste the results back."; }
+      : hwOk?`Preparing builds the unsigned transactions; nothing is signed or sent until you confirm on ${dev.label}.`:"Download the prepared transactions in the External tab, sign them in your signer, and bring the signed files back."; }
   else if(failed){ cls="sign-dock-status warn"; title=`${failed} transaction${failed===1?"":"s"} failed`; d="Retry from the Overview, then sign again here."; }
   else if(started){ cls="sign-dock-status ok"; title=`All ${total} signed · migration started`; d=FOLLOW_PROGRESS_MSG; }
   else { cls="sign-dock-status ok"; title=`All ${total} signed and held`; d="Continue to start for the final pre-flight checks. Nothing goes out until Start."; }
   strip.className=cls; t.textContent=title; dsc.textContent=d;
+  // External tab: how many are signed and held, as a bar and a line.
+  const extBar=document.getElementById("ext-bar"), extWrap=document.getElementById("ext-bar-wrap"), extProgress=document.getElementById("ext-progress");
+  if(extBar && extWrap && extProgress){
+    const pct=total?Math.round(signedN*100/total):0;
+    extBar.style.width=pct+"%"; extWrap.setAttribute("aria-valuenow", String(pct));
+    extProgress.textContent=`${signedN} of ${total} signed and held`;
+  }
   // USB hardware device tab
   const usbName=document.getElementById("usb-device-name"), usbSub=document.getElementById("usb-device-sub"), usbSt=document.getElementById("usb-device-status"), usbNext=document.getElementById("usb-next-line"), usbSteps=document.getElementById("usb-steps"), usbFallback=document.getElementById("usb-fallback-ext");
   if(usbName) usbName.textContent=hwConnectedName(dev.id, hwLastConnectedInfo);
@@ -13681,7 +14990,9 @@ function wbSignStrip(){
 }
 document.addEventListener("click", e=>{
   const chip=e.target.closest("[data-sign-filter]"); if(chip){ signFilter=chip.dataset.signFilter; wbSignTable(); return; }
-  const pr=e.target.closest("[data-phone-tx]"); if(pr){ selectSignTx(+pr.dataset.phoneTx, true); return; }
+  const pc=e.target.closest("[data-psbt-copy]"); if(pc){ copyPsbt(+pc.dataset.psbtCopy, pc); return; }
+  const pd=e.target.closest("[data-psbt-download]"); if(pd){ downloadOnePsbtById(+pd.dataset.psbtDownload); return; }
+  const pr=e.target.closest("[data-phone-tx]"); if(pr){ toggleSignTx(+pr.dataset.phoneTx); return; }
   const b=e.target.closest("[data-sign-build]"); if(b){ buildTx(+b.dataset.signBuild, b); return; }
   const o=e.target.closest("[data-sign-open]"); if(o){ openSign(+o.dataset.signOpen); }
 });
@@ -13692,7 +15003,7 @@ document.addEventListener("click", e=>{
   dz.addEventListener("dragleave", ()=>dz.classList.remove("over"));
   dz.addEventListener("drop", e=>{
     e.preventDefault(); dz.classList.remove("over");
-    if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) loadBatchSignedFiles(e.dataTransfer.files);
+    if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) holdSignedFiles(e.dataTransfer.files);
   });
   dz.addEventListener("keydown", e=>{
     if(e.key==="Enter" || e.key===" "){ e.preventDefault(); document.getElementById("batch-file")?.click(); }
@@ -13816,9 +15127,12 @@ function wbStartWhat(st, t, detail){
     ["Done",`after <span class="num">${depth}</span> confirmation${depth===1?"":"s"} each<small>then watched ${settledDepth} more blocks</small>`],
   ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
 }
+// True while "Test again" is in flight: the route status then reads "checking…" behind a wait
+// line, and a poll that redraws the card leaves it alone (first-box-run 17).
+let startRouteTesting=false;
 function wbStartRoute(chain, engStatus){
   const dl=document.getElementById("pf-route-dl");
-  const stEl=document.getElementById("pf-route-st");
+  const stEl=startRouteTesting?null:document.getElementById("pf-route-st");
   const foot=document.getElementById("pf-route-tested");
   if(!dl) return;
   if(!chain){
@@ -13870,7 +15184,7 @@ function wbStartRoute(chain, engStatus){
     sendSub="declared: Bitcoin Core sends each transaction on its own Tor or I2P connection";
   } else if(isLocal){
     sendVal="Local node";
-    sendSub="leaves from your node's IP — configure a Tor server pool in Connection to split reads and sends";
+    sendSub="leaves from your node's IP — pick Public Tor servers in Connection to split reads and sends";
   } else {
     sendVal="same server";
     sendSub=bc.isolated?"own Tor circuit per send":"same connection as reads";
@@ -13892,10 +15206,12 @@ function wbStartRoute(chain, engStatus){
 }
 async function testStartRoute(btn){
   const stEl=document.getElementById("pf-route-st");
-  if(stEl){ stEl.className="s wn"; stEl.innerHTML=`${lsWait()}checking…`; }
+  if(stEl){ stEl.className="s wn"; lsWaitSay(stEl, "checking…"); }
+  startRouteTesting=true;
   try{
     await busy(btn, loadChainStatus(true));
   }catch(_){}
+  finally{ startRouteTesting=false; }
   if(startViewMode==="preflight"){
     wbStartRoute(lastChainStatus, startLastEng || live.status);
     if(startLastSt) renderStartCard(document.getElementById("start-card-8"), startLastSt);

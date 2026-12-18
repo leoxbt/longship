@@ -56,6 +56,10 @@ pub struct DetectedCandidate {
     pub url: String,
     pub local: bool,
     pub note: String,
+    /// The address a browser opens for this explorer. Equals `url` except for the StartOS
+    /// Mempool, whose `url` is the container bridge: there it is `--startos-mempool-link`,
+    /// or null when the wrapper gave none. Null for a node.
+    pub link_url: Option<String>,
 }
 
 /// One local/LAN target that detection tried to reach.
@@ -74,6 +78,8 @@ pub struct DetectReport {
     pub candidates: Vec<DetectedCandidate>,
     pub tried: Vec<TriedTarget>,
     pub probed_ms: u64,
+    /// The process runs as a StartOS service (`--startos`).
+    pub startos: bool,
 }
 
 /// Inputs for building the candidate target list.
@@ -82,8 +88,14 @@ pub struct DetectConfig {
     pub network: wallet::Network,
     pub electrum_local: bool,
     pub electrum_url: Option<String>,
+    /// The box's node at the address it has now, when the vault saved another port of it
+    /// (`AppState::offered_node`); tried beside the saved one.
+    pub offered_url: Option<String>,
     pub host_hint: Option<String>,
     pub timeout: Duration,
+    /// `Some` when the process runs as a StartOS service (`--startos`): only the saved own
+    /// node, the one offered and the Mempool the wrapper named are tried, none of the fixed targets.
+    pub startos: Option<crate::state::StartosBoot>,
 }
 
 /// True iff `ip` is strictly local or private:
@@ -267,6 +279,58 @@ fn sanitize_host(raw: &str) -> Option<String> {
     valid.then_some(lower)
 }
 
+/// `--startos-mempool`: where the server reaches the StartOS Mempool service over the
+/// container bridge. Plain `http://` to a private or loopback IP literal, or to
+/// `startos.internal:<port>` (its addresses are checked at each connection), the instance root
+/// only. Returns the normalised address (`http://host:port`, no trailing slash).
+pub fn check_startos_mempool_url(raw: &str) -> Result<String, String> {
+    let (host, port) = parse_startos_mempool_url(raw)?;
+    Ok(format!("http://{}", format_host_port(&host, port)))
+}
+
+/// The one reading of a `--startos-mempool` value: its host and port, or why it is refused.
+fn parse_startos_mempool_url(raw: &str) -> Result<(String, u16), String> {
+    let url = raw.trim();
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("'{url}' must start with http:// (the StartOS bridge is plain HTTP, e.g. http://10.0.3.1:49720)"))?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) || authority.chars().any(char::is_whitespace) {
+        return Err(format!("'{url}' must be just http://ip[:port], with no path, credentials, query or fragment"));
+    }
+    if let Some(port) = chain::startos_port(authority) {
+        return Ok((chain::STARTOS_HOST.to_string(), port));
+    }
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, after) = bracketed.split_once(']').ok_or_else(|| format!("'{url}' has an unclosed '['"))?;
+        let port = match after.strip_prefix(':') {
+            Some(port) => Some(port),
+            None if after.is_empty() => None,
+            None => return Err(format!("'{url}' has text after ']' that is not a port")),
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if host == chain::STARTOS_HOST {
+        return Err(format!("'{url}' must be http://{}:port, with the port StartOS assigned", chain::STARTOS_HOST));
+    }
+    let port: u16 = match port {
+        Some(p) => p.parse().map_err(|_| format!("'{url}' has a port that is not a number"))?,
+        None => 80,
+    };
+    let ip: IpAddr = host
+        .parse()
+        .map_err(|_| format!("'{host}' is neither an IP address nor {}: use the address StartOS gives the service (e.g. http://10.0.3.1:49720)", chain::STARTOS_HOST))?;
+    if !is_private_ip(ip) {
+        return Err(format!("'{host}' is a public address: only a private or loopback IP is accepted"));
+    }
+    Ok((ip.to_string(), port))
+}
+
 /// Build the ordered, deduplicated list of local/LAN probe targets for `config`.
 pub fn build_targets(config: &DetectConfig) -> Vec<DetectTarget> {
     let mut targets = Vec::new();
@@ -284,18 +348,28 @@ pub fn build_targets(config: &DetectConfig) -> Vec<DetectTarget> {
         }
     };
 
-    // 1. Configured local / StartOS Electrum node when `electrum_local` is active.
-    if config.electrum_local {
-        if let Some(url) = config.electrum_url.as_deref() {
-            if let Some((host, port)) = parse_tcp_electrum_host_port(url) {
-                let (preset, label) = if host == "10.0.3.1" {
-                    (CandidatePreset::Startos, "StartOS")
-                } else {
-                    (CandidatePreset::Localhost, "Your node")
-                };
-                push(CandidateKind::Electrum, preset, label, host, port);
-            }
+    // 1. The saved own node, when `electrum_local` is active, and the address the box's node
+    //    has now when that one is offered.
+    let saved = config.electrum_url.as_deref().filter(|_| config.electrum_local);
+    for url in saved.into_iter().chain(config.offered_url.as_deref()) {
+        if let Some((host, port)) = parse_tcp_electrum_host_port(url) {
+            let (preset, label) = if chain::is_startos_host(&host) {
+                (CandidatePreset::Startos, "StartOS")
+            } else {
+                (CandidatePreset::Localhost, "Your node")
+            };
+            push(CandidateKind::Electrum, preset, label, host, port);
         }
+    }
+
+    // On StartOS nothing else can answer from inside the container: the Mempool the wrapper
+    // named, and none of the fixed targets.
+    if let Some(startos) = config.startos.as_ref() {
+        if let Some((host, port)) = startos.mempool.as_deref().and_then(|url| parse_startos_mempool_url(url).ok()) {
+            // The same service the price setting names: one label, owned by the price source.
+            push(CandidateKind::Explorer, CandidatePreset::Startos, &chain::price::PriceSource::StartosMempool.label(), host, port);
+        }
+        return targets;
     }
 
     // Distinct private/LAN host hint (ignoring public IPs, `.onion`, and built-in hosts).
@@ -476,7 +550,12 @@ fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
-fn format_electrum_url(addr: SocketAddr) -> String {
+/// The address a found node is offered at: the one that was connected to, except the StartOS
+/// bridge by name, which is offered as the vault saves it.
+pub fn electrum_candidate_url(target_host: &str, addr: SocketAddr) -> String {
+    if target_host == chain::STARTOS_HOST {
+        return format!("tcp://{target_host}:{}", addr.port());
+    }
     match addr.ip() {
         IpAddr::V4(v4) => format!("tcp://{v4}:{}", addr.port()),
         IpAddr::V6(v6) => format!("tcp://[{v6}]:{}", addr.port()),
@@ -535,10 +614,11 @@ async fn probe_one(target: DetectTarget) -> ProbeOutcome {
             let Ok(banner) = parse_electrum_version_response(&line) else {
                 return ProbeOutcome::NoAnswer;
             };
-            let url = format_electrum_url(connected);
+            let url = electrum_candidate_url(&target.host, connected);
             let ip_text = connected.ip().to_string();
             let note = if unbracket_host(&target.host).eq_ignore_ascii_case(&ip_text)
                 || target.host.eq_ignore_ascii_case("localhost")
+                || chain::is_startos_host(&target.host)
             {
                 banner
             } else {
@@ -551,6 +631,7 @@ async fn probe_one(target: DetectTarget) -> ProbeOutcome {
                 url,
                 local: true,
                 note,
+                link_url: None,
             })
         }
         CandidateKind::Explorer => {
@@ -572,6 +653,7 @@ async fn probe_one(target: DetectTarget) -> ProbeOutcome {
                 kind: CandidateKind::Explorer,
                 preset: target.preset,
                 label: target.label,
+                link_url: Some(url.clone()),
                 url,
                 local: true,
                 note: format!("block {}", format_thousands(height)),
@@ -637,11 +719,23 @@ pub async fn detect_targets(targets: Vec<DetectTarget>, timeout: Duration) -> De
         candidates,
         tried,
         probed_ms: started.elapsed().as_millis() as u64,
+        startos: false,
     }
 }
 
 /// Build targets from `config` and run concurrent local/LAN probes.
 pub async fn detect_local_nodes(config: &DetectConfig) -> DetectReport {
     let targets = build_targets(config);
-    detect_targets(targets, config.timeout).await
+    let mut report = detect_targets(targets, config.timeout).await;
+    if let Some(startos) = config.startos.as_ref() {
+        report.startos = true;
+        // The only explorer tried on StartOS is its Mempool, probed over the bridge: a
+        // browser cannot open that address, so the link is the one the wrapper named.
+        for candidate in &mut report.candidates {
+            if candidate.kind == CandidateKind::Explorer {
+                candidate.link_url = startos.mempool_link.clone();
+            }
+        }
+    }
+    report
 }

@@ -151,15 +151,17 @@ impl<'a> Engine<'a> {
     /// guard). When a destination-wallet handout is supplied, every handed-out address is
     /// recorded (with its derivation index) in the SAME transaction — future plans derive
     /// after the high-water mark, so addresses are never reused across plans (Fix C).
+    /// `notes` (what making the plan had to say) are kept with it, in that transaction too.
     pub fn commit_plan(
         &self,
         plan: &MigrationPlan,
         dial: planner::Dial,
         new_wallet_id: Option<i64>,
         handed_out: &[(String, i64)],
+        notes: Option<&store::PlanNotes>,
     ) -> Result<i64> {
         let tx = self.store.conn().unchecked_transaction()?;
-        let plan_id = self.insert_plan(plan, dial, new_wallet_id, handed_out)?;
+        let plan_id = self.insert_plan(plan, dial, new_wallet_id, handed_out, notes)?;
         tx.commit()?;
         tracing::info!(plan_id, txs = plan.tx_count, addresses = handed_out.len(), "committed plan");
         Ok(plan_id)
@@ -173,6 +175,7 @@ impl<'a> Engine<'a> {
         dial: planner::Dial,
         new_wallet_id: Option<i64>,
         handed_out: &[(String, i64)],
+        notes: Option<&store::PlanNotes>,
     ) -> Result<i64> {
         let tx = self.store.conn();
         tx.execute(
@@ -180,6 +183,9 @@ impl<'a> Engine<'a> {
             rusqlite::params![dial.value(), plan.privacy_score, plan.privacy_notes],
         )?;
         let plan_id = tx.last_insert_rowid();
+        if let Some(notes) = notes {
+            self.store.save_plan_notes(plan_id, notes)?;
+        }
 
         for ptx in &plan.txs {
             let spec = serde_json::to_string(ptx)
@@ -1361,5 +1367,5 @@ pub fn generate_and_commit<R: rand::Rng>(
     rng: &mut R,
 ) -> Result<i64> {
     let plan = Planner::plan(utxos, addresses, dial, fee, rng)?;
-    engine.commit_plan(&plan, dial, None, &[])
+    engine.commit_plan(&plan, dial, None, &[], None)
 }

@@ -11,6 +11,7 @@
 #           + scripts/lint-journal.sh                        (no future send time in a log line, D127)
 #           + scripts/lint-name.sh                           (no old project name outside history, D138)
 #           + scripts/lint-contrast.cjs                      (token contrast >= 4.5:1 in both themes)
+#           + scripts/hw-wasm-check.mjs                      (what the bhwi wasm needs between connect and the first command)
 #   rust    cargo test --workspace --no-fail-fast            (gated regtest tests skip themselves)
 #   smoke   scripts/ui-smoke.cjs                             (one long user journey on mocked routes)
 #   states  scripts/ui-states.cjs                            (every screen × every state × two widths)
@@ -80,6 +81,7 @@ lint_layer() {
   scripts/lint-journal.sh || s=1
   scripts/lint-name.sh || s=1
   node scripts/lint-contrast.cjs || s=1
+  node scripts/hw-wasm-check.mjs || s=1
   return $s
 }
 run lint lint_layer

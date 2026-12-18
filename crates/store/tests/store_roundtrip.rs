@@ -3,7 +3,7 @@
 //! Covers: create+open, schema presence, idempotent re-open, wrong-passphrase rejection,
 //! foreign-key enforcement, and CHECK constraints on the per-UTXO state machine.
 
-use store::{Error, Store};
+use store::{Error, PlanNotes, SkippedCoins, SkippedGroup, Store};
 
 /// Create a fresh store at a temp path, return (dir, db_path). The dir is kept alive by the
 /// caller (dropping it deletes the files).
@@ -18,11 +18,11 @@ fn create_then_reopen_with_same_passphrase() {
     let (_dir, db) = temp_db();
     {
         let s = Store::open(&db, "correct horse battery staple").expect("create");
-        assert_eq!(s.schema_version().unwrap(), 15, "fresh DB migrates to latest (v15: +plans.min_output_sats, D109)");
+        assert_eq!(s.schema_version().unwrap(), 17, "fresh DB migrates to latest (v17: +plan notes)");
     }
     // Re-open with the same passphrase must succeed and be idempotent.
     let s = Store::open(&db, "correct horse battery staple").expect("reopen");
-    assert_eq!(s.schema_version().unwrap(), 15, "re-open does not re-migrate");
+    assert_eq!(s.schema_version().unwrap(), 17, "re-open does not re-migrate");
 }
 
 #[test]
@@ -309,4 +309,50 @@ fn vault_compatibility_pins_sidecar_suffixes_and_resume_magic() {
     assert_eq!(written.lines().next(), Some("SMRESUME1"));
     let loaded = store::read_resume_key(&db).unwrap().unwrap();
     Store::open_with_key(&db, &loaded).expect("vault opens with read saved key");
+}
+
+/// Plans 1 to `n`, with nothing but a dial. By SQL: the engine writes plan rows, the store has
+/// no call for it.
+fn insert_plans(s: &Store, n: i64) {
+    for id in 1..=n {
+        s.conn().execute("INSERT INTO plans (id, dial) VALUES (?1, 5)", [id]).unwrap();
+    }
+}
+
+/// First-box-run follow-ups 04: what creating a plan had to say is kept with the plan and
+/// reads back the same after the vault is closed and opened again, each plan its own.
+#[test]
+fn plan_notes_are_kept_per_plan_across_a_reopen() {
+    let (_dir, db) = temp_db();
+    let full = PlanNotes {
+        fee_source: "fallback".into(),
+        fee_sat_per_vb: 5.0,
+        fee_note: Some("electrum fee estimate unavailable (refused)".into()),
+        fee_warning: Some("fees of 1300 sats are 10.8% of the 12000 sats".into()),
+        skipped_coins: SkippedCoins {
+            uneconomical: SkippedGroup { sats: 2600, outpoints: vec!["bb:0".into(), "cc:0".into()] },
+            unconfirmed: SkippedGroup { sats: 300_000, outpoints: vec!["uu:0".into()] },
+        },
+        address_freshness: "unchecked".into(),
+        stale_addresses_skipped: vec!["bcrt1qused".into()],
+    };
+    let plain = PlanNotes {
+        fee_source: "live".into(),
+        fee_sat_per_vb: 0.168,
+        fee_note: None,
+        fee_warning: None,
+        skipped_coins: SkippedCoins::default(),
+        address_freshness: "checked".into(),
+        stale_addresses_skipped: vec![],
+    };
+    {
+        let s = Store::open(&db, "pw").unwrap();
+        insert_plans(&s, 3);
+        s.save_plan_notes(1, &full).unwrap();
+        s.save_plan_notes(2, &plain).unwrap();
+    }
+    let s = Store::open(&db, "pw").unwrap();
+    assert_eq!(s.plan_notes(1).unwrap(), Some(full));
+    assert_eq!(s.plan_notes(2).unwrap(), Some(plain));
+    assert_eq!(s.plan_notes(3).unwrap(), None, "a plan nothing was kept for");
 }

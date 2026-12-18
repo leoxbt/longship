@@ -12,6 +12,16 @@ const origin = 'http://longship.test';
 const token = 'abcdef0123456789';
 const output = process.env.UI_SCREENSHOTS;
 if (output) fs.mkdirSync(output, {recursive:true});
+// The hardware wallet picker is a row of radio boxes in six places (first-box-run 06). A test
+// picks a device as a user does, by the box's name, and reads which box is checked.
+const HW_NAMES = {trezor:'Trezor', ledger:'Ledger', bitbox:'BitBox02', coldcard:'Coldcard', jade:'Jade'};
+// A place that is folded away still holds its choice, so the lookup includes hidden boxes;
+// picking one still waits until the box is on screen.
+const hwBox = (page, place, device) => page.locator(place).getByRole('radio', {name:HW_NAMES[device], exact:true, includeHidden:true});
+const pickHw = (page, place, device) => hwBox(page, place, device).check();
+// The destination's address check shows its picker after "use another device" (a device import).
+const openVerifyPicker = async page => { const b=page.getByRole('button',{name:'use another device',exact:true}); if(await b.isVisible()) await b.click(); };
+const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {includeHidden:true}).evaluateAll(els => els.map(el => el.getAttribute('aria-label')));
 
 (async () => {
   const browser = await chromium.launch({headless:true});
@@ -23,6 +33,9 @@ if (output) fs.mkdirSync(output, {recursive:true});
     let createNetworks = ['Bitcoin','Signet','Testnet'], createRequests = [], openRefusal = {status:403,error:'Fixture password rejected'};
     let delayPool = false, releasePool, poolStarted;
     let delaySave = false, releaseSave, saveStarted;
+    let holdStatus=false, releaseStatus=null, progressAnswer=null; // holdStatus: true = whole-pool tests, 'every' = quiet ones too
+    let quickStatusFails=false; // the status read without a probe answers 503
+    let sendRouteSaved=true; // as the server: a save gives the vault its own send route, a new vault has none
     let savedConnection={electrum_url:'tcp://10.0.3.1:50001',local:true,tor_enabled:false,broadcast_electrum_urls:[]};
     const listedOnions = ['tcp://'+'a'.repeat(56)+'.onion:50001','tcp://'+'b'.repeat(56)+'.onion:50001'];
     const foundOnion='tcp://'+'f'.repeat(56)+'.onion:50001';
@@ -31,8 +44,9 @@ if (output) fs.mkdirSync(output, {recursive:true});
     let delayPreview=false, releasePreview, previewStarted;
     let explorerBase=null, priceMode='off', priceAsMainnet=false, priceSource='kraken', priceManualUsd=80000;
     let onboardingCompleted=true, landfallShownPlanId=null, createVaultSucceeds=false, openVaultSucceeds=false, lockVaultSucceeds=false, vaultLocked423=false;
-    const onboardingPosts=[], landfallPosts=[], pricePosts=[], explorerPosts=[], deviceImports=[], singleSignSubmits=[];
+    const nodePosts=[], onboardingPosts=[], landfallPosts=[], pricePosts=[], explorerPosts=[], deviceImports=[], singleSignSubmits=[];
     let mockHwJs=null;
+    let syncHold=null, syncProgress=null, syncChecked=110, syncFailure=null, keyImports=[];
     let detailFailure=false, setupFailure=false, delayEvents=false, releaseEvents, eventsStarted;
     let journeyFixture=null;
     let delayScan=false, releaseScan, scanStarted, delayOpen=false, releaseOpen, openStarted;
@@ -69,7 +83,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
       is_change:false,coins_on_address:1,address_history_count:1,wallet_id:1,account:0,script_type:'wpkh',planned});
     let engine = {total:0,confirmed:0,confirming:0,broadcasting:0,unsigned_count:0,
       signed_held:0,paused:false,scheduler_live:true,confirmation_depth:3};
-    let planId=1, detailPaceSpread=null, detailOutputShape='split', detailMinOutputSats=50000, resetNeedsDeadAck=false, chainStatusOverride=null;
+    let planId=1, detailPaceSpread=null, detailOutputShape='split', detailMinOutputSats=50000, resetNeedsDeadAck=false, chainStatusOverride=null, boxNodeAt=null;
     const detectRequests=[];
     let detectUmbrelFound=true;
     const detail = () => ({plan_id:planId,plan_created_at:1800000000,start_unix:1800000600,end_unix:1800004200,
@@ -94,7 +108,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
     const msCosigners=['aaaaaaaa','bbbbbbbb','cccccccc'].map((fingerprint,i)=>({fingerprint,path:"m/48'/1'/0'/2'",xpub:'tpubD6NzVbkrYhZ4'+String(i+1).repeat(95)}));
     const msDescriptor='wsh(sortedmulti(2,'+msCosigners.map(c=>`[${c.fingerprint}/48'/1'/0'/2']${c.xpub}/<0;1>/*`).join(',')+'))#msfixtr';
     const msReceive=[0,1,2].map(i=>'tb1qmsrecv'+String(i).repeat(52)), msChange=[0,1,2].map(i=>'tb1qmschng'+String(i).repeat(52));
-    let msImports=[], msPsbt=msUnsigned, msSubmits=[], msBatch=null, msSubmitHandler=null, destAddressesOverride=null, trezorMsVerifyCalls=[];
+    let msImports=[], msPsbt=msUnsigned, msSubmits=[], msBatch=null, fileSubmits=null, msSubmitHandler=null, destAddressesOverride=null, trezorMsVerifyCalls=[];
     // D121: the Prepare batch — POST starts it, GET walks `prepSeq` one snapshot per poll.
     let prepSeq=null, prepStep=0;
     const prepItem=(seq,status,extra={})=>({id:seq+1,seq,coin:'aaaaaaaa:'+seq,inputs:1,outputs:2,source:'Native SegWit · account 0',status,reason:null,ms:null,scan:null,...extra});
@@ -106,7 +120,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
     // Context routing also intercepts the first navigation in explorer popup tabs.
     await page.context().route('**/*', async route => {
       const request = route.request(), url = new URL(request.url());
-      requests.push({path:url.pathname,search:url.search,method:request.method(),origin:url.origin,headers:request.headers(),probe:url.searchParams.get('probe')==='true',pool:url.searchParams.get('pool')});
+      requests.push({path:url.pathname,search:url.search,method:request.method(),origin:url.origin,headers:request.headers(),probe:url.searchParams.get('probe')==='true',pool:url.searchParams.get('pool'),test:url.searchParams.get('test')});
       if(url.origin==='https://192.168.1.171:63683'){
         assert.equal(request.isNavigationRequest(),true,'explorer access must be navigation, never a background fetch');
         assert.equal(request.headers()['x-longship-token'],undefined);
@@ -194,7 +208,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         deviceImports.push({role, body});
         const a=body.accounts[0];
         const desc=`${a.script_type}([${body.fingerprint}/84'/1'/${a.account||0}']${a.xpub}/<0;1>/*)`;
-        const rec={id:role==='old'?1:2,role,active:true,script_type:a.script_type,account:a.account||0,source:'trezor-browser',path:`m/84'/1'/${a.account||0}'`,descriptor:desc,label:body.label||null};
+        const rec={id:role==='old'?1:2,role,active:true,script_type:a.script_type,account:a.account||0,source:'trezor-browser',device:body.device??null,path:`m/84'/1'/${a.account||0}'`,descriptor:desc,label:body.label||null};
         walletRecords=[...walletRecords.filter(w=>w.role!==role),rec];
         return route.fulfill({contentType:'application/json',body:JSON.stringify({wallet_id:rec.id,captured:[{script_type:a.script_type,account:a.account||0,path:rec.path,xpub:a.xpub,fingerprint:body.fingerprint,descriptor:desc}]})});
       }
@@ -207,8 +221,20 @@ if (output) fs.mkdirSync(output, {recursive:true});
         const start=+(url.searchParams.get('start')||0), count=+(url.searchParams.get('count')||3);
         return route.fulfill({contentType:'application/json',body:JSON.stringify({script_type:'wsh',start,addresses:destAddressesOverride.slice(start,start+count)})});
       }
+      // first-box-run 04/07: the scan answers once, at the end (`syncHold` keeps it open); the
+      // progress route says how far it is meanwhile.
+      if(url.pathname==='/api/wallets/old/sync/progress') return route.fulfill({contentType:'application/json',body:JSON.stringify(syncProgress||{running:false,checked:0,started_at:null})});
       if(url.pathname==='/api/wallets/old/sync' && request.method()==='POST'){
-        return route.fulfill({contentType:'application/json',body:JSON.stringify({utxo_count:coins.length,total_sats:coins.reduce((s,c)=>s+c.amount_sats,0)})});
+        if(syncHold) await syncHold;
+        if(syncFailure) return route.fulfill({status:502,contentType:'application/json',body:JSON.stringify({error:syncFailure})}).catch(()=>{});
+        return route.fulfill({contentType:'application/json',body:JSON.stringify({utxos:coins.length,total_sats:coins.reduce((s,c)=>s+c.amount_sats,0),pruned:0,suspicious:false,checked:syncChecked})}).catch(()=>{});
+      }
+      if(url.pathname==='/api/wallets/old/import' && request.method()==='POST'){
+        const body=JSON.parse(request.postData());
+        keyImports.push(body);
+        walletRecords=[...walletRecords.filter(w=>w.role!=='old'),{id:1,role:'old',active:true,script_type:body.script_type,account:body.account||0,source:'key',path:`m/84'/1'/${body.account||0}'`,
+          descriptor:`${body.script_type}([976d1a60/84'/1'/${body.account||0}']${body.xpub}/<0;1>/*)`,label:body.label||null}];
+        return route.fulfill({contentType:'application/json',body:JSON.stringify({wallet_id:1})});
       }
       if(url.pathname==='/api/txs/1/submit-signed' && request.method()==='POST'){
         const body=JSON.parse(request.postData());
@@ -224,6 +250,12 @@ if (output) fs.mkdirSync(output, {recursive:true});
         return route.fulfill({contentType:'application/json',body:JSON.stringify({id:2,state:'signed',held:'held for its window',expected_txid:'9'.repeat(64),signatures:{have:2,need:2}})});
       }
       if(url.pathname==='/api/txs/2/sign-trezor') return route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({error:'this transaction spends a multisig coin — sign it in your coordinator (Sparrow) and paste it back'})});
+      if(url.pathname==='/api/txs/submit-batch' && fileSubmits){
+        // Signed files that belong to no transaction of this plan: each line is refused with a reason.
+        const items=JSON.parse(request.postData()).items;
+        fileSubmits.push(items.map(it=>it.result));
+        return route.fulfill({contentType:'application/json',body:JSON.stringify({signed:0,already:0,results:items.map(it=>({line:it.result,ok:false,error:'no transaction of this plan spends these inputs'}))})});
+      }
       if(url.pathname==='/api/txs/submit-batch' && msBatch){
         const items=JSON.parse(request.postData()).items;
         const results=items.map(it=>{
@@ -270,6 +302,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         const body=JSON.parse(request.postData());
         createRequests.push(body);
         if(createVaultSucceeds){
+          sendRouteSaved=false;
           const netMap={bitcoin:'Bitcoin',signet:'Signet',testnet:'Testnet',regtest:'Regtest'};
           appNetwork=netMap[String(body.network||'').toLowerCase()]||appNetwork;
           unlocked=true;
@@ -291,9 +324,23 @@ if (output) fs.mkdirSync(output, {recursive:true});
       if(url.pathname==='/api/chain/detect' && request.method()==='POST') {
         const body=JSON.parse(request.postData()||'{}');
         detectRequests.push(body);
+        // With --startos the server tries the saved node and the box's Mempool, nothing else
+        // (first-box-run 02). The Mempool's `url` is the container bridge; `link_url` is the
+        // address a browser opens.
+        if(chainStatusOverride && chainStatusOverride.startos){
+          return route.fulfill({contentType:'application/json',body:JSON.stringify({probed_ms:65,startos:true,
+            candidates:[
+              {kind:'electrum',preset:'startos',label:'StartOS',url:savedConnection.electrum_url,local:true,note:'electrs/0.12.1',link_url:null},
+              {kind:'explorer',preset:'startos',label:'StartOS mempool',url:'http://10.0.3.1:49613',local:true,note:'block 927,114',link_url:'https://recent-cleat.local:49720/'},
+            ],
+            tried:[
+              {kind:'electrum',preset:'startos',label:'StartOS',address:savedConnection.electrum_url.replace(/^tcp:\/\//,''),answered:true},
+              {kind:'explorer',preset:'startos',label:'StartOS mempool',address:'10.0.3.1:49613',answered:true},
+            ]})});
+        }
         const candidates=detectUmbrelFound ? [
-          {kind:'electrum',preset:'umbrel',label:'Umbrel',url:'tcp://192.168.1.50:50001',local:true,note:'electrs 0.10.5 · umbrel.local'},
-          {kind:'explorer',preset:'umbrel',label:'Umbrel mempool',url:'http://umbrel.local:3006',local:true,note:'block 890,000'},
+          {kind:'electrum',preset:'umbrel',label:'Umbrel',url:'tcp://192.168.1.50:50001',local:true,note:'electrs 0.10.5 · umbrel.local',link_url:null},
+          {kind:'explorer',preset:'umbrel',label:'Umbrel mempool',url:'http://umbrel.local:3006',local:true,note:'block 890,000',link_url:'http://umbrel.local:3006'},
         ] : [];
         const localPort=appNetwork==='Signet'?60601:appNetwork==='Regtest'?60401:50001;
         const tried=[];
@@ -309,6 +356,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         );
         return route.fulfill({contentType:'application/json',body:JSON.stringify({
           probed_ms:65,
+          startos:false,
           candidates,
           tried,
         })});
@@ -322,10 +370,18 @@ if (output) fs.mkdirSync(output, {recursive:true});
           const privIp=ipv4 ? [1,2,3,4].map(i=>+ipv4[i]).every(n=>n<=255) && (+ipv4[1]===127||+ipv4[1]===10||(+ipv4[1]===172&&+ipv4[2]>=16&&+ipv4[2]<=31)||(+ipv4[1]===192&&+ipv4[2]===168)) : (host==='::1'||/^f[cd][0-9a-f]{2}:/i.test(host)||/^fe[89ab][0-9a-f]:/i.test(host));
           if(!privIp) return route.fulfill({status:400,contentType:'application/json',body:JSON.stringify({error:`a local node must be given as a private IP literal — '${host}' is a hostname`})});
         }
-        savedConnection=nextConn;
+        nodePosts.push(nextConn); sendRouteSaved=true;
+        // As the server does: a save that leaves the sending pool out keeps the saved one, and
+        // the private-broadcast declaration is kept for the same node only.
+        savedConnection={...nextConn,broadcast_electrum_urls:nextConn.broadcast_electrum_urls??savedConnection.broadcast_electrum_urls,
+          node_private_broadcast:nextConn.node_private_broadcast??(!!savedConnection.node_private_broadcast && savedConnection.electrum_url===nextConn.electrum_url)};
         if(delaySave){ delaySave=false; await new Promise(resolve=>{releaseSave=resolve;saveStarted();}); }
         return route.fulfill({contentType:'application/json',body:JSON.stringify({transport:savedConnection.tor_enabled?'tor':'local node',broadcast_pool:savedConnection.broadcast_electrum_urls})});
       }
+      // first-box-run 09: the connection test's progress, and a whole-pool test held open.
+      if(url.pathname==='/api/chain/status/progress') return route.fulfill({contentType:'application/json',body:JSON.stringify(progressAnswer||{running:false,read:null,tor:null,servers:[]})});
+      if(quickStatusFails && url.pathname==='/api/chain/status' && url.searchParams.get('probe')==='false') return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'status unavailable'})});
+      if(url.pathname==='/api/chain/status' && holdStatus && (url.searchParams.get('pool')==='true' || (holdStatus==='every' && url.searchParams.get('probe')!=='false'))) await new Promise(resolve=>{releaseStatus=resolve;});
       if(url.pathname==='/api/engine/status' && engineFailure) return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'Preview server unavailable'})});
       if(url.pathname==='/api/txs/awaiting' && awaitingFailure) return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'Signing list unavailable'})});
       if(url.pathname==='/api/plan/start' && request.method()==='POST') {
@@ -415,7 +471,8 @@ if (output) fs.mkdirSync(output, {recursive:true});
         '/api/chain/status':{network:appNetwork,electrum_url:savedConnection.electrum_url,
           electrum_local:savedConnection.local,transport:savedConnection.tor_enabled?'tor':'local node',tor_enabled:savedConnection.tor_enabled,
           transport_verified:savedConnection.tor_enabled && connectionOK,proof:{state:'green'},
-          electrum:{ok:connectionOK},broadcast:{split:!!savedConnection.broadcast_electrum_urls.length,pool:savedConnection.broadcast_electrum_urls,electrum:{ok:connectionOK}},
+          offered_node:boxNodeAt && boxNodeAt!==savedConnection.electrum_url?{electrum_url:boxNodeAt,electrum_local:true}:null,
+          electrum:{ok:connectionOK},broadcast:{saved:sendRouteSaved,split:!!savedConnection.broadcast_electrum_urls.length,pool:savedConnection.broadcast_electrum_urls,electrum:{ok:connectionOK},private_broadcast:!!savedConnection.node_private_broadcast},
           ...(chainStatusOverride||{})}
       };
       await route.fulfill({contentType:'application/json',body:JSON.stringify(responses[url.pathname] || {})});
@@ -584,7 +641,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
     await page.locator('#connect-retest').click();
     await page.waitForFunction(() => document.getElementById('connect-apply')?.getAttribute('data-state') === 'ok');
     assert.equal(await page.locator('#connect-status-title').textContent(), 'Connection works');
-    assert.match(await page.locator('#connect-status-detail').textContent(), /Reads: your own node responding · Sends: through your node · tested /);
+    assert.match(await page.locator('#connect-status-detail').textContent(), /^Reads: your own node · Sends: through your node · tested /);
     assert.equal(await page.locator('#conn-editor').isVisible(), true, 'dedicated Connection keeps Read/Send controls directly editable');
     assert.equal(await page.locator('#connect-save').isVisible(), false);
     // Explicit Detect my node: calls POST /api/chain/detect only on click, never silently overwrites saved settings.
@@ -615,12 +672,12 @@ if (output) fs.mkdirSync(output, {recursive:true});
     assert.equal(await page.locator('#conn-detect .nd-row[data-detect-kind="explorer"] .nd-tag').textContent(), 'in use for links');
     assert.equal(explorerBase, 'http://umbrel.local:3006', 'Use for links persists detected Mempool URL');
     explorerBase = null;
-    // Check again when nothing answers: hollow rows + empty footer, no "no answer from" line.
+    // Check again when nothing answers: hollow rows + empty footer, nothing folded.
     detectUmbrelFound = false;
     await page.locator('#conn-detect-again').click();
     await page.waitForFunction(() => document.querySelector('#conn-detect .nd-say')?.textContent === 'No node answered', null, { timeout: 5000 });
     assert.ok((await page.locator('#conn-detect .nd-row.miss').count()) >= 2, 'hollow rows shown for tried places');
-    assert.equal(await page.locator('#conn-detect .nd-also').count(), 0, 'no .nd-also line when nothing answered');
+    assert.equal(await page.locator('#conn-detect details').count(), 0, 'no folded line when nothing answered');
     assert.match(await page.locator('#conn-detect .nd-foot').textContent(), /tcp:\/\/192\.168\.1\.50:50001/);
     detectUmbrelFound = true;
     await screenshot('connect');
@@ -647,11 +704,14 @@ if (output) fs.mkdirSync(output, {recursive:true});
     assert.equal(await page.locator('#old-import-device').isVisible(),true);
     assert.equal(await page.locator('#old-import-device').textContent(), 'Connect hardware wallet');
     assert.equal(await page.locator('#old-hw-device').isVisible(),true,'device picker visible in Source import');
-    assert.deepEqual(
-      await page.locator('#old-hw-device option').evaluateAll(opts=>opts.map(o=>[o.value,o.textContent.trim()])),
-      [['trezor','Trezor'],['ledger','Ledger'],['bitbox','BitBox02'],['coldcard','Coldcard (USB)'],['jade','Jade']],
-      'Source import device picker offers all 5 bhwi devices'
-    );
+    assert.equal(await page.locator('#old-hw-device').getAttribute('role'),'radiogroup','the Source import picker is a radio group');
+    assert.equal(await page.getByRole('radiogroup',{name:'Hardware wallet',exact:true}).first().isVisible(),true,'the group is named Hardware wallet');
+    assert.deepEqual(await hwBoxNames(page,'#old-hw-device'),['Trezor','Ledger','BitBox02','Coldcard','Jade'],'Source import offers one box per device');
+    assert.equal(await hwBox(page,'#old-hw-device','trezor').isChecked(),true,'Trezor is the box picked at first');
+    assert.deepEqual(await page.locator('#old-hw-device label').evaluateAll(ls=>ls.map(l=>l.innerText.replace(/\s+/g,' ').trim())),
+      ['Trezor WebUSB','Ledger WebHID','BitBox02 WebHID','Coldcard USB','Jade WebSerial'],'each large box shows the name and the transport word');
+    assert.equal(await page.locator('#old-hw-device label svg').count(),5,'each box carries a device mark');
+    assert.equal(await page.locator('select.hw-device-select').count(),0,'no dropdown picker remains');
     assert.equal(await page.locator('#old-method-device').getAttribute('aria-pressed'),'true');
     assert.equal(requests.some(r=>r.path.includes('import-trezor')),false,'method selection never touches a device');
     await page.locator('#old-method-key').click();
@@ -779,7 +839,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
     assert.equal(await page.locator('#connect-apply').getAttribute('data-state'),'ok');
     assert.equal(await page.locator('#connect-save').isVisible(),false,'saved and passed: no Save button left');
     assert.equal(await page.locator('#conn-editor').isVisible(),true,'dedicated Connection screen keeps controls editable after save');
-    assert.match(await page.locator('#connect-status-detail').textContent(),/Reads: Tor server responding · Sends: .*Tor server.* · Tor verified · tested /);
+    assert.match(await page.locator('#connect-status-detail').textContent(),/^Reads: Tor server · Sends: pool of 1 Tor server, the next one answered · tested /);
     // Dirty is a comparison with the saved form: a click away and back is not a change.
     await page.locator('input[name="wz-send"][value="same"]').check();
     assert.equal(await page.locator('#connect-apply').getAttribute('data-state'),'draft');
@@ -809,6 +869,165 @@ if (output) fs.mkdirSync(output, {recursive:true});
     await page.locator('#connect-retest').click();
     await page.waitForFunction(()=>connState==='ok');
     assert.equal(statusCalls().filter(r=>r.pool==='true').length,wholeBefore+1,'Test again asks the whole pool');
+
+    // first-box-run 09: Save & test shows each check as it happens. The status request is held
+    // open and the progress route answers in three stages.
+    {
+      const pool3=['c','d','e'].map(c=>'tcp://'+c.repeat(56)+'.onion:50001');
+      const checks=page.locator('#conn-checks');
+      const row=name=>checks.locator(`li[data-check="${name}"]`);
+      const progressAsks=()=>requests.filter(r=>r.path==='/api/chain/status/progress');
+      const waiting=url=>({url,state:'waiting',tip_height:null,detail:null,ms:null});
+      if(!await page.locator('#wz-pool').isVisible()) await page.getByText('Edit server addresses',{exact:true}).click();
+      await page.locator('#wz-pool').fill(pool3.join('\n'));
+      holdStatus=true;
+      progressAnswer={running:true,read:'pending',tor:'pending',servers:pool3.map(waiting)};
+      const asksBefore=progressAsks().length;
+      await page.locator('#connect-save').click();
+      await row('read').waitFor({timeout:5000});
+      assert.equal(await page.locator('#connect-status-title').textContent(),'Testing the connection…');
+      assert.equal(await row('read').locator('.hw-step-label').textContent(),'Read server');
+      assert.equal(await row('read').locator('.ls-wait').count(),1,'the check in flight carries the wait mark');
+      assert.equal(await page.locator('#connect-status-wrap .ls-wait').count(),0,'one wait mark, on the current check');
+      progressAnswer={...progressAnswer,read:{ok:true,detail:'Fulcrum 1.9.8 responding · tip 927114 · network check ok',ms:212}};
+      await page.waitForSelector('#conn-checks li[data-check="read"][data-state="done"]',{timeout:5000});
+      assert.equal(await row('read').locator('.hw-step-mark').textContent(),'✓','the read line ticks first');
+      assert.equal(await row('read').locator('.hw-step-tail').textContent(),'Fulcrum 1.9.8 · 0.2 s');
+      assert.equal(await row('read').locator('.hw-step-words').textContent(),'tcp://edited-during-save.onion:50001 · over Tor');
+      assert.deepEqual(await checks.locator('.ct-srv li').allTextContents(),['·3 more, asking…'],'no server has settled yet');
+      const held=requests.filter(r=>r.path==='/api/chain/status' && r.pool==='true').pop();
+      assert.match(held.test,/^[A-Za-z0-9_-]{1,64}$/,'the test carries an id the server accepts');
+      assert.equal(progressAsks().length>asksBefore,true);
+      assert.deepEqual([...new Set(progressAsks().slice(asksBefore).map(r=>r.test))],[held.test],'progress is asked for this test');
+      // Stage three: the Tor route is proven, one server answers, one fails, one is still asked.
+      assert.equal(await row('tor').locator('.ls-wait').count(),1,'the mark moves to the next open check');
+      progressAnswer={...progressAnswer,tor:{ok:true,verified:true,detail:'exit 185.220.101.4',ms:3100},servers:[
+        {url:pool3[0],state:'answered',tip_height:927114,detail:null,ms:4012},
+        {url:pool3[1],state:'asking',tip_height:null,detail:null,ms:null},
+        waiting(pool3[2])]};
+      await page.waitForSelector('#conn-checks .ct-srv li[data-state="answered"]',{timeout:5000});
+      assert.deepEqual(await checks.locator('.ct-srv li').allTextContents(),['✓cccccccccccc…cccc.onionblock 927,114 · 4.0 s','·2 more, asking…']);
+      await row('send').locator('.ls-wait').evaluate(el=>{el.dataset.seen='1';});
+      progressAnswer={...progressAnswer,servers:[progressAnswer.servers[0],
+        {url:pool3[1],state:'failed',tip_height:null,detail:'no answer in 20 s',ms:20000},
+        waiting(pool3[2])]};
+      await page.waitForSelector('#conn-checks .ct-srv li[data-state="failed"]',{timeout:5000});
+      assert.equal(await row('tor').locator('.hw-step-label').textContent(),'Tor route');
+      assert.equal(await row('tor').locator('.hw-step-mark').textContent(),'✓');
+      assert.equal(await row('tor').locator('.hw-step-tail').textContent(),'verified · 3.1 s');
+      assert.equal(await row('send').locator('.hw-step-label').textContent(),'Sending servers');
+      assert.equal(await row('send').locator('.hw-step-tail').textContent(),'2 of 3 asked · 1 answered');
+      assert.deepEqual(await checks.locator('.ct-srv li').evaluateAll(els=>els.map(el=>[...el.children].map(c=>c.textContent).join(' | '))),[
+        '✓ | cccccccccccc…cccc.onion | block 927,114 · 4.0 s',
+        '✕ | dddddddddddd…dddd.onion | no answer in 20 s',
+        '· | 1 more, asking… | ']);
+      assert.equal(await row('send').locator('.hw-step-mark .ls-wait').getAttribute('data-seen'),'1','the wait mark is the same element while the counter changes');
+      assert.equal(await checks.locator('.ls-wait').count(),1,'one wait mark in the list');
+      // The status request answers: one summary line, and the list one click away.
+      const done3=[progressAnswer.servers[0],progressAnswer.servers[1],{url:pool3[2],state:'answered',tip_height:927113,detail:null,ms:9100}];
+      progressAnswer={...progressAnswer,running:false,servers:done3};
+      chainStatusOverride={transport_verified:true,electrum:{ok:true,server_version:'Fulcrum 1.9.8',detail:'Fulcrum 1.9.8 responding · tip 927114 · network check ok'},
+        broadcast:{split:true,pool:pool3,electrum:{ok:true,detail:'2 of 3 pool servers responding'},servers:[
+          {url:pool3[0],ok:true,genesis_ok:true,tip_height:927114,detail:'tip 927114'},{url:pool3[1],ok:false,genesis_ok:null,detail:'no answer in 20 s'},{url:pool3[2],ok:true,genesis_ok:true,tip_height:927113,detail:'tip 927113'}]}};
+      const retestX=()=>page.locator('#connect-retest').evaluate(el=>el.getBoundingClientRect().right);
+      holdStatus=false; releaseStatus();
+      await page.waitForSelector('#connect-apply[data-state="ok"]',{timeout:5000});
+      assert.equal(await page.locator('#connect-status-title').textContent(),'Connection works');
+      assert.match(await page.locator('#connect-status-detail').textContent(),/^Reads: Tor server · Sends: 2 of 3 Tor servers answered, sends rotate through them · tested \d/);
+      const fold=page.getByText('Show each check',{exact:true});
+      assert.equal(await fold.isVisible(),true);
+      assert.equal(await row('read').isVisible(),false,'the list is folded when the test passed');
+      const rightBefore=await retestX();
+      await fold.click();
+      assert.equal(await row('read').isVisible(),true);
+      assert.equal(await retestX(),rightBefore,'opening the list does not move the button sideways');
+      assert.equal(await row('send').locator('.hw-step-tail').textContent(),'3 of 3 asked · 2 answered');
+      assert.deepEqual(await checks.locator('.ct-srv li').allTextContents(),[
+        '✓cccccccccccc…cccc.onionblock 927,114 · 4.0 s','✕dddddddddddd…dddd.onionno answer in 20 s','✓eeeeeeeeeeee…eeee.onionblock 927,113 · 9.1 s'],'the list as it ended');
+      assert.equal(await checks.locator('.ls-wait').count(),0);
+      assert.equal(await page.locator('#connection-diagnostics').isVisible(),true,'Test details stays');
+      // A read server that does not answer: its line is red with the reason, and the list stays open.
+      const refused='connect: Connection refused (os error 61)';
+      progressAnswer={running:false,read:{ok:false,detail:refused,ms:1240},tor:{ok:true,verified:true,detail:'',ms:2900},servers:done3};
+      chainStatusOverride={...chainStatusOverride,electrum:{ok:false,detail:refused}};
+      await page.locator('#connect-retest').click();
+      await page.waitForSelector('#connect-apply[data-state="bad"]',{timeout:5000});
+      assert.equal(await page.locator('#connect-status-title').textContent(),'Connection is not working');
+      assert.equal(await row('read').isVisible(),true,'a failed test keeps the list open');
+      assert.equal(await fold.isVisible(),false,'nothing to unfold: the list is there');
+      assert.equal(await row('read').locator('.hw-step-mark').textContent(),'✕');
+      assert.equal(await row('read').locator('.hw-step-words').textContent(),refused);
+      assert.equal(await row('read').locator('.hw-step-note').textContent(),'tcp://edited-during-save.onion:50001 · over Tor');
+      const colour=sel=>page.locator(sel).evaluate(el=>getComputedStyle(el).color);
+      assert.equal(await colour('#conn-checks li[data-check="read"] .hw-step-words'),await colour('#connect-status-wrap'),'the failed check is in the failure colour');
+      assert.notEqual(await colour('#conn-checks li[data-check="tor"] .hw-step-label'),await colour('#connect-status-wrap'),'a check that passed is not');
+      assert.equal(await row('tor').locator('.hw-step-mark').textContent(),'✓');
+      assert.equal(await page.locator('#wz-node-current').isVisible(),false,'Test details stays folded: the list says it');
+      // Tor still starting: the retry words are on the Tor route line, which waits.
+      const noRoute='proxy connect timed out';
+      progressAnswer={running:false,read:{ok:true,detail:'Fulcrum 1.9.8 responding · tip 927114 · network check ok',ms:900},tor:{ok:false,verified:false,detail:noRoute,ms:20000},
+        servers:pool3.map(url=>({url,state:'failed',tip_height:null,detail:noRoute,ms:20000}))};
+      chainStatusOverride={transport_verified:false,proof:{state:'red',detail:noRoute},
+        broadcast:{split:true,pool:pool3,electrum:{ok:false,detail:'0 of 3 pool servers responding'},servers:pool3.map(url=>({url,ok:false,genesis_ok:null,detail:noRoute}))}};
+      await page.locator('#connect-retest').click();
+      await page.waitForSelector('#conn-checks li[data-check="tor"][data-state="now"] .hw-step-words:not(:empty)',{timeout:5000});
+      assert.equal(await row('tor').locator('.hw-step-words').textContent(),'Tor may still be starting — trying again in 5 s (attempt 1 of 3). Nothing is sent until it works.');
+      assert.equal(await row('tor').locator('.ls-wait').count(),1,'the Tor route line waits');
+      assert.equal(await row('read').locator('.hw-step-mark').textContent(),'✓','what the first try settled stays');
+      assert.equal(await page.locator('#connect-apply').getAttribute('data-state'),'testing');
+      assert.deepEqual(await checks.locator('.ct-srv li').evaluateAll(els=>els.map(el=>el.dataset.state)),['failed','failed','failed']);
+      // The second try answers, and its progress is never read (the empty record): the status
+      // answer decides every line, so no cross from the first try is left behind.
+      progressAnswer=null;
+      chainStatusOverride={transport_verified:true,broadcast:{split:true,pool:pool3,electrum:{ok:true,detail:'3 of 3 pool servers responding'},
+        servers:pool3.map(url=>({url,ok:true,genesis_ok:true,tip_height:927114,detail:'tip 927114'}))}};
+      await page.waitForSelector('#connect-apply[data-state="ok"]',{timeout:9000});
+      assert.match(await page.locator('#connect-status-detail').textContent(),/^Reads: Tor server · Sends: 3 of 3 Tor servers answered, sends rotate through them · tested \d/);
+      await fold.click();
+      assert.deepEqual(await checks.locator('.ct-srv li').allTextContents(),['✓cccccccccccc…cccc.onionblock 927,114','✓dddddddddddd…dddd.onionblock 927,114','✓eeeeeeeeeeee…eeee.onionblock 927,114'],'the retry replaced the first try');
+      assert.equal(await row('tor').locator('.hw-step-tail').textContent(),'verified');
+      await fold.click();
+      // Leaving the screen in the middle of a test stops the progress requests.
+      chainStatusOverride=null;
+      holdStatus=true; progressAnswer={running:true,read:'pending',tor:'pending',servers:[]};
+      await page.locator('#connect-retest').click();
+      await page.waitForSelector('#conn-checks li[data-check="tor"][data-state="wait"]',{timeout:5000});
+      await page.locator('#nav button.nv[data-s="activity"]').click();
+      await page.waitForSelector('#s-activity:not(.hidden)',{timeout:5000});
+      await page.waitForTimeout(300);
+      const asksAway=progressAsks().length;
+      await page.waitForTimeout(2500);
+      assert.equal(progressAsks().length,asksAway,'no progress request while the list is not in view');
+      // first-box-run follow-ups 06: coming back rejoins the test that is running. The list goes on
+      // from where that test is, and no second test is started, also after a detour by Wallets.
+      const tests=()=>requests.filter(r=>r.path==='/api/chain/status' && r.pool!==null), running=tests().length, runningId=tests().pop().test;
+      holdStatus='every';
+      progressAnswer={running:true,read:{ok:true,detail:'Fulcrum 1.9.8 responding · tip 927114 · network check ok',ms:212},tor:'pending',servers:[]};
+      await page.locator('#nav button.nv[data-s="connection"]').click();
+      await page.waitForSelector('#conn-checks li[data-check="read"][data-state="done"]',{timeout:5000});
+      assert.equal(tests().length,running,'coming back starts no second test');
+      await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+      await page.waitForSelector('#s-wizard:not(.hidden) #wz-step-1',{timeout:5000});
+      await page.locator('#nav button.nv[data-s="connection"]').click();
+      await page.waitForSelector('#s-connection:not(.hidden)',{timeout:5000});
+      assert.equal(await row('read').getAttribute('data-state'),'done','what the test has settled is still ticked');
+      progressAnswer={...progressAnswer,tor:{ok:true,verified:true,detail:'',ms:3100}};
+      await page.waitForSelector('#conn-checks li[data-check="tor"][data-state="done"]',{timeout:5000});
+      assert.equal(tests().length,running,'nor does a detour by Wallets');
+      assert.deepEqual([...new Set(progressAsks().slice(asksAway).map(r=>r.test))],[runningId],'the list follows the test that was running');
+      holdStatus=false; releaseStatus();
+      await page.waitForSelector('#connect-apply[data-state="ok"]',{timeout:5000});
+      // Leaving the list as the later checks expect it: one bundled server, saved and tested.
+      progressAnswer=null;
+      await page.locator('#wz-pool').fill(listedOnions[0]);
+      await page.locator('#connect-save').click();
+      await page.waitForSelector('#connect-apply[data-state="ok"]',{timeout:5000});
+      await fold.click();
+      assert.equal(await row('read').isVisible(),true);
+      assert.equal(await checks.locator('.ct-srv li').count(),0,'a later test does not keep an earlier test\'s server lines');
+      await fold.click();
+      await page.getByText('Edit server addresses',{exact:true}).click();
+    }
 
     // A delayed auto-fill must preserve edits made while it is loading.
     await page.evaluate(()=>{document.getElementById('wz-pool').value='';wzPoolDefaultsLoaded=false;});
@@ -902,6 +1121,22 @@ if (output) fs.mkdirSync(output, {recursive:true});
     await page.getByRole('button',{name:'Remove cosigner 4',exact:true}).click();
     assert.equal(await firstCosigner.inputValue(),'keep-this-unsaved-key');
     assert.equal(await page.locator('#ms-rows .ms-key').last().evaluate(el=>el===document.activeElement),true);
+    // Audit 2026-12-18: an empty cosigner row is never dropped silently — "2 of 3" with one
+    // row left empty must not import a 2-of-2.
+    {
+      const keys=page.locator('#ms-rows .ms-key');
+      await keys.nth(1).fill('second-key');
+      assert.equal(await keys.nth(2).inputValue(),'');
+      const posted=await page.evaluate(async()=>{
+        const real=window.api; const seen=[];
+        window.api=async(path,opts)=>{ if(String(path).includes('import-multisig')){ seen.push(opts&&opts.body); throw new Error('stub'); } return real(path,opts); };
+        try{ await importMultisig(document.createElement('button')); } finally { window.api=real; }
+        return seen;
+      });
+      assert.deepEqual(posted,[],'nothing is sent while a cosigner row is empty');
+      assert.match(await page.locator('#new-msg').textContent(),/Cosigner 3 has no key/);
+      await keys.nth(1).fill('');
+    }
     await screenshot('multisig');
     await page.locator('#new-method-key').click();
     assert.equal(await page.locator('#new-single').isVisible(),true);
@@ -940,13 +1175,17 @@ if (output) fs.mkdirSync(output, {recursive:true});
     assert.ok((await page.locator('#new-captured').innerText()).includes("m/84'/1'/0'"),'the path is shown with the account');
     assert.equal(await page.locator('#new-first-addr').textContent(), firstAddress,'first receive address derived in hero');
     assert.equal(await page.locator('#new-copy-key').getAttribute('data-copy'), publicFixture);
-    assert.equal(await page.locator('#verify-hw-device').isVisible(),true,'device picker visible in Verify address');
-    assert.equal(await page.locator('#new-verify-device-btn').isVisible(),true,'Verify on device button visible for single-sig destination');
-    assert.equal(await page.locator('#new-verify-device-btn').textContent(),'Verify on device');
-    assert.deepEqual(
-      await page.locator('#verify-hw-device option').evaluateAll(opts=>opts.map(o=>[o.value,o.textContent.trim()])),
-      [['trezor','Trezor'],['ledger','Ledger'],['bitbox','BitBox02'],['coldcard','Coldcard (USB)'],['jade','Jade']]
-    );
+    assert.equal(await page.getByRole('button',{name:'Show the address on my Trezor',exact:true}).isVisible(),true,'a device-imported destination offers one button naming the device');
+    assert.equal(await page.getByRole('button',{name:'Verify on device',exact:true}).count(),0,'no button is called "Verify on device"');
+    assert.equal(await page.locator('#verify-hw-device').isVisible(),false,'no device picker until "use another device"');
+    assert.equal(await page.locator('#new-facts').textContent(),"First receive address. Check it on your Trezor's own screen: a compromised computer cannot draw there.");
+    await page.getByRole('button',{name:'use another device',exact:true}).click();
+    assert.equal(await page.locator('#verify-hw-device').isVisible(),true,'"use another device" opens the picker');
+    assert.equal(await page.getByRole('radiogroup',{name:'Hardware wallet for address verification',exact:true}).isVisible(),true,'the verify picker is a named radio group');
+    assert.deepEqual(await hwBoxNames(page,'#verify-hw-device'),['Trezor','Ledger','BitBox02','Coldcard','Jade']);
+    assert.deepEqual(await page.locator('#verify-hw-device label').evaluateAll(ls=>ls.map(l=>l.innerText.replace(/\s+/g,' ').trim())),
+      ['Trezor','Ledger','BitBox02','Coldcard','Jade'],'the compact box shows the mark and the name only');
+    assert.equal(await page.locator('#verify-hw-device label svg').count(),5,'each compact box carries a device mark');
     // Full descriptor toggle opens & closes inline.
     await page.locator('#new-desc-btn').click();
     assert.equal(await page.locator('#new-desc-panel').isVisible(),true);
@@ -960,13 +1199,29 @@ if (output) fs.mkdirSync(output, {recursive:true});
     assert.equal(await page.locator('#new-key-entry').isVisible(),false);
     assert.equal(await page.locator('#new-hw-device').isVisible(),true,'device picker visible in Destination import');
     assert.equal(await page.locator('#new-import-device').textContent(),'Connect hardware wallet');
-    await page.locator('#new-hw-device').selectOption('ledger');
-    assert.equal(await page.locator('#verify-hw-device').inputValue(),'ledger','picking a device syncs Verify picker');
-    assert.equal(await page.locator('#ms-hw-device').inputValue(),'ledger','picking a device syncs Multisig cosigner picker');
-    assert.equal(await page.locator('#sign-hw-device').inputValue(),'ledger','picking a device syncs Sign picker');
-    assert.equal(await page.locator('#tool-hw-device').inputValue(),'ledger','picking a device syncs Tools picker');
+    await pickHw(page,'#new-hw-device','ledger');
+    for(const place of ['#old-hw-device','#new-hw-device','#verify-hw-device','#ms-hw-device','#sign-hw-device','#tool-hw-device']){
+      assert.equal(await hwBox(page,place,'ledger').isChecked(),true,`picking Ledger in Destination import picks it in ${place}`);
+      assert.equal(await hwBox(page,place,'trezor').isChecked(),false,`${place} lets go of Trezor`);
+      assert.equal(await page.locator(`${place} input:checked`).count(),1,`${place} has one box picked`);
+    }
     assert.equal(await page.locator('#usb-device-name').textContent(),'Ledger','Sign dock header reflects selected device');
-    await page.locator('#new-hw-device').selectOption('trezor');
+    assert.match(await page.locator('#hw-note-new').textContent(),/Ledger/,'the note under the form names the picked device');
+    // The keyboard moves through the group like any radio group, and the other places follow.
+    await hwBox(page,'#new-hw-device','ledger').focus();
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await hwBox(page,'#new-hw-device','bitbox').isChecked(),true,'ArrowRight picks the next box');
+    assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('aria-label')),'BitBox02','focus moves with the choice');
+    assert.equal(await hwBox(page,'#sign-hw-device','bitbox').isChecked(),true,'the Sign picker follows the keyboard');
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('aria-label')),'Coldcard','a second arrow press keeps moving: the group was not redrawn');
+    assert.equal(await hwBox(page,'#tool-hw-device','coldcard').isChecked(),true,'the Tools picker follows the keyboard');
+    assert.match(await page.locator('#hw-note-new').textContent(),/Coldcard/,'the note follows the keyboard');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await hwBox(page,'#new-hw-device','trezor').isChecked(),true,'ArrowLeft walks back to Trezor');
+    assert.equal(await page.locator('#new-hw-device .hw-box:has(input:focus-visible)').evaluate(el=>getComputedStyle(el).outlineStyle),'solid','the focused box shows the focus ring');
     assert.equal(await page.locator('#new-import-device').evaluate(el=>el.classList.contains('ghost')),false,'open replace form import button is primary');
     assert.equal(await page.locator('#wz-next').evaluate(el=>el.classList.contains('ghost')),true,'header Continue yields primary while replace form is open');
     await page.locator('#new-import-cancel').click();
@@ -1132,12 +1387,15 @@ if (output) fs.mkdirSync(output, {recursive:true});
     await page.locator('#pick-all').uncheck();
     assert.equal(await page.locator('input.pick:checked').count(),0);
     await page.locator('#coin-mode-all').click();
-    // Filters change the view only.
-    await page.locator('#coin-filter-panel > summary').click();
-    await page.locator('#uf-min').fill('1000000');
+    // The size filter sits above the list in Choose coins mode and changes the view only
+    // (first-box-run 14); Move everything empties it.
+    await page.locator('#coin-mode-custom').click();
+    await page.getByLabel('Size from',{exact:true}).fill('0.01');
     assert.equal(await page.locator('input.pick').count(),1);
     assert.match(await page.locator('#coins-headline').textContent(),/2.*of 2/s,'filtering keeps selection');
-    await page.locator('#uf-min').fill('');
+    await page.locator('#coin-mode-all').click();
+    assert.equal(await page.getByLabel('Size from',{exact:true}).inputValue(),'','Move everything empties the size filter');
+    assert.equal(await page.locator('input.pick').count(),3);
     await screenshot('coins');
 
     // Fee ranges cannot silently ignore a half-completed override, and slow estimates
@@ -1180,7 +1438,8 @@ if (output) fs.mkdirSync(output, {recursive:true});
     // dry run) and the marker moves with the dial without redrawing the chart.
     await page.waitForFunction(()=>previewOther?.output_shape==='split');
     await page.locator('#dial-chart-fold > summary').click();
-    assert.equal(await page.locator('#dial-chart svg.wb-trade').count(),1);
+    assert.equal(await page.locator('#dial-chart .wb-trade[role="img"]').count(),1,'one described group');
+    assert.equal(await page.locator('#dial-chart .wb-panel > svg').count(),3,'three panels, one drawing each');
     assert.equal(await page.locator('#dial-chart .wb-mark-pt').count(),3,'one marker per panel');
     assert.equal(await page.locator('#dial-chart polyline.ln.off').count(),2,'the other shape is drawn for fee and score, not duration');
     assert.deepEqual(await page.locator('#dial-chart-legend span').allTextContents(),['whole coins','split outputs','chosen pace']);
@@ -1189,11 +1448,12 @@ if (output) fs.mkdirSync(output, {recursive:true});
     // themselves are checked by ui-states, the API tests and the live run.)
     assert.equal(await page.locator('#dial-chart polygon.band').count(),0,'no ranges, no band');
     assert.doesNotMatch(await page.locator('#dial-preview').textContent(),/usually/);
-    const markBefore=await page.locator('#dial-chart .wb-mark-pt').first().evaluate(el=>{document.querySelector('#dial-chart svg').dataset.same='1';return el.style.transform;});
+    const markBefore=await page.locator('#dial-chart .wb-mark-pt circle').first().evaluate(el=>{document.querySelector('#dial-chart svg').dataset.same='1';return Math.round(el.getBoundingClientRect().left);});
     await page.locator('#dial').fill('9');
     assert.equal(await page.locator('#dial-v').textContent(),'9');
-    assert.notEqual(await page.locator('#dial-chart .wb-mark-pt').first().evaluate(el=>el.style.transform),markBefore,'the marker moves to the chosen pace');
-    assert.equal(await page.locator('#dial-chart svg').getAttribute('data-same'),'1','moving the dial moves the marker without redrawing the chart');
+    const markAfter=await page.locator('#dial-chart .wb-mark-pt circle').first().evaluate(el=>Math.round(el.getBoundingClientRect().left));
+    assert.ok(markAfter>markBefore,`the marker moves right to the chosen pace (${markBefore} → ${markAfter})`);
+    assert.equal(await page.locator('#dial-chart svg').first().getAttribute('data-same'),'1','moving the dial moves the marker without redrawing the chart');
     assert.equal(await page.locator('#dial-chart .wb-mark-pt text').first().textContent(),'9h 0m','the marker is labelled with the chosen value');
     assert.match(await page.locator('#plan-choice-summary').textContent(),/Pace 9 of 10 · whole coins/);
     assert.match(await page.locator('#dial-preview').textContent(),/9h 0m/,'the preview reads the chosen pace');
@@ -1267,13 +1527,12 @@ if (output) fs.mkdirSync(output, {recursive:true});
     assert.equal(await page.locator('#plan-draftbar').isVisible(),false,'approved plan hides draft bar');
     await page.evaluate(() => loadPlanSummary());
     assert.match(await page.locator('#plan-lockbar').textContent(),/Plan saved and locked\..*pace 7 of 10.*split outputs.*fee bands 1\.0–2\.0 sat\/vB/);
-    // Verify 8+4 desktop geometry on Saved review (Usual range c4 right of hero/schedule c8).
+    // Saved review rows (first-box-run 18): Usual range sits right of Schedule, at one height.
     const revGeom=await page.evaluate(()=>{
-      const left=document.querySelector('#wz-6 .plan-rev-left').getBoundingClientRect();
-      const right=document.querySelector('#wz-6 .plan-rev-right').getBoundingClientRect();
-      return {leftRight:Math.round(left.right),rightLeft:Math.round(right.left)};
+      const box=name=>{ const r=document.querySelector(`#plan-body > section[aria-label="${name}"]`).getBoundingClientRect(); return {left:Math.round(r.left),right:Math.round(r.right),top:Math.round(r.top),bottom:Math.round(r.bottom)}; };
+      return {sched:box('Schedule'),usual:box('Usual range')};
     });
-    assert.equal(revGeom.rightLeft>revGeom.leftRight,true,`Saved review 8+4 places Usual range & Privacy right of Schedule (${JSON.stringify(revGeom)})`);
+    assert.equal(revGeom.usual.left>revGeom.sched.right && revGeom.usual.top===revGeom.sched.top && revGeom.usual.bottom===revGeom.sched.bottom,true,`Saved review places Usual range right of Schedule, same top and bottom (${JSON.stringify(revGeom)})`);
     // Switch to Configure while locked: every control disabled and synced to locked plan (pace 7, split, 0.0005, cleared manual fees).
     await page.locator('#plan-mode-cfg').click();
     assert.equal(await page.locator('#generate-plan').isDisabled(),true,'approved plan locks Pace & fees generation');
@@ -1385,7 +1644,9 @@ if (output) fs.mkdirSync(output, {recursive:true});
     prepPosts.forEach(r=>{ r.deliberate=true; });
     assert.equal(await page.locator('#build-all-btn').isVisible(),false,'no Prepare button while preparing');
     assert.equal(await page.locator('#wz-next').evaluate(el=>el.classList.contains('ghost')),true,'Continue to start stays ghost while preparing');
-    assert.equal(await page.locator('#sign-selected-card [data-sign-build]').count(),0,'no per-tx Prepare while preparing');
+    await page.locator('#sign-list tr.c-row[data-tx="1"]').click();
+    assert.equal(await page.locator('#sign-list tr.c-row[data-tx="1"] + tr.c-detail #sign-open').isVisible(),true,'the clicked row opens its details under itself');
+    assert.equal(await page.locator('#sign-list tr.c-detail [data-sign-build]').count(),0,'no per-tx Prepare while preparing');
     assert.match(await page.locator('#sign-strip').textContent(),/Preparing · 0 of 2/);
     assert.equal(await page.locator('#prep-of').textContent(),'of 2 prepared');
     await page.waitForFunction(()=>document.getElementById('prep-now').textContent==='Preparing tx #2 (aaaaaaaa:1) — 2 outputs');
@@ -1414,26 +1675,39 @@ if (output) fs.mkdirSync(output, {recursive:true});
     prepSeq=null;
     await page.evaluate(async()=>{ clearPlanViews(); await loadSign(); });
 
-    // Selecting a row in the queue updates the Selected Transaction card in place with zero scroll-jump.
+    // A row in the queue opens its details directly under itself, with zero scroll-jump
+    // (first-box-run 20). There is no separate selected-transaction card.
     await page.evaluate(()=>window.scrollTo(0,0));
-    await page.locator('#sign-list tr.c-row[data-tx="2"]').click();
-    assert.equal(await page.locator('#sign-list tr.c-row[data-tx="2"]').evaluate(el=>el.classList.contains('sel')),true,'clicking row 2 selects it');
-    assert.match(await page.locator('#sign-sel-title').textContent(),/Transaction 2/);
-    assert.equal(await page.evaluate(()=>window.scrollY),0,'selecting a row does not scroll-jump');
-    assert.equal(await page.locator('#sign-list tr.c-detail').count(),0,'no inline detail expansion in the signing queue');
+    const row2=page.locator('#sign-list tr.c-row[data-tx="2"]');
+    if(await row2.getAttribute('aria-expanded')!=='true') await row2.click();
+    assert.equal(await row2.evaluate(el=>el.classList.contains('sel')),true,'clicking row 2 selects it');
+    assert.equal(await row2.getAttribute('aria-expanded'),'true','the open row is marked expanded');
+    assert.match(await page.locator('#sign-list tr.c-row[data-tx="2"] + tr.c-detail #sign-sel-title').textContent(),/Transaction 2/);
+    assert.equal(await page.evaluate(()=>window.scrollY),0,'opening a row does not scroll-jump');
+    assert.equal(await page.locator('#sign-list tr.c-detail').count(),1,'one row is open in the signing queue');
+    assert.equal(await page.locator('#sign-selected-card').count(),0,'no separate selected-transaction card');
 
     // Prepared PSBTs in External tab give copy feedback; a failed refresh preserves pasted signatures.
     awaitingItems=[{id:1,psbt:'cHNidP8BAA-test-fixture'}];
     await page.evaluate(()=>loadAwaitingIntoBatch());
     await page.locator('#sign-tab-ext').click();
     await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.copiedFixture=text;}}}));
-    await page.locator('#batch-psbts [data-psbt-copy="1"]').click();
-    await page.waitForFunction(()=>document.querySelector('#batch-psbts [data-psbt-copy="1"]').textContent.includes('Copied'));
+    assert.equal(await page.locator('#sign-dock .psbt-row').count(),0,'no box per transaction in the dock');
+    assert.equal(await page.locator('#ext-one-n').textContent(),'#1','one prepared transaction: the single row names it');
+    assert.equal(await page.locator('#ext-one-file').isVisible(),false,'with one transaction the step\'s own button is the file');
+    assert.equal(await page.locator('#psbt-zip').textContent(),'Download transaction #1 (.psbt)');
+    await page.locator('#ext-one [data-psbt-copy="1"]').click();
+    await page.waitForFunction(()=>document.querySelector('#ext-one [data-psbt-copy="1"]').textContent.includes('Copied'));
     assert.equal(await page.evaluate(()=>window.copiedFixture),'cHNidP8BAA-test-fixture');
     await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw new Error('Clipboard denied');}}}));
-    await page.locator('#batch-psbts [data-psbt-copy="1"]').click();
+    await page.locator('#ext-one [data-psbt-copy="1"]').click();
     await page.waitForFunction(()=>document.getElementById('batch-msg').textContent.includes('Clipboard access failed'));
-    assert.equal(await page.locator('#bp-1').evaluate(el=>el.selectionEnd-el.selectionStart), 'cHNidP8BAA-test-fixture'.length);
+    assert.equal(await page.locator('#batch-msg').textContent(),'Clipboard access failed. Download transaction #1 as a .psbt file instead.');
+    // This fixture PSBT is not base64, so it cannot become a file: the page says so and downloads nothing.
+    await page.locator('#psbt-zip').click();
+    assert.equal(await page.locator('#batch-msg').textContent(),'this PSBT could not be turned into a file — use Copy instead');
+    assert.equal(await page.locator('#batch-signed').isVisible(),false,'the paste box waits behind its link');
+    await page.locator('#ext-paste-toggle').click();
     await page.locator('#batch-signed').fill('keep-my-test-signature');
     awaitingFailure=true;
     await page.evaluate(()=>loadAwaitingIntoBatch());
@@ -1442,13 +1716,21 @@ if (output) fs.mkdirSync(output, {recursive:true});
     awaitingFailure=false;
     await page.evaluate(()=>loadAwaitingIntoBatch());
     assert.match(await page.locator('#batch-msg').textContent(),/refreshed/);
-    // File picker / dropzone accepts multi-line text AND binary .psbt files into #batch-signed.
-    await page.locator('#batch-signed').fill('');
+    // Chosen files are sent at once, one request per file: a binary .psbt as base64, a text file as its lines.
+    // Pasted text is not sent with them.
+    fileSubmits=[];
+    await page.locator('#batch-signed').fill('pasted-and-waiting');
     await page.locator('#batch-file').setInputFiles([
       {name:'tx1.psbt',mimeType:'application/octet-stream',buffer:Buffer.from('cHNidP8BAQ==','base64')},
       {name:'tx2.txt',mimeType:'text/plain',buffer:Buffer.from('0200000001deadbeef\n','utf8')},
     ]);
-    await page.waitForFunction(()=>document.getElementById('batch-signed').value.includes('cHNidP8BAQ==') && document.getElementById('batch-signed').value.includes('0200000001deadbeef'));
+    await page.waitForFunction(()=>document.querySelectorAll('#batch-results > *').length===2);
+    assert.deepEqual(fileSubmits,[['cHNidP8BAQ=='],['0200000001deadbeef']],'each chosen file is sent by itself');
+    assert.deepEqual(await page.locator('#batch-results > *').allTextContents(),['✗ tx1.psbt: no transaction of this plan spends these inputs','✗ tx2.txt: no transaction of this plan spends these inputs'],'a refused file is named with its reason');
+    assert.equal(await page.locator('#batch-msg').textContent(),'0 signed & held, 2 refused');
+    fileSubmits=null;
+    for(const r of requests) if(r.path==='/api/txs/submit-batch') r.deliberate=true;
+    assert.equal(await page.locator('#batch-signed').inputValue(),'pasted-and-waiting','chosen files leave the paste box alone');
     await page.locator('#batch-signed').fill('');
     await screenshot('signing');
 
@@ -1457,17 +1739,40 @@ if (output) fs.mkdirSync(output, {recursive:true});
     // the list marks the row on the device, the dock offers "Stop after this one" — and it
     // says how the signing ended.
     awaitingItems=[{id:1,psbt:'cHNidP8BAA-test-fixture'}];
+    txRows=[{id:1,seq:0,state:'awaiting_signature',signing:'device',signatures:null,not_before:1800000600,not_after:1800002400},
+      {id:2,seq:1,state:'signed',signing:'device',signatures:null,not_before:1800002400,not_after:1800004200,updated_at:1800000100}];
+    // The hardware module as the page loads it: a Trezor that notes what it was handed and waits
+    // until the check rejects on its behalf.
+    mockHwJs=`
+      export default async function __wbg_init(){}
+      export function initialize_logging(){}
+      export class Client {
+        async connect_trezor(){}
+        trezor_protocol(){ return 'v1'; }
+        async unlock(){}
+        free(){}
+        sign_psbt(psbt){
+          (window.__handed=window.__handed||[]).push(psbt);
+          return new Promise((_,reject)=>{ window.__rejectSign=()=>reject(new Error('ActionCancelled')); });
+        }
+      }
+    `;
     await page.evaluate(()=>{
       Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.copiedFixture=text;}}});
-      window.__realHwTrezor=hwTrezor;
-      window.hwTrezor=async()=>({sign_psbt:()=>new Promise((_,reject)=>{window.__rejectSign=()=>reject(new Error('ActionCancelled'));})});
-      // The Trezor tab only signs where WebUSB exists (not on this plain-http fixture origin).
+      // The USB tab only signs where WebUSB exists (not on this plain-http fixture origin).
       window.__hadUsb='usb' in navigator;
       if(!window.__hadUsb) Object.defineProperty(navigator,'usb',{configurable:true,value:{}});
-      chooseSigningMethod('device');
     });
+    // Away and back: the step is drawn with the rows above. Then the batch, as a user starts it.
+    const signOnTrezor=async()=>{
+      await page.locator('#nav button.nv[data-s="wizard"][data-step="2"]').click();
+      await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
+      await page.locator('#sign-tab-usb').click();
+      await page.getByRole('button',{name:'Sign transaction 1 on Trezor',exact:true}).waitFor();
+    };
+    await signOnTrezor();
     const posts=()=>requests.filter(r=>r.method==='POST' && r.path!=='/api/events/client').length, postsBefore=posts();
-    const signing=page.evaluate(()=>signAllHw(document.getElementById('sign-all-hw'))).catch(e=>e);
+    await page.locator('#sign-all-hw').click();
     await page.waitForSelector('#sign-now [data-signing-state="confirm"]');
     assert.match(await page.locator('#sign-now .signing-now-head').textContent(),/Transaction #1 · 1 of 1.*confirm on your Trezor/);
     assert.match(await page.locator('#sign-now .wb-dev-status.confirm').textContent(),/waiting for your confirmation/,'the device status says what the device is doing');
@@ -1481,7 +1786,35 @@ if (output) fs.mkdirSync(output, {recursive:true});
     assert.match(await firstOutput.textContent(),/0\.0006 BTC · 60,000 sats/);
     assert.match(await page.locator('#sign-now .signing-now-total').textContent(),/Fee 0\.00000149 BTC · 149 sats.*Total spent 0\.001 BTC · 100,000 sats/);
     assert.equal(await page.locator('#sign-list tr.c-row.cur').count(),1,'the list marks the transaction on the device');
+    assert.equal(await page.locator('#sign-list tr.c-row.cur[aria-expanded="true"] + tr.c-detail #sign-now').isVisible(),true,'the values to compare sit in the open row of the transaction on the device');
+    assert.equal(await page.locator('#sign-now').evaluate(el=>{ const r=el.getBoundingClientRect(); return r.top>=0 && r.top<innerHeight; }),true,'the open row of the transaction on the device is in view');
+    // While the device asks, the row cannot be closed: not by a click, not by Escape.
+    await page.locator('#sign-list tr.c-row.cur td').first().click();
+    assert.equal(await page.locator('#sign-list tr.c-row.cur + tr.c-detail #sign-now').isVisible(),true,'clicking the row on the device leaves its details open');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#sign-list tr.c-row.cur + tr.c-detail #sign-now').isVisible(),true,'Escape leaves the details of the row on the device open');
     assert.match(await page.locator('#sign-list tr.c-row.cur .c-st').textContent(),/On the device/);
+    // Ticket 19: the row on the device is also the selected one; its bar stays clear of the dot.
+    const onDeviceRow=await page.locator('#sign-list tr.c-row.cur').evaluate(tr=>{
+      const td=tr.cells[0], r=td.getBoundingClientRect(), pb=getComputedStyle(td,'::before'), dot=td.querySelector('.c-st i').getBoundingClientRect();
+      const m=/(-?[\d.]+)px (-?[\d.]+)px (-?[\d.]+)px (-?[\d.]+)px inset/.exec(getComputedStyle(td).boxShadow);
+      const barRight=pb.content!=='none' && pb.position==='absolute' && parseFloat(pb.width)>0 ? r.left+parseFloat(pb.left)+parseFloat(pb.width) : m && parseFloat(m[1])>0 ? r.left+parseFloat(m[1]) : null;
+      // Where each cell's content and each header's content sit (first-box-run 19: room at both ends, columns under their headers).
+      const content=cell=>{ const g=document.createRange(); g.selectNodeContents(cell); const b=g.getBoundingClientRect(); return {left:b.left, right:b.right}; };
+      const row=tr.getBoundingClientRect(), cells=[...tr.cells].map(content), head=[...tr.closest('table').querySelectorAll('thead th')].map(content), n=cells.length-1;
+      return {selected:tr.classList.contains('sel'), barRight, dotLeft:dot.left, roomLeft:cells[0].left-row.left, roomRight:row.right-cells[n].right,
+        offHeader:Math.max(...cells.slice(0,n).map((c,i)=>Math.abs(c.left-head[i].left)), Math.abs(cells[n].right-head[n].right))};
+    });
+    assert.equal(onDeviceRow.selected,true,'the row on the device is the selected row');
+    assert.notEqual(onDeviceRow.barRight,null,'the row on the device draws its bar');
+    assert.ok(onDeviceRow.dotLeft-onDeviceRow.barRight>=8,`the bar of the row on the device ends ${onDeviceRow.dotLeft-onDeviceRow.barRight} px from its status dot, under 8 px`);
+    assert.ok(onDeviceRow.roomLeft>=10 && onDeviceRow.roomRight>=10,`the row on the device keeps 10 px of room at both ends (left ${onDeviceRow.roomLeft}, right ${onDeviceRow.roomRight})`);
+    assert.ok(onDeviceRow.offHeader<=0.5,`the columns of the row on the device sit under their headers (furthest off: ${onDeviceRow.offHeader} px)`);
+    // Follow-ups 02: "handed to the device" is the widest Signed value; the table still fits a 1024 px window.
+    const signView=page.viewportSize(); await page.setViewportSize({width:1024,height:1000});
+    const narrowQueue=await page.locator('#sign-list .c-table-wrap').evaluate(w=>{ const cells=w.querySelector('tr.c-row.cur').cells; return {table:w.scrollWidth, box:w.clientWidth, amountEnds:cells[cells.length-1].getBoundingClientRect().right-w.getBoundingClientRect().left}; });
+    assert.ok(narrowQueue.table<=narrowQueue.box && narrowQueue.amountEnds<=narrowQueue.box+0.5,`with a row on the device the queue table is ${narrowQueue.table} px wide in a ${narrowQueue.box} px box at 1024 px, Amount ends at ${narrowQueue.amountEnds}`);
+    await page.setViewportSize(signView);
     assert.match(await page.locator('#sign-facts').textContent(),/1 on the device now/);
     assert.match(await page.locator('#usb-next-line').textContent(),/Signing on Trezor · 1 of 1/);
     assert.equal(await page.locator('#sign-stop').isVisible(),true,'a running batch can be stopped after the current transaction');
@@ -1490,16 +1823,18 @@ if (output) fs.mkdirSync(output, {recursive:true});
     await page.locator('#sign-copy-all').click();
     const copiedAll=await page.evaluate(()=>window.copiedFixture);
     assert.ok(copiedAll.includes('transaction #1') && copiedAll.includes('7'.repeat(64)+':1') && copiedAll.includes(signOut1) && copiedAll.includes(signOut2) && copiedAll.includes('Fee: 0.00000149 BTC · 149 sats'),'the whole transaction copies as text');
-    await page.evaluate(()=>window.__rejectSign()); await signing;
+    await page.evaluate(()=>window.__rejectSign());
     await page.waitForSelector('#sign-now [data-signing-state="failed"]');
+    await page.getByText('Trezor batch: 0 signed & held, 1 failed',{exact:true}).first().waitFor();
     assert.match(await page.locator('#sign-now').textContent(),/not signed[\s\S]*rejected on the device/);
     assert.equal(posts(),postsBefore,'a rejected signature submits nothing (only the error message is reported to the log)');
     assert.equal(await page.locator('#sign-stop').isVisible(),false,'the stop control leaves with the batch');
     assert.equal(await page.locator('#sign-list tr.c-row.cur').count(),0,'nothing is on the device any more');
     await screenshot('signing-now');
-    await page.evaluate(()=>{ window.hwTrezor=window.__realHwTrezor; if(!window.__hadUsb) delete navigator.usb; chooseSigningMethod('external'); clearPlanViews(); });
+    await page.locator('#sign-tab-ext').click();
+    await page.evaluate(()=>{ if(!window.__hadUsb) delete navigator.usb; clearPlanViews(); });
     assert.equal(await page.locator('#sign-now').isVisible(),false,'the panel does not outlive its plan view');
-    awaitingItems=[];
+    awaitingItems=[]; txRows=null;
     // The batch's own refreshes (signing list, prepared PSBTs, wizard status, connection
     // probe) are still landing; the Start-card checks below assume they have, and a green
     // connection.
@@ -1517,44 +1852,47 @@ if (output) fs.mkdirSync(output, {recursive:true});
     awaitingItems=[{id:1,psbt:'cHNidP8BAA-test-fixture',signing:'device',signatures:null},{id:2,psbt:msUnsigned,signing:'coordinator',signatures:{have:0,need:2}}];
     await page.locator('#nav button.nv[data-s="wizard"][data-step="2"]').click();
     await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
-    await page.waitForSelector('#batch-psbts .psbt-row[data-psbt-tx="2"] .sig-badge');
+    await page.waitForSelector('#sign-list tr.c-row[data-tx="2"] td:first-child .sig-badge');
     assert.match(await page.locator('#sign-list tr.c-row[data-tx="2"]').textContent(),/0 of 2 signatures.*in Sparrow/);
     assert.doesNotMatch(await page.locator('#sign-list tr.c-row[data-tx="1"]').textContent(),/signatures/,'a single-sig row has no k-of-n count');
     assert.match(await page.locator('#sign-facts').textContent(),/1 multisig needs Sparrow/);
     assert.equal(await page.locator('#external-title').textContent(),'Sign in Sparrow · external signer');
     assert.equal(await page.locator('#sign-tab-ext').getAttribute('aria-selected'),'true','External tab auto-selected when WebUSB unavailable / multisig waits');
-    assert.equal(await page.locator('#batch-psbts .psbt-row[data-psbt-tx="2"] .sig-badge').textContent(),'0 of 2 signatures');
-    assert.equal(await page.locator('#batch-psbts .psbt-row[data-psbt-tx="1"] .sig-badge').count(),0);
+    assert.equal(await page.locator('#sign-list tr.c-row[data-tx="2"] td:first-child .sig-badge').textContent(),'0 of 2 signatures');
+    assert.equal(await page.locator('#sign-list tr.c-row[data-tx="1"] .sig-badge').count(),0);
+    assert.equal(await page.locator('#sign-panel-ext .sig-badge').count(),0,'no signature count in the External tab');
     // Sign all on Trezor hands the device tx 1 only and says what is left for Sparrow.
-    await page.evaluate(()=>{
-      window.__realHwTrezor=hwTrezor; window.__handed=[];
-      window.hwTrezor=async()=>({sign_psbt:psbt=>{window.__handed.push(psbt); return Promise.reject(new Error('ActionCancelled'));}});
-      window.__hadUsb='usb' in navigator; if(!window.__hadUsb) Object.defineProperty(navigator,'usb',{configurable:true,value:{}});
-      chooseSigningMethod('device');
-    });
+    await page.evaluate(()=>{ window.__handed=[]; if(!window.__hadUsb) Object.defineProperty(navigator,'usb',{configurable:true,value:{}}); });
+    await signOnTrezor();
     assert.equal(await page.locator('#sign-tab-usb').getAttribute('aria-selected'),'true');
     assert.match(await page.locator('#usb-next-line').textContent(),/1 of 1 for this device.*1 multisig in External/);
-    await page.evaluate(()=>signAllHw(document.getElementById('sign-all-hw')));
+    await page.locator('#sign-all-hw').click();
+    await page.waitForSelector('#sign-now [data-signing-state="confirm"]');
+    await page.evaluate(()=>window.__rejectSign());
+    await page.waitForFunction(()=>/1 multisig transaction left for Sparrow/.test(document.getElementById('batch-msg').textContent));
     assert.deepEqual(await page.evaluate(()=>window.__handed),['cHNidP8BAA-test-fixture'],'the multisig PSBT never reaches the device');
-    assert.match(await page.locator('#batch-msg').textContent(),/1 multisig transaction left for Sparrow/);
     // Only multisig left: no device button, Continue to start stays ghost, and clicking row 2 switches to External with zero duplication.
     txRows[0]={...txRows[0],state:'signed',updated_at:1800000700}; awaitingItems=[{id:2,psbt:msUnsigned,signing:'coordinator',signatures:{have:0,need:2}}];
     await page.locator('#nav button.nv[data-s="wizard"][data-step="2"]').click();
     await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
-    await page.waitForFunction(()=>/Signed, held/.test(document.querySelector('#sign-list tr.c-row[data-tx="1"]')?.textContent||'') && document.querySelectorAll('#batch-psbts .psbt-row').length===1);
+    await page.waitForFunction(()=>/Signed, held/.test(document.querySelector('#sign-list tr.c-row[data-tx="1"]')?.textContent||'') && document.querySelector('#psbt-zip span').textContent==='Download transaction #2 (.psbt)');
+    // The batch's own late refresh can draw that row and that label before this visit to Sign
+    // has loaded; only the visit's load moves the dock off the USB tab the batch left open.
+    await page.waitForSelector('#sign-tab-ext[aria-selected="true"]');
     assert.equal(await page.locator('#sign-all-hw').isVisible(),false,'nothing for the Trezor: no device button');
     assert.equal(await page.locator('#wz-next').evaluate(el=>el.classList.contains('ghost')),true,'Continue to start stays ghost while multisig tx still waits');
     assert.equal(await page.locator('#sign-tab-ext').getAttribute('aria-selected'),'true','only multisig left auto-selects External tab');
-    await page.evaluate(()=>signAllHw(document.getElementById('sign-all-hw')));
-    assert.match(await page.locator('#batch-msg').textContent(),/nothing for the Trezor — the 1 prepared transaction spends a multisig coin/);
-    assert.equal((await page.evaluate(()=>window.__handed)).length,1,'the device was not asked again');
-    await page.evaluate(()=>{ window.hwTrezor=window.__realHwTrezor; if(!window.__hadUsb) delete navigator.usb; });
-    // Single-tx multisig in External dock: binary .psbt download, zero duplication (exactly 1 PSBT card for tx 2).
-    await page.locator('#sign-list tr.c-row[data-tx="2"]').click();
-    assert.equal(await page.locator('#batch-psbts .psbt-row').count(),1,'zero duplicate multisig panels — one PSBT row in External dock');
+    await page.evaluate(()=>{ if(!window.__hadUsb) delete navigator.usb; });
+    mockHwJs=null;
+    // Single-tx multisig: its count, next step, Copy and binary .psbt download are in its open row.
+    if(await page.locator('#sign-list tr.c-row[data-tx="2"]').getAttribute('aria-expanded')!=='true') await page.locator('#sign-list tr.c-row[data-tx="2"]').click();
+    const msDetails='#sign-list tr.c-row[data-tx="2"] + tr.c-detail';
+    assert.equal(await page.locator(`${msDetails} .sign-sel-ms .sig-badge`).textContent(),'0 of 2 signatures');
+    assert.match(await page.locator(`${msDetails} .sign-sel-ms .ms-next`).textContent(),/Sign it in Sparrow — one cosigner or all 2/);
+    if(!await page.locator('#batch-signed').isVisible()) await page.locator('#ext-paste-toggle').click();
     assert.equal(await page.locator('#ext-submit-btn').textContent(),'Add the signatures');
-    const [dl1]=await Promise.all([page.waitForEvent('download'),page.locator('#batch-psbts [data-psbt-download="2"]').click()]);
-    assert.equal(dl1.suggestedFilename(),'longship-tx-2.psbt');
+    const [dl1]=await Promise.all([page.waitForEvent('download'),page.locator(`${msDetails} [data-psbt-download="2"]`).click()]);
+    assert.equal(dl1.suggestedFilename(),'longship-tx-02.psbt');
     assert.equal(fs.readFileSync(await dl1.path()).toString('base64'),msUnsigned,'the file is the PSBT itself, binary');
     // First paste: 1-of-2 partial signature merged & kept, merged PSBT offered for cosigner 2.
     msBatch=true;
@@ -1562,19 +1900,21 @@ if (output) fs.mkdirSync(output, {recursive:true});
     await page.locator('#ext-submit-btn').click();
     await page.waitForFunction(()=>/partly signed/.test(document.getElementById('batch-msg').textContent));
     assert.equal(await page.locator('#batch-msg').textContent(),'0 signed & held, 1 partly signed (multisig)');
-    assert.match(await page.locator('#batch-results').textContent(),/tx #2 — 1 of 2 signatures merged and kept · Sign with your second cosigner in Sparrow, then paste again/);
+    assert.match(await page.locator('#batch-results').textContent(),/tx #2 — 1 of 2 signatures merged and kept · Sign with your second cosigner in Sparrow, then drop the signed \.psbt file in the External tab, or paste the result there\./);
     assert.equal(await page.locator('#batch-signed').inputValue(),'','the merged line leaves the paste box');
-    await page.waitForFunction(p=>document.getElementById('bp-2')?.value===p, msMerged);
+    // The merged PSBT is what Copy now gives, for the second cosigner.
+    await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.copiedFixture=text;}}}));
+    await page.locator(`${msDetails} [data-psbt-copy="2"]`).click();
+    await page.waitForFunction(p=>window.copiedFixture===p, msMerged);
     assert.match(await page.locator('#sign-list tr.c-row[data-tx="2"]').textContent(),/Partly signed.*1 of 2 signatures/);
     assert.equal(await page.locator('#wz-next').evaluate(el=>el.classList.contains('ghost')),true,'Continue to start stays ghost while multisig is only 1 of 2');
-    const [dl2]=await Promise.all([page.waitForEvent('download'),page.locator('#batch-psbts [data-psbt-download="2"]').click()]);
-    assert.equal(dl2.suggestedFilename(),'longship-tx-2-1of2.psbt');
+    const [dl2]=await Promise.all([page.waitForEvent('download'),page.locator(`${msDetails} [data-psbt-download="2"]`).click()]);
+    assert.equal(dl2.suggestedFilename(),'longship-tx-02-1of2.psbt');
+    assert.equal(fs.readFileSync(await dl2.path()).toString('base64'),msMerged,'the file is the merged PSBT');
     await noOverflow();
     await screenshot('signing-multisig');
-    // Second signature from binary .psbt file via dropzone file picker: complete, held.
-    await page.locator('#batch-file').setInputFiles({name:'longship-tx-2-1of2-signed.psbt',mimeType:'application/octet-stream',buffer:Buffer.from(msFinal,'base64')});
-    await page.waitForFunction(p=>document.getElementById('batch-signed').value===p, msFinal);
-    await page.locator('#ext-submit-btn').click();
+    // Second signature from a binary .psbt file through the file picker: held at once, no button.
+    await page.locator('#batch-file').setInputFiles({name:'longship-tx-02-1of2-signed.psbt',mimeType:'application/octet-stream',buffer:Buffer.from(msFinal,'base64')});
     await page.waitForFunction(()=>/Signed, held/.test(document.querySelector('#sign-list tr.c-row[data-tx="2"]')?.textContent||''));
     assert.deepEqual(msSubmits,[msPartial,msFinal],'each signature is sent as it is');
     assert.equal(await page.locator('#wz-next').evaluate(el=>!el.classList.contains('ghost')),true,'Continue to start becomes sole solid primary once every tx is signed');
@@ -2376,6 +2716,51 @@ if (output) fs.mkdirSync(output, {recursive:true});
     chainStatusOverride=null;
     await page.locator('#connect-retest').click();
     await page.waitForFunction(()=>document.getElementById('tor-badge')?.classList.contains('ok'));
+    // first-box-run follow-ups 08: the box's node has a new port and the vault keeps the old one. The
+    // Connection page says so and offers the new address; nothing changes without the press.
+    {
+      const prior={savedConnection,connectionOK};
+      const offer=page.locator('#conn-offered'), use=page.getByRole('button',{name:'Use the new address',exact:true});
+      const test=async state=>{ await page.locator('#connect-retest').click(); await page.waitForSelector(`#connect-apply[data-state="${state}"]`,{timeout:5000}); };
+      const wholeTests=()=>requests.filter(r=>r.path==='/api/chain/status' && r.pool==='true').length;
+      const pool=['tcp://'+'c'.repeat(56)+'.onion:50001'];
+      assert.equal(await offer.isVisible(),false,'no line without an offer');
+      // The old port is dead; sends go through the Tor pool.
+      savedConnection={electrum_url:'tcp://10.0.3.1:50001',local:true,tor_enabled:false,broadcast_electrum_urls:pool};
+      boxNodeAt='tcp://10.0.3.1:50011'; connectionOK=false;
+      const posts=nodePosts.length;
+      await test('bad');
+      assert.equal(await offer.locator('p').innerText(),'This box now offers its node at tcp://10.0.3.1:50011. This vault still reads from tcp://10.0.3.1:50001.');
+      assert.equal(await page.locator('#wz-node-url').inputValue(),'tcp://10.0.3.1:50001','the vault keeps its address');
+      assert.equal(nodePosts.length,posts,'nothing is saved before the press');
+      connectionOK=true;
+      const tests=wholeTests();
+      await use.click();
+      await page.waitForSelector('#connect-apply[data-state="ok"]',{timeout:5000});
+      assert.deepEqual(nodePosts.slice(posts),[{electrum_url:'tcp://10.0.3.1:50011',local:true}],'one save: the address and its local flag');
+      assert.equal(wholeTests(),tests+1,'the new address is tested');
+      assert.equal(await offer.isVisible(),false,'the line is gone');
+      assert.equal(await page.locator('#wz-node-url').inputValue(),'tcp://10.0.3.1:50011');
+      assert.match(await page.locator('#connect-status-detail').textContent(),/^Reads: your own node · Sends: pool of 1 Tor server, /,'sends still go through the pool');
+      // Sends through the own node, declared private: the line says the tick is cleared. The old
+      // address still answers here, as another server on the box would.
+      savedConnection={electrum_url:'tcp://10.0.3.1:50001',local:true,tor_enabled:false,broadcast_electrum_urls:[],node_private_broadcast:true};
+      await test('ok');
+      assert.equal(await offer.locator('p').innerText(),'This box now offers its node at tcp://10.0.3.1:50011. This vault still reads from tcp://10.0.3.1:50001. Using it clears the private broadcast tick: tick it again if it still holds.');
+      // A draft has one action, Save & test; discarding it brings the offer back.
+      await page.locator('#wz-node-url').fill('tcp://10.0.3.1:50002');
+      assert.equal(await offer.isVisible(),false,'no offer beside unsaved changes');
+      await page.locator('#connect-discard').click();
+      assert.equal(await offer.isVisible(),true);
+      await use.click();
+      await page.waitForFunction(()=>document.getElementById('wz-node-url').value==='tcp://10.0.3.1:50011' && document.getElementById('connect-apply').dataset.state==='ok',null,{timeout:5000});
+      assert.deepEqual(nodePosts.slice(posts+1),[{electrum_url:'tcp://10.0.3.1:50011',local:true}]);
+      assert.equal(await page.getByRole('radio',{name:'My own node',exact:true}).isChecked(),true,'the send route is kept');
+      assert.equal(await page.locator('#wz-pb').isChecked(),false,'the declaration was about the old address');
+      assert.equal(await offer.isVisible(),false);
+      ({savedConnection,connectionOK}=prior); boxNodeAt=null;
+      await test('ok');
+    }
     await page.locator('#nav button.nv[data-s="wizard"][data-step="4"]').click();
     await page.setViewportSize(headerViewport);
     setupFailure=true; await page.evaluate(()=>refreshWiz8());
@@ -2534,49 +2919,169 @@ if (output) fs.mkdirSync(output, {recursive:true});
       await page.locator('#create-pass2').fill('smoke-onboarding-pass-123!');
       await page.locator('#create-vault-btn').click();
     };
-    // 1. Fresh Mainnet vault (StartOS auto-verified glance-and-click Step 1 -> Step 2 Explorer & Dollar values -> Save & continue to Wallets).
+    // 1. Fresh Mainnet vault on StartOS (first-box-run 08): step 1 is unfolded, shows the node that
+    //    answered as one row, and asks how to send. Nothing is chosen and nothing is saved before the press.
     onboardingCompleted=false;
     walletRecords=[]; coins=[]; plan=null; explorerBase=null; priceMode='off'; priceSource='kraken';
     connectionOK=true;
-    savedConnection={electrum_url:'tcp://10.0.3.1:50001',local:true,tor_enabled:false,broadcast_electrum_urls:listedOnions};
-    chainStatusOverride={electrum_local:true,transport:'local node',transport_verified:true,proof:{state:'green',detail:'exit 185.220.101.5'},broadcast:{split:true,pool:listedOnions,transport_label:'tor (verified)',electrum:{ok:true,detail:'2 of 2 responding'}}};
+    savedConnection={electrum_url:'tcp://10.0.3.1:50001',local:true,tor_enabled:false,broadcast_electrum_urls:[]};
+    chainStatusOverride={startos:true,electrum:{ok:true,server_version:'electrs/0.12.1',detail:'electrs/0.12.1 responding · tip 927114 · network check ok'}};
     const obPostsBefore1=onboardingPosts.length, expPostsBefore1=explorerPosts.length, pricePostsBefore1=pricePosts.length;
+    const sendRadio=name=>page.getByRole('radio',{name,exact:true});
     await createFreshVaultViaUi('fresh-mainnet-startos','bitcoin');
     await page.waitForSelector('#s-onboarding:not(.hidden)',{timeout:5000});
-    await page.waitForFunction(()=>document.getElementById('connect-apply')?.getAttribute('data-state')==='ok',{timeout:5000});
+    await page.waitForSelector('#conn-read-found .nd-row',{timeout:5000});
     assert.equal(await page.locator('#nav').isVisible(),true,'onboarding keeps left sidebar visible');
     assert.equal(await page.locator('#nav button.nv[data-step="1"]').isDisabled(),true,'move steps stay gated during onboarding');
     assert.equal(await page.locator('#page-title').textContent(),'Set up this vault');
     assert.equal(await page.locator('#ob-step-ind-2').isVisible(),true,'Mainnet shows 2-step indicator');
-    assert.equal(await page.locator('#connect-head-startos').isVisible(),true,'StartOS badge visible on verified summary');
-    assert.equal(await page.locator('#conn-editor').isVisible(),false,'auto-verified defaults collapse editor');
-    assert.equal(await page.locator('#connect-edit-toggle').isVisible(),true,'Edit connection toggle available');
-    assert.equal(await page.locator('#conn-detect').isVisible(),false,'readout hidden while collapsed and idle');
-    assert.equal(await page.locator('#connect-head-actions #conn-detect-btn').isVisible(),true,'quiet Detect my node trigger in verified strip');
+    assert.equal(await page.locator('#conn-read-found .nd-name').textContent(),'StartOS','the found row names the box');
+    assert.equal(await page.locator('#conn-read-found .nd-url').textContent(),'tcp://10.0.3.1:50001');
+    assert.equal(await page.locator('#conn-read-found .nd-note').textContent(),'electrs/0.12.1');
+    assert.equal(await page.locator('#conn-read-found .nd-tag').textContent(),'your node · in use');
+    assert.equal(await page.getByRole('button',{name:'Edit connection'}).count(),0,'step 1 has no fold');
+    assert.notEqual(await page.locator('#connect-status-title').textContent(),'Connection works','nothing claims to work before the user has chosen');
+    assert.equal(await sendRadio('Public Tor servers').isVisible(),true);
+    assert.equal(await sendRadio('My own node').isVisible(),true);
+    assert.equal(await sendRadio('Public Tor servers').isChecked(),false,'no send route is chosen for the user');
+    assert.equal(await sendRadio('My own node').isChecked(),false,'the wrapper default is not a choice');
+    assert.equal(await page.locator('#ob-next-btn').textContent(),'Save & test →');
+    assert.equal(await page.locator('#ob-next-btn').isDisabled(),true,'the button waits for a send route');
+    assert.equal(await page.locator('#ob-step-1-hint').textContent(),'Pick how to send first.');
+    assert.equal(await page.locator('#ob-step-btn-2').isDisabled(),true,'step 2 stays shut until a route is saved and tested');
+    assert.equal(await page.locator('#wz-node-url').isVisible(),false,'the read controls stay folded behind the found row');
+    const pbTick=page.getByRole('checkbox',{name:'My node sends privately (Bitcoin Core private broadcast)',exact:true});
+    assert.equal(await pbTick.isVisible(),true,'the private-broadcast tick sits inside My own node');
+    assert.equal(await pbTick.isDisabled(),true,'the tick waits for its box to be picked');
+    const nodePostsBefore1=nodePosts.length;
+    const nextIs=label=>page.waitForFunction(l=>{const b=document.getElementById('ob-next-btn'); return b.textContent===l && !b.disabled;},label,{timeout:5000});
+    // Public Tor servers, with Tor not answering on StartOS: the test fails on the Tor route, in words.
+    // On a new vault the bundled servers are the draft before anything is picked.
+    await page.waitForFunction(()=>document.getElementById('pool-selection-count').textContent==='2 servers chosen',null,{timeout:5000});
+    assert.equal(await page.locator('#ob-next-btn').isDisabled(),true,'loading the bundled list is not a choice');
+    await sendRadio('Public Tor servers').check();
+    assert.equal(await page.locator('#ob-step-1-hint').textContent(),'Nothing is saved until you press the button.');
+    assert.equal(nodePosts.length,nodePostsBefore1,'picking a route saves nothing');
+    chainStatusOverride={startos:true,electrum:{ok:true,server_version:'electrs/0.12.1',detail:'electrs/0.12.1 responding · tip 927114 · network check ok'},transport_verified:false,proof:{state:'red',detail:'SOCKS proxy 10.0.3.1:9050 refused'}};
+    await page.locator('#ob-next-btn').click();
+    await page.waitForFunction(()=>document.getElementById('connect-apply')?.getAttribute('data-state')==='bad',null,{timeout:5000});
+    assert.deepEqual(nodePosts.slice(nodePostsBefore1),[{electrum_url:'tcp://10.0.3.1:50001',tor_enabled:false,clearnet_ack:false,local:true,
+      broadcast_electrum_urls:['tcp://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:50001','tcp://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion:50001'],node_private_broadcast:false}],'Public Tor servers posts the pool');
+    assert.match(await page.locator('#connect-status-detail').textContent(),/Tor is not answering\. On StartOS, install and start the Tor service\./);
+    assert.equal(await page.locator('#ob-next-btn').textContent(),'Save & test →','a failed test is not the way on');
+    // first-box-run follow-ups 06: a refresh in setup keeps the saved route's box, from the
+    // start: the test that runs again can take two minutes and does not have to answer first.
+    const refreshMidTest=async()=>{
+      holdStatus='every';
+      await page.reload({waitUntil:'domcontentloaded'});
+      await page.waitForSelector('#s-onboarding:not(.hidden) #connect-apply[data-state="testing"]',{timeout:5000});
+    };
+    await refreshMidTest();
+    assert.equal(await sendRadio('Public Tor servers').isChecked(),true,'the saved route is selected after a refresh');
+    assert.equal(await page.locator('#pool-selection-count').textContent(),'2 servers chosen');
+    assert.equal(await page.locator('#pool-selection-hint').textContent(),'Saved — your sends rotate through these.');
+    assert.equal(await page.locator('#ob-step-1-hint').textContent(),'Testing the connection…','setup does not ask for a route again');
+    holdStatus=false; releaseStatus();
+    await page.waitForSelector('#connect-apply[data-state="bad"]',{timeout:5000});
+    assert.equal(await sendRadio('Public Tor servers').isChecked(),true,'and after the test');
+    assert.equal(nodePosts.length,nodePostsBefore1+1,'a refresh saves nothing');
+    // My own node with the tick: the declaration goes with the save.
+    chainStatusOverride={startos:true,electrum:{ok:true,server_version:'electrs/0.12.1',detail:'electrs/0.12.1 responding · tip 927114 · network check ok'}};
+    await sendRadio('My own node').check();
+    assert.equal(await pbTick.isDisabled(),false);
+    await pbTick.check();
+    // first-box-run 09: in vault setup too, each check is shown as the test runs. The status
+    // request is held; the read line ticks from a progress answer.
+    const obRow=name=>page.locator(`#s-onboarding #conn-checks li[data-check="${name}"]`);
+    // The button is right-aligned and its label changes, so its right edge is what must stay put.
+    const nextRight=()=>page.locator('#ob-next-btn').evaluate(el=>el.getBoundingClientRect().right);
+    const nextRightBefore=await nextRight();
+    holdStatus=true; progressAnswer={running:true,read:'pending',tor:'not_needed',servers:[]};
+    await page.locator('#ob-next-btn').click();
+    await page.waitForSelector('#s-onboarding #conn-checks li[data-check="read"][data-state="now"]',{timeout:5000});
+    assert.equal(await page.locator('#connect-status-title').textContent(),'Testing the connection…');
+    assert.equal(await obRow('read').locator('.ls-wait').count(),1,'the check in flight carries the wait mark');
+    assert.equal(await page.locator('#conn-read-found .ls-wait').count(),0,'the read side does not wait a second time');
+    progressAnswer={...progressAnswer,read:{ok:true,detail:'electrs/0.12.1 responding · tip 927114 · network check ok',ms:212}};
+    await page.waitForSelector('#s-onboarding #conn-checks li[data-check="read"][data-state="done"]',{timeout:5000});
+    assert.equal(await obRow('read').locator('.hw-step-tail').textContent(),'electrs/0.12.1 · 0.2 s');
+    assert.equal(await obRow('read').locator('.hw-step-words').textContent(),'tcp://10.0.3.1:50001 · your own node');
+    assert.equal(await obRow('send').locator('.hw-step-label').textContent(),'Sends go through your own node');
+    assert.equal(await obRow('send').locator('.hw-step-tail').textContent(),'private broadcast (declared)');
+    assert.equal(await obRow('tor').count(),0,'no Tor route line when the test needs no Tor');
+    assert.equal(await page.locator('#connect-apply').getAttribute('data-state'),'testing','the status request is still open');
+    assert.equal(await nextRight(),nextRightBefore,'the button did not move sideways while the list grew');
+    holdStatus=false; progressAnswer=null; releaseStatus();
+    await nextIs('Continue →');
+    assert.equal(await nextRight(),nextRightBefore,'nor when the test ended');
+    assert.deepEqual(nodePosts.slice(nodePostsBefore1+1),[{electrum_url:'tcp://10.0.3.1:50001',tor_enabled:false,clearnet_ack:false,local:true,broadcast_electrum_urls:[],node_private_broadcast:true}],'My own node with the tick posts the declaration');
+    assert.equal(await sendRadio('My own node').isChecked(),true,'the saved route stays selected after the test');
+    assert.equal(await page.locator('#connect-status-title').textContent(),'Connection works');
+    // first-box-run 09: sends through the own node have no server lines; one line names the route.
+    assert.match(await page.locator('#connect-status-detail').textContent(),/^Reads: your own node · Sends: through your node, private broadcast \(declared\) · tested \d/);
+    assert.equal(await page.locator('#conn-checks li[data-check="read"]').isVisible(),false,'folded after a pass, in vault setup too');
+    await page.getByText('Show each check',{exact:true}).click();
+    assert.deepEqual(await page.locator('#conn-checks-list > li').evaluateAll(els=>els.map(el=>[...el.children].map(c=>c.textContent).filter(Boolean).join(' | '))),[
+      '✓ | Read server | electrs/0.12.1 · 0.2 s | tcp://10.0.3.1:50001 · your own node',
+      '· | Sends go through your own node | private broadcast (declared)']);
+    assert.equal(await page.locator('#conn-checks .ct-srv').count(),0,'no server lines');
+    // The other box, with its tick: the refresh keeps both, and the connection that passes is the way on.
+    await refreshMidTest();
+    assert.equal(await sendRadio('My own node').isChecked(),true,'the saved route is selected after a refresh');
+    assert.equal(await pbTick.isChecked(),true,'with the saved declaration');
+    holdStatus=false; releaseStatus();
+    await nextIs('Continue →');
+    assert.equal(await sendRadio('My own node').isChecked(),true);
+    assert.equal(await pbTick.isChecked(),true);
+    // When the read before the test fails, the test's own answer selects the box.
+    quickStatusFails=true;
+    await page.reload({waitUntil:'domcontentloaded'});
+    await page.waitForSelector('#s-onboarding:not(.hidden)',{timeout:5000});
+    await nextIs('Continue →');
+    assert.equal(await sendRadio('My own node').isChecked(),true,'the test answer selects the saved route');
+    assert.equal(await pbTick.isChecked(),true);
+    quickStatusFails=false;
+    assert.equal(nodePosts.length,nodePostsBefore1+2,'a refresh saves nothing');
+    // "Use a different server" opens the read controls in place of the row.
+    await page.getByRole('button',{name:'Use a different server',exact:true}).click();
+    assert.equal(await page.locator('#wz-node-url').isVisible(),true,'the read controls open');
+    assert.equal(await page.locator('#conn-read-found').isVisible(),false);
+    assert.equal(await page.locator('#wz-node-url').inputValue(),'tcp://10.0.3.1:50001');
+    // first-box-run 10: on StartOS the readout names the node and the box's Mempool, by the
+    // address a browser opens, and has no "no answer" line.
+    assert.equal(await page.locator('#conn-detect .nd-say').textContent(),'Running your own node? Longship can check this StartOS box for your node and Mempool. Private addresses only, and no wallet data is sent.');
     await page.locator('#conn-detect-btn').click();
     await page.waitForSelector('#conn-detect[data-state="done"] .nd-row[data-detect-kind="explorer"]',{timeout:5000});
-    assert.equal(await page.locator('#conn-detect').isVisible(),true,'readout opens under strip on click');
-    assert.equal(await page.locator('#connect-head-actions #conn-detect-btn').count(),0,'strip trigger hidden once readout opens');
+    assert.deepEqual(await page.locator('#conn-detect .nd-row').evaluateAll(els=>els.map(el=>['.nd-name','.nd-url','.nd-note'].map(q=>el.querySelector(q).textContent.trim()))),
+      [['StartOS','tcp://10.0.3.1:50001','electrs/0.12.1'],['StartOS mempool','https://recent-cleat.local:49720/','block 927,114']]);
+    assert.doesNotMatch(await page.locator('#conn-detect').textContent(),/no answer|did not answer/);
     await page.locator('#ob-next-btn').click();
     await page.waitForSelector('#ob-step-2:not(.hidden)',{timeout:5000});
     assert.equal(await page.locator('#ob-explorer-card').isVisible(),true);
     assert.equal(await page.locator('#ob-price-card').isVisible(),true);
-    assert.match(await page.locator('#ob-explorer-startos-note').textContent(),/10\.0\.3\.1/);
-    await page.locator('#ob-mempool-chips [data-ob-fill-explorer]').first().click();
-    assert.equal(await page.locator('#ob-explorer-base').inputValue(),'http://umbrel.local:3006');
+    assert.equal(await page.locator('#ob-explorer-startos-note').isVisible(),true);
+    assert.equal((await page.locator('#ob-explorer-startos-note').textContent()).trim(),'StartOS note: links open in your browser, so they need an address it can reach: the .local or .onion address StartOS gives Mempool, or its LAN IP.');
+    // Step 2 offers the found Mempool pre-filled: links by the browser address, dollar values
+    // by name. Nothing is saved before the click.
+    assert.equal(await page.locator('#ob-explorer-base').inputValue(),'https://recent-cleat.local:49720/');
+    assert.equal(await page.locator('input[name="ob-price-mode"][value="mempool"]').isChecked(),true);
+    assert.equal(await page.locator('#ob-price-custom').inputValue(),'startos-mempool');
+    assert.equal(explorerPosts.length,expPostsBefore1,'nothing saved before Save & continue');
+    assert.equal(pricePosts.length,pricePostsBefore1,'nothing saved before Save & continue');
     await page.locator('input[name="ob-price-mode"][value="manual"]').check();
     await page.locator('#ob-price-manual').fill('95000');
     await page.locator('input[name="ob-price-mode"][value="fetch"]').check();
     await page.locator('#ob-price-source').selectOption('coinbase');
     await page.locator('input[name="ob-price-mode"][value="mempool"]').check();
-    assert.equal(await page.locator('#ob-price-custom').inputValue(),'http://umbrel.local:3006');
+    assert.equal(await page.locator('#ob-price-custom').inputValue(),'startos-mempool');
     await page.locator('#ob-finish-btn').click();
     await page.waitForSelector('#s-wizard:not(.hidden)',{timeout:5000});
     assert.equal(await page.locator('#wz-step-1').isVisible(),true,'onboarding save transitions to pure Wallets');
     assert.equal(onboardingPosts.length,obPostsBefore1+1,'POST /api/settings/onboarding called');
     assert.equal(explorerPosts.length,expPostsBefore1+1,'POST /api/settings/explorer called');
     assert.equal(pricePosts.length,pricePostsBefore1+1,'POST /api/settings/price called');
-    assert.equal(pricePosts[pricePosts.length-1].source,'http://umbrel.local:3006');
+    assert.deepEqual(explorerPosts[explorerPosts.length-1],{explorer_base:'https://recent-cleat.local:49720/'},'links use the address a browser opens');
+    assert.deepEqual(pricePosts[pricePosts.length-1],{mode:'fetch',source:'startos-mempool'},'dollar values use the named source, never the bridge address');
     await noOverflow();
 
     // 2. Fresh Mainnet vault (failing/custom inline form + refresh mid-onboarding + Detect my node + Save & test -> Step 2 Skip for now).
@@ -2588,21 +3093,29 @@ if (output) fs.mkdirSync(output, {recursive:true});
     await createFreshVaultViaUi('fresh-mainnet-custom','bitcoin');
     await page.waitForSelector('#s-onboarding:not(.hidden)',{timeout:5000});
     await page.waitForFunction(()=>document.getElementById('connect-apply')?.getAttribute('data-state')==='bad',{timeout:5000});
-    assert.equal(await page.locator('#conn-editor').isVisible(),true,'failing connection expands readout & form inline');
-    assert.equal(await page.locator('#conn-detect').isVisible(),true,'failing connection shows readout above form');
-    assert.equal(await page.locator('#ob-next-btn').isDisabled(),true,'Continue disabled while failing');
+    assert.equal(await page.locator('#wz-node-url').isVisible(),true,'a failing saved server shows the read controls, open');
+    assert.equal(await page.locator('#connect-status-title').textContent(),'Connection is not working');
+    assert.equal(await page.locator('#conn-detect').isVisible(),true,'failing connection shows the detect readout');
+    assert.equal(await page.locator('#ob-next-btn').isDisabled(),true,'the button waits for a send route');
     // Refresh mid-onboarding returns cleanly to onboarding.
     await page.reload({waitUntil:'domcontentloaded'});
     await page.waitForSelector('#s-onboarding:not(.hidden)',{timeout:5000});
     await page.waitForFunction(()=>document.getElementById('connect-apply')?.getAttribute('data-state')==='bad',{timeout:5000});
+    assert.equal(await page.locator('input[name="wz-send"]:checked').count(),0,'a vault with nothing saved has no route selected, also after a refresh');
     await page.locator('#conn-detect-btn').click();
     await page.waitForSelector('#conn-detect[data-state="done"] [data-detect-apply="electrum"]',{timeout:5000});
-    // Saved Send is "Same server" here (broadcast_electrum_urls: []), so Use for reads fills the draft for Save & test.
+    // In vault setup Use for reads only fills the draft: the step's one button saves.
+    const nodePostsBefore2=nodePosts.length;
     await page.locator('#conn-detect [data-detect-apply="electrum"]').first().click();
     await page.waitForFunction(() => document.getElementById('connect-apply')?.getAttribute('data-state') === 'draft', null, { timeout: 5000 });
+    assert.equal(nodePosts.length,nodePostsBefore2,'Use for reads saves nothing during setup');
+    assert.equal(await page.locator('#connect-save').isVisible(),false,'setup has one button, below the panel');
+    assert.equal(await page.locator('#ob-next-btn').isDisabled(),true,'a read draft alone does not enable the button');
     connectionOK=true;
-    await page.locator('#connect-save').click();
-    await page.waitForFunction(()=>document.getElementById('connect-apply')?.getAttribute('data-state')==='ok',{timeout:5000});
+    await sendRadio('My own node').check();
+    await page.locator('#ob-next-btn').click();
+    await nextIs('Continue →');
+    assert.equal(nodePosts.length,nodePostsBefore2+1);
     await page.locator('#ob-next-btn').click();
     await page.waitForSelector('#ob-step-2:not(.hidden)',{timeout:5000});
     await page.locator('#ob-skip-btn').click();
@@ -2612,10 +3125,27 @@ if (output) fs.mkdirSync(output, {recursive:true});
     assert.equal(pricePosts.length,pricePostsBefore2,'Skip does not save price');
 
     // 3. Fresh Signet vault: Step 2 shows Explorer + mainnet-only Dollar values note.
+    //    It reads from a Tor server, so the second send box is that server and has no private-broadcast tick.
     onboardingCompleted=false; explorerBase=null; priceMode='off'; connectionOK=true;
+    savedConnection={electrum_url:'tcp://cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.onion:50001',local:false,tor_enabled:true,broadcast_electrum_urls:[]};
     await createFreshVaultViaUi('fresh-signet-vault','signet');
     await page.waitForSelector('#s-onboarding:not(.hidden)',{timeout:5000});
-    await page.waitForFunction(()=>document.getElementById('connect-apply')?.getAttribute('data-state')==='ok',{timeout:5000});
+    await page.waitForFunction(()=>document.getElementById('connect-apply')?.getAttribute('data-state')==='intro' && !document.querySelector('#conn-read-found .ls-wait'),null,{timeout:5000});
+    assert.equal(await page.locator('#conn-read-found').isVisible(),false,'no found row for a server that is not the own node');
+    assert.equal(await page.locator('#wz-node-url').isVisible(),true,'the read controls are open');
+    assert.equal(await sendRadio('The Tor server I read from').isVisible(),true,'the second box follows the read choice');
+    assert.equal(await page.locator('#wz-send-same-note').textContent(),'Your read server also receives your transactions over Tor.');
+    assert.equal(await sendRadio('My own node').count(),0);
+    await page.getByRole('radio',{name:'Without Tor',exact:true}).check();
+    assert.equal(await sendRadio('The server I read from, without Tor').isVisible(),true,'the second box follows a read without Tor');
+    assert.equal(await page.locator('#wz-send-same-note').textContent(),'Transactions are sent directly from your IP, without Tor.');
+    await page.getByRole('radio',{name:'Tor server',exact:true}).check();
+    assert.equal(await pbTick.isVisible(),false,'no private-broadcast tick for a server that is not the own node');
+    assert.equal(await page.locator('#ob-next-btn').isDisabled(),true);
+    await sendRadio('The Tor server I read from').check();
+    await page.locator('#ob-next-btn').click();
+    await nextIs('Continue →');
+    assert.deepEqual(nodePosts[nodePosts.length-1],{electrum_url:'tcp://cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.onion:50001',tor_enabled:true,clearnet_ack:false,local:false,broadcast_electrum_urls:[],node_private_broadcast:false});
     await page.locator('#ob-next-btn').click();
     await page.waitForSelector('#ob-step-2:not(.hidden)',{timeout:5000});
     assert.equal(await page.locator('#ob-explorer-card').isVisible(),true,'Signet Step 2 shows Explorer');
@@ -2626,12 +3156,17 @@ if (output) fs.mkdirSync(output, {recursive:true});
 
     // 4. Fresh Regtest vault: Step 1 completes directly to Wallets (no Step 2).
     onboardingCompleted=false; connectionOK=true;
+    savedConnection={electrum_url:'tcp://127.0.0.1:60401',local:true,tor_enabled:false,broadcast_electrum_urls:[]};
     const obPostsBefore4=onboardingPosts.length;
     await createFreshVaultViaUi('fresh-regtest-vault','regtest');
     await page.waitForSelector('#s-onboarding:not(.hidden)',{timeout:5000});
-    await page.waitForFunction(()=>document.getElementById('connect-apply')?.getAttribute('data-state')==='ok',{timeout:5000});
+    await page.waitForSelector('#conn-read-found .nd-row',{timeout:5000});
+    assert.equal(await page.locator('#conn-read-found .nd-name').textContent(),'Your node','off StartOS the found row is not called StartOS');
     assert.equal(await page.locator('#ob-step-ind-2').isVisible(),false,'Regtest hides Step 2 indicator');
-    assert.equal(await page.locator('#ob-next-btn').textContent(),'Continue to Wallets →');
+    assert.equal(await page.locator('#ob-next-btn').isDisabled(),true,'regtest also asks how to send');
+    await sendRadio('My own node').check();
+    await page.locator('#ob-next-btn').click();
+    await nextIs('Continue to Wallets →');
     await page.locator('#ob-next-btn').click();
     await page.waitForSelector('#s-wizard:not(.hidden)',{timeout:5000});
     assert.equal(await page.locator('#wz-step-1').isVisible(),true,'Regtest lands straight on Wallets');
@@ -2653,21 +3188,18 @@ if (output) fs.mkdirSync(output, {recursive:true});
     // Multi-hardware-wallet Ticket 01 — Slice 2: per-device transport guards & hwErr companion apps.
     {
       const hwReqMark = requests.length;
-      await page.evaluate(()=>{
-        delete navigator.usb; delete navigator.hid; delete navigator.serial;
-        selectHwDevice('trezor');
-      });
+      await page.evaluate(()=>{ delete navigator.usb; delete navigator.hid; delete navigator.serial; });
       // Open Source replace form -> Hardware wallet tab
       await page.locator('#old-replace-btn').click();
       await page.locator('#old-method-device').click();
       // Ledger requires WebHID: absent transport shows clear fallback and never hits /import-trezor
-      await page.locator('#old-hw-device').selectOption('ledger');
+      await pickHw(page,'#old-hw-device','ledger');
       assert.match(await page.locator('#hw-note-old').textContent(),/WebHID.*Ledger.*(Chrome|Chromium|Brave)/i,'Ledger transport hint names WebHID and supported browsers');
       await page.locator('#old-import-device').click();
       assert.match(await page.locator('#old-msg').textContent(),/WebHID.*Ledger.*External PSBT/i,'Ledger missing WebHID gives clear fallback');
       assert.equal(requests.slice(hwReqMark).some(r=>r.path.includes('import-trezor')),false,'missing WebHID never calls Trezor server route');
       // Jade requires WebSerial
-      await page.locator('#old-hw-device').selectOption('jade');
+      await pickHw(page,'#old-hw-device','jade');
       assert.match(await page.locator('#hw-note-old').textContent(),/WebSerial.*Jade/i,'Jade transport hint names WebSerial');
       await page.locator('#old-import-device').click();
       assert.match(await page.locator('#old-msg').textContent(),/WebSerial.*Jade.*External PSBT/i,'Jade missing WebSerial gives clear fallback');
@@ -2687,13 +3219,13 @@ if (output) fs.mkdirSync(output, {recursive:true});
       await page.evaluate(async()=>{ setConnState('ok'); await loadWallets(); await wizardResume(); });
       await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
       await page.locator('#sign-tab-usb').click();
-      await page.locator('#sign-hw-device').selectOption('ledger');
+      await pickHw(page,'#sign-hw-device','ledger');
       assert.equal(await page.locator('#usb-device-name').textContent(),'Ledger');
       assert.match(await page.locator('#usb-device-sub').textContent(),/WebHID unavailable/i);
       assert.match(await page.locator('#usb-next-line').textContent(),/WebHID.*External/i);
       assert.equal(await page.locator('#usb-fallback-ext').isVisible(),true,'missing WebHID offers External fallback');
       assert.equal(await page.locator('#sign-all-hw').isVisible(),false,'missing WebHID hides Sign button');
-      await page.locator('#sign-hw-device').selectOption('jade');
+      await pickHw(page,'#sign-hw-device','jade');
       assert.equal(await page.locator('#usb-device-name').textContent(),'Jade');
       assert.match(await page.locator('#usb-device-sub').textContent(),/WebSerial unavailable/i);
       assert.match(await page.locator('#usb-next-line').textContent(),/WebSerial.*External/i);
@@ -2701,34 +3233,46 @@ if (output) fs.mkdirSync(output, {recursive:true});
       // Enabling ONLY navigator.hid makes Ledger/BitBox02/Coldcard ready while Trezor/Jade stay unavailable
       await page.evaluate(()=>{ Object.defineProperty(navigator,'hid',{configurable:true,value:{}}); });
       for(const [dev,name] of [['ledger','Ledger'],['bitbox','BitBox02'],['coldcard','Coldcard']]){
-        await page.locator('#sign-hw-device').selectOption(dev);
+        await pickHw(page,'#sign-hw-device',dev);
         assert.equal(await page.locator('#usb-device-name').textContent(),name);
         assert.match(await page.locator('#usb-device-status').textContent(),/ready/);
         assert.match(await page.locator('#usb-device-sub').textContent(),/WebHID/);
         assert.equal(await page.locator('#sign-all-hw').isVisible(),true,`${name} Sign button visible when WebHID available`);
       }
-      await page.locator('#sign-hw-device').selectOption('trezor');
+      await pickHw(page,'#sign-hw-device','trezor');
       assert.match(await page.locator('#usb-device-status').textContent(),/unavailable/);
       assert.match(await page.locator('#usb-device-sub').textContent(),/WebUSB unavailable/i);
-      await page.locator('#sign-hw-device').selectOption('jade');
+      await pickHw(page,'#sign-hw-device','jade');
       assert.match(await page.locator('#usb-device-status').textContent(),/unavailable/);
       assert.match(await page.locator('#usb-device-sub').textContent(),/WebSerial unavailable/i);
 
       await page.evaluate(()=>{ delete navigator.hid; });
-      await page.locator('#sign-hw-device').selectOption('trezor');
+      await pickHw(page,'#sign-hw-device','trezor');
 
       // Multi-hardware-wallet Ticket 01 — Slice 3: mocked /hw/bhwi_wasm.js end-to-end flows
       // for Ledger & Coldcard (import, verify address, sign PSBT) + BitBox02, Jade & Trezor connect.
       const slice3Mark = requests.length;
+      // The Coldcard mock keeps the real library's rule, pinned against the checked-in wasm by
+      // scripts/hw-wasm-check.mjs: until unlock ran on a client, every command fails with
+      // "Engine not ready"; a second unlock on the same client fails with "Engine is not new".
+      // The BitBox02 mock keeps its rule the same way: connect_bitbox only opens the device,
+      // every command before unlock fails with "not paired", and the pairing code comes
+      // during unlock (bitboxUnlockHook plays it through the callback given to connect).
       mockHwJs = `
         export default async function __wbg_init(){ window.__hwMock.inited = true; }
         export function initialize_logging(lvl){ window.__hwMock.calls.push({fn:'initialize_logging',lvl}); }
         export class Client {
+          // A Coldcard and a BitBox02 refuse every command before unlock, each in its own words.
+          _needsUnlock(failed){
+            const refusal={coldcard:'Encryption("Engine not ready")', bitbox:'Serialization("noise channel error: not paired")'}[this._dev];
+            if(refusal && !this._unlocked) throw new Error(failed+': Interpreter('+refusal+')');
+          }
           async connect_trezor(net,onClose,pass,thp){
             window.__hwMock.calls.push({fn:'connect_trezor',net,hasOnClose:typeof onClose==='function',pass,hasThp:!!thp});
-            this._dev='trezor';
+            this._dev='trezor'; this._thp=thp;
             if(window.__hwMock.connectErr && window.__hwMock.connectErr.trezor) throw new Error(window.__hwMock.connectErr.trezor);
           }
+          trezor_protocol(){ return window.__hwMock.thp ? 'thp' : 'v1'; }
           async connect_ledger(onClose){
             window.__hwMock.calls.push({fn:'connect_ledger',argc:arguments.length,hasOnClose:typeof onClose==='function'});
             this._dev='ledger';
@@ -2736,9 +3280,8 @@ if (output) fs.mkdirSync(output, {recursive:true});
           }
           async connect_bitbox(net,onClose,onPairing){
             window.__hwMock.calls.push({fn:'connect_bitbox',net,hasOnClose:typeof onClose==='function',hasOnPairing:typeof onPairing==='function'});
-            this._dev='bitbox';
+            this._dev='bitbox'; this._onClose=onClose; this._onPairing=onPairing;
             if(window.__hwMock.connectErr && window.__hwMock.connectErr.bitbox) throw new Error(window.__hwMock.connectErr.bitbox);
-            if(window.__hwMock.bitboxHook) await window.__hwMock.bitboxHook(net, onClose, onPairing);
           }
           async connect_coldcard(onClose){
             window.__hwMock.calls.push({fn:'connect_coldcard',argc:arguments.length,hasOnClose:typeof onClose==='function'});
@@ -2753,10 +3296,30 @@ if (output) fs.mkdirSync(output, {recursive:true});
           async unlock(net){
             window.__hwMock.calls.push({fn:'unlock',dev:this._dev,net});
             if(this._dev==='jade' && window.__hwMock.jadeUnlockHook) await window.__hwMock.jadeUnlockHook(net);
+            // A Safe 7's first pairing, as the real module plays it through the page's callbacks.
+            if(this._dev==='trezor' && window.__hwMock.thp){
+              this._thp.on_prompt('unlock');
+              this._thp.on_prompt('confirm_pairing');
+              window.__hwMock.pairingCode=await this._thp.on_pairing_code();
+              if(window.__hwMock.pairingCode===null) throw new Error('Failed to unlock: Transport(Thp(NoPairingCode))');
+              this._thp.on_credential({trezor_static_pubkey:'aa',host_static_privkey:'bb',credential:'cc'});
+              this._thp.on_prompt('passphrase');
+              if(window.__hwMock.passphraseHook) await window.__hwMock.passphraseHook();
+            }
+            if(this._dev==='coldcard'){
+              if(this._unlocked) throw new Error('Failed to unlock: Interpreter(Encryption("Engine is not new"))');
+              if(window.__hwMock.coldcardUnlockHook) await window.__hwMock.coldcardUnlockHook(net);
+              this._unlocked=true;
+            }
+            if(this._dev==='bitbox'){
+              if(window.__hwMock.bitboxUnlockHook) await window.__hwMock.bitboxUnlockHook(this._onClose, this._onPairing);
+              this._unlocked=true;
+            }
           }
           free(){ window.__hwMock.calls.push({fn:'free',dev:this._dev}); }
           async get_info(){
             window.__hwMock.calls.push({fn:'get_info',dev:this._dev});
+            this._needsUnlock('Failed to get info');
             if(this._dev==='ledger') return {label:'Nano X',firmware:'2.2.3'};
             if(this._dev==='coldcard') return {label:'Coldcard Mk4',firmware:'5.3.0'};
             if(this._dev==='bitbox') return {label:'BitBox02',firmware:'9.20.0'};
@@ -2765,15 +3328,19 @@ if (output) fs.mkdirSync(output, {recursive:true});
           }
           async get_master_fingerprint(){
             window.__hwMock.calls.push({fn:'get_master_fingerprint',dev:this._dev});
+            this._needsUnlock('Failed to get fingerprint');
             if(window.__hwMock.fpOverride && window.__hwMock.fpOverride[this._dev]) return window.__hwMock.fpOverride[this._dev];
             return this._dev==='coldcard' ? 'cc44cc44' : '1ed9e401';
           }
           async get_extended_pubkey(path,display){
             window.__hwMock.calls.push({fn:'get_extended_pubkey',dev:this._dev,path,display});
+            if(window.__hwMock.xpubErr) throw new Error(window.__hwMock.xpubErr);
+            this._needsUnlock('Failed to get fingerprint');
             return window.__hwMock.xpub;
           }
           async register_wallet(name,policy){
             window.__hwMock.calls.push({fn:'register_wallet',dev:this._dev,name,policy});
+            this._needsUnlock('Failed to register wallet');
             if(window.__hwMock.registerHook) return window.__hwMock.registerHook(this._dev, name, policy);
             if(this._dev==='ledger'){
               const fp=(window.__hwMock.fpOverride&&window.__hwMock.fpOverride.ledger)||'1ed9e401';
@@ -2784,10 +3351,12 @@ if (output) fs.mkdirSync(output, {recursive:true});
           }
           async display_address_by_path(path,display,addressFormat){
             window.__hwMock.calls.push({fn:'display_address_by_path',dev:this._dev,path,display,addressFormat});
+            this._needsUnlock('Failed to display address');
             return window.__hwMock.nextVerifyAddr;
           }
           async display_address_by_descriptor(descriptorName,index,change,display,walletHmacHex,walletDescriptor){
             window.__hwMock.calls.push({fn:'display_address_by_descriptor',dev:this._dev,descriptorName,index,change,display,walletHmacHex,walletDescriptor});
+            this._needsUnlock('Failed to display address');
             if(this._dev==='ledger'){
               if(!walletHmacHex || !walletDescriptor) throw new Error('Both wallet_hmac_hex and wallet_descriptor must be provided together');
               if(String(walletHmacHex).length!==64) throw new Error('hmac must be 32 bytes (64 hex chars)');
@@ -2800,6 +3369,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
           }
           async sign_psbt(psbt,policyName,walletDesc,walletHmac){
             window.__hwMock.calls.push({fn:'sign_psbt',dev:this._dev,psbt,policyName,walletDesc,walletHmac});
+            this._needsUnlock('Failed to sign psbt');
             if((this._dev==='trezor' || this._dev==='coldcard') && (policyName!=null || walletDesc!=null || walletHmac!=null)){
               throw new Error(this._dev+' SignTx does not support device context');
             }
@@ -2829,7 +3399,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         ['jade', 'port is already open', /Blockstream Green/, true],
       ]){
         await page.evaluate(([d, m])=>{ window.__hwMock.connectErr={[d]: m}; }, [dev, errMsg]);
-        await page.locator('#old-hw-device').selectOption(dev);
+        await pickHw(page,'#old-hw-device',dev);
         await page.locator('#old-import-device').click();
         await page.waitForFunction((pat)=>new RegExp(pat).test(document.getElementById('old-msg')?.textContent||''), expectedApp.source, {timeout:5000});
         const shownErr = await page.locator('#old-msg').textContent();
@@ -2839,10 +3409,170 @@ if (output) fs.mkdirSync(output, {recursive:true});
       await page.evaluate(()=>{ window.__hwMock.connectErr=null; });
       await page.locator('#old-import-cancel').click();
 
+      // first-box-run 07: an import says what it is doing. The card shows the saved key before
+      // the scan starts; the scan step counts the addresses checked; the result is one line.
+      const stepRows=()=>page.locator('#old-msg .hw-steps li').evaluateAll(ls=>ls.map(l=>[l.dataset.state,l.querySelector('.hw-step-label').textContent]));
+      {
+        const coinsBefore=coins;
+        coins=[coin(1,500000),coin(2,300000),{...coin(3,200000),address:coin(2,0).address}];
+        let releaseSync; syncHold=new Promise(r=>{ releaseSync=r; });
+        syncProgress={running:true,checked:40,started_at:1800000000}; syncChecked=180;
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-key').click();
+        await page.locator('#old-xpub').fill(publicFixture);
+        await page.locator('#old-import-key').click();
+        await page.waitForSelector('#old-status-pill .ls-wait',{timeout:5000});
+        assert.equal((await page.locator('#old-status-pill').textContent()).trim(),'scanning for coins','the card says it is scanning');
+        assert.equal(await page.locator('#old-import').isVisible(),false,'the form is closed once the key is saved');
+        assert.equal(await page.locator('#old-stored').isVisible(),true,'the card shows the stored wallet before the scan ends');
+        assert.equal(await page.locator('#old-copy-key').getAttribute('data-copy'),publicFixture,'the card holds the saved key');
+        assert.equal(await page.locator('#old-headline').textContent(),'Source stored','the headline says stored, and nothing about coins, while the scan runs');
+        assert.deepEqual(await stepRows(),[['done','Saved as the source wallet'],['now','Scanning addresses for coins']],'a pasted key: saved, then the scan as the current step');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .ls-wait').count(),1,'the current step carries the wait line');
+        await page.waitForFunction(()=>document.querySelector('#old-msg .hw-step-count')?.textContent==='40 checked',null,{timeout:5000});
+        const markBefore=await page.locator('#old-msg .hw-steps li[data-state="now"] .ls-wait').elementHandle();
+        syncProgress={running:true,checked:140,started_at:1800000000};
+        await page.waitForFunction(()=>document.querySelector('#old-msg .hw-step-count')?.textContent==='140 checked',null,{timeout:5000});
+        assert.equal(await markBefore.evaluate(el=>el.isConnected),true,'the wait line is the same element after the count changed');
+        assert.match(await page.locator('#old-msg .hw-step-time').textContent(),/^\d+:\d\d$/,'elapsed time beside the count');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-note').textContent(),'Over Tor this can take a few minutes.','one line under the scan step');
+        // A late, lower answer never takes the count back.
+        syncProgress={running:false,checked:0,started_at:null};
+        await page.waitForTimeout(1300);
+        assert.equal(await page.locator('#old-msg .hw-step-count').textContent(),'140 checked','the count never goes down');
+        syncHold=null; releaseSync();
+        await page.waitForFunction(()=>!document.querySelector('#old-status-pill .ls-wait'),null,{timeout:5000});
+        assert.equal((await page.locator('#old-status-pill').textContent()).trim(),'3 coins · 0.01000000 BTC','the pill shows coins and total when the scan ends');
+        assert.equal(await page.locator('#old-msg').textContent(),'Found 3 coins on 2 addresses after checking 180 addresses.','one line says what was found');
+        assert.equal(await page.locator('#old-msg .hw-steps').count(),0,'the step list gives way to the result');
+        assert.equal(keyImports.length,1,'one key import was posted');
+        assert.equal(await page.locator('#old-replace-btn').isDisabled(),false,'the card can be replaced again once the scan ended');
+        // The scan fails: its step turns red, and says the wallet is saved all the same.
+        let releaseFail; syncHold=new Promise(r=>{ releaseFail=r; }); syncFailure='electrum: the server did not answer';
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-key').click();
+        await page.locator('#old-import-key').click();
+        await page.waitForSelector('#old-status-pill .ls-wait',{timeout:5000});
+        assert.equal(await page.locator('#old-replace-btn').isDisabled(),true,'no second import while a scan runs');
+        syncHold=null; releaseFail();
+        await page.waitForSelector('#old-msg .hw-steps li[data-state="failed"]',{timeout:5000});
+        assert.deepEqual(await stepRows(),[['done','Saved as the source wallet'],['failed','Scanning addresses for coins']],'a failed scan is the red step');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="failed"] .hw-step-words').textContent(),'electrum: the server did not answer — the wallet is saved; scan again in plan.','the red step says the wallet is saved');
+        await page.waitForFunction(()=>!document.querySelector('#old-status-pill .ls-wait'),null,{timeout:5000});
+        assert.equal(await page.locator('#old-stored').isVisible(),true,'the stored wallet stays on the card after a failed scan');
+        syncFailure=null;
+        coins=coinsBefore; syncProgress=null; syncChecked=110;
+        await page.evaluate(()=>document.getElementById('toasts').replaceChildren());
+      }
+
+      // Before the click: what the device will ask, per device. The passphrase link stays.
+      // The stored source is replaced here and no coin is known until the scan answers; the
+      // first import into an empty vault is in ui-states.cjs (import-readout).
+      {
+        const coinsBefore=coins; coins=[];
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-device').click();
+        await pickHw(page,'#old-hw-device','trezor');
+        assert.deepEqual(await page.locator('#hw-note-old ol.hw-asks li').allTextContents(),[
+          'Pick your Trezor in the browser\'s device window.',
+          'Unlock it on the device. A Safe 7 also shows a pairing code the first time: type it here.',
+          'If you use a passphrase (hidden wallet), the device asks for it on its own screen. Use the same one later for signing.',
+          'Longship reads the account\'s public key. Never a seed.',
+        ],'the Trezor list');
+        assert.equal(await page.locator('#hw-note-old').getByRole('button',{name:'Check or change passphrase protection on the device'}).isVisible(),true,'the passphrase link stays under the Trezor list');
+        await pickHw(page,'#old-hw-device','ledger');
+        assert.deepEqual(await page.locator('#hw-note-old ol.hw-asks li').allTextContents(),[
+          'Unlock your Ledger and open its Bitcoin app.',
+          'Pick the Ledger in the browser\'s device window.',
+          'Longship reads the account\'s public key. Never a seed.',
+        ],'the Ledger list has its own words');
+        assert.equal(await page.locator('#hw-note-old .linkbtn').count(),0,'no passphrase link for a Ledger');
+        await pickHw(page,'#old-hw-device','bitbox');
+        assert.deepEqual(await page.locator('#hw-note-old ol.hw-asks li').allTextContents(),[
+          'Pick your BitBox02 in the browser\'s device window.',
+          'Unlock it on the device.',
+          'It shows a pairing code each time: compare it with the one shown here and confirm on the device.',
+          'Longship reads the account\'s public key. Never a seed.',
+        ],'the BitBox02 list: the code comes at every connection, because longship keeps no pairing');
+        await pickHw(page,'#old-hw-device','ledger');
+        const listBox=await page.locator('#hw-note-old').boundingBox(), btnBox=await page.locator('#old-import-device').boundingBox();
+        assert.ok(listBox.y>=btnBox.y+btnBox.height,'the list sits under the connect button');
+
+        // A device error at the key step: that step is red with the device's words, nothing
+        // after it is shown, and the form stays open.
+        const importsBefore=deviceImports.length;
+        await page.evaluate(()=>{ window.__hwMock.calls=[]; window.__hwMock.xpubErr='Failed to get xpub: Device(0x6a82)'; });
+        await page.locator('#old-import-device').click();
+        await page.waitForSelector('#old-msg .hw-steps li[data-state="failed"]',{timeout:5000});
+        assert.deepEqual(await stepRows(),[['done','Connected'],['failed','Reading the account key']],'the key step is red and the last one shown');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="failed"] .hw-step-words').textContent(),'Failed to get xpub: Device(0x6a82)','the red step carries the device\'s words');
+        assert.equal(await page.locator('#old-msg').getAttribute('role'),'alert','a failed step is announced');
+        assert.equal(await page.locator('#old-msg .ls-wait').count(),0,'nothing is waiting after a failure');
+        assert.equal(await page.locator('#old-import').isVisible(),true,'the form is still open');
+        assert.equal(deviceImports.length,importsBefore,'nothing was saved');
+        const tones=await page.evaluate(()=>{ const c=sel=>getComputedStyle(document.querySelector('#old-msg .hw-steps '+sel)).color;
+          return {failed:c('li[data-state="failed"] .hw-step-label'),words:c('li[data-state="failed"] .hw-step-words'),tick:c('li[data-state="done"] .hw-step-mark'),done:c('li[data-state="done"] .hw-step-label')}; });
+        assert.equal(tones.failed,tones.words,'the failed step and its words share one colour');
+        assert.notEqual(tones.failed,tones.done,'a failed step is not drawn like a finished one');
+        assert.notEqual(tones.tick,tones.done,'a tick has its own colour');
+        await page.evaluate(()=>{ window.__hwMock.xpubErr=null; });
+
+        // A Trezor Safe 7, first pairing, passphrase protection on, with the scan held open.
+        let releaseSync; syncHold=new Promise(r=>{ releaseSync=r; });
+        syncProgress={running:true,checked:40,started_at:1800000000}; syncChecked=180;
+        await pickHw(page,'#old-hw-device','trezor');
+        await page.evaluate(()=>{ window.__hwMock.calls=[]; window.__hwMock.thp=true;
+          window.__hwMock.passphraseHook=()=>new Promise(r=>{ window.__hwMock.passphraseEntered=r; }); });
+        const btnTop=(await page.locator('#old-import-device').boundingBox()).y;
+        await page.locator('#old-import-device').click();
+        await page.locator('#dlg-title').waitFor();
+        assert.equal(await page.locator('#dlg-title').textContent(),'Pairing code');
+        assert.deepEqual(await stepRows(),[['done','Connected'],['now','Unlocking on the device']],'the pairing code is asked during the unlock step');
+        const nowWords=()=>page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-words').textContent();
+        assert.equal(await nowWords(),'type the six-digit code from the Trezor\'s screen…','the pairing code is the current step\'s words');
+        assert.equal((await page.locator('#old-import-device').boundingBox()).y,btnTop,'the connect button does not move when the list appears');
+        await page.locator('#dlg-in').fill('123456');
+        await page.locator('#dlg-yes').click();
+        await page.waitForSelector('#old-msg .hw-steps li[data-step="passphrase"][data-state="now"]',{timeout:5000});
+        assert.deepEqual(await stepRows(),[['done','Connected'],['done','Unlocked on the device'],['now','Waiting for the passphrase on the device']],'the passphrase prompt opens its own step');
+        assert.equal(await nowWords(),'enter the passphrase on the Trezor\'s screen — empty for the standard wallet…','the prompt is the current step\'s words');
+        const inFlight=await page.evaluate(()=>{ const c=sel=>getComputedStyle(document.querySelector('#old-msg .hw-steps '+sel)).color;
+          return {now:c('li[data-state="now"] .hw-step-label'),words:c('li[data-state="now"] .hw-step-words'),tick:c('li[data-state="done"] .hw-step-mark'),done:c('li[data-state="done"] .hw-step-label'),host:document.getElementById('old-msg').className}; });
+        assert.equal(inFlight.now,inFlight.done,'the step in flight is drawn in the plain text colour');
+        assert.notEqual(inFlight.now,inFlight.tick,'the step in flight is not green');
+        assert.notEqual(inFlight.words,inFlight.tick,'its words are not green');
+        assert.equal(inFlight.host,'hw-steps-host','the line is not the green result line while steps run');
+        await page.evaluate(()=>window.__hwMock.passphraseEntered());
+        await page.waitForSelector('#old-status-pill .ls-wait',{timeout:5000});
+        assert.equal((await page.locator('#old-status-pill').textContent()).trim(),'scanning for coins','the card says it is scanning');
+        assert.equal(await page.locator('#old-import').isVisible(),false,'the form is closed once the key is saved');
+        assert.equal(await page.locator('#old-copy-key').getAttribute('data-copy'),publicFixture,'the card already shows the key the device gave');
+        assert.match(await page.locator('#old-captured').innerText(),/1ed9e401 · imported from hardware wallet/,'the card names the device\'s fingerprint, before any coin is known');
+        assert.equal(await page.locator('#old-headline').textContent(),'Source stored','the headline says stored, not how many coins');
+        assert.doesNotMatch(await page.locator('#wz-2').innerText(),/No coins found yet|no coins on the source wallet/,'the card does not say no coins while the scan is still looking');
+        assert.deepEqual(await stepRows(),[['done','Connected'],['done','Unlocked on the device'],['done','Passphrase entered on the device'],['done','Account key read'],['done','Saved as the source wallet'],['now','Scanning addresses for coins']],
+          'five ticked steps and the scan as the current one');
+        assert.deepEqual(await page.locator('#old-msg .hw-steps li[data-state="done"] .hw-step-tail').allTextContents(),['Trezor (Safe 3)','','','1ed9e401',''],'the model and the fingerprint beside their steps');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-note').textContent(),'Over Tor this can take a few minutes. You can unplug the device.','one line under the scan step');
+        await page.waitForFunction(()=>document.querySelector('#old-msg .hw-step-count')?.textContent==='40 checked',null,{timeout:5000});
+        syncProgress={running:true,checked:140,started_at:1800000000};
+        await page.waitForFunction(()=>document.querySelector('#old-msg .hw-step-count')?.textContent==='140 checked',null,{timeout:5000});
+        coins=[coin(1,500000)]; // what the scan finds
+        syncHold=null; releaseSync();
+        await page.waitForFunction(()=>!document.querySelector('#old-status-pill .ls-wait'),null,{timeout:5000});
+        assert.equal((await page.locator('#old-status-pill').textContent()).trim(),'1 coin · 0.00500000 BTC');
+        assert.equal(await page.locator('#old-msg').textContent(),'Found 1 coin on 1 address after checking 180 addresses.');
+        assert.equal(await page.locator('#old-msg').evaluate(el=>el.className),'ok','the final result is the green line');
+        await page.evaluate(()=>{ window.__hwMock.thp=false; window.__hwMock.passphraseHook=null; window.__hwMock.calls=[]; document.getElementById('toasts').replaceChildren(); });
+        coins=coinsBefore; syncProgress=null; syncChecked=110;
+        assert.equal(deviceImports.at(-1).body.device,'trezor','the import names the device it came from');
+        deviceImports.length=0; // the checks below count from here
+      }
+
       // 1. Ledger: Source xpub import -> Destination verify address (match + mismatch + empty failure) -> Sign PSBT
       await page.locator('#old-replace-btn').click();
       await page.locator('#old-method-device').click();
-      await page.locator('#old-hw-device').selectOption('ledger');
+      await pickHw(page,'#old-hw-device','ledger');
       await page.locator('#old-import-device').click();
       await page.waitForFunction(()=>window.__hwMock.calls.some(c=>c.fn==='get_extended_pubkey' && c.dev==='ledger'));
       await page.waitForSelector('#old-import.hidden',{state:'attached',timeout:5000});
@@ -2850,6 +3580,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
       assert.equal(deviceImports[0].role,'old');
       assert.equal(deviceImports[0].body.transport,'webhid','Ledger sends webhid transport');
       assert.equal(deviceImports[0].body.fingerprint,'1ed9e401');
+      assert.equal(deviceImports[0].body.device,'ledger','the import names the device it came from');
       assert.doesNotMatch(await page.locator('#old-msg').textContent(),/Trezor/,'Ledger import status never hardcodes Trezor');
       let hwCalls=await page.evaluate(()=>window.__hwMock.calls);
       assert.equal(hwCalls.find(c=>c.fn==='connect_ledger')?.argc,1,'connect_ledger takes only onClose (no network)');
@@ -2857,8 +3588,8 @@ if (output) fs.mkdirSync(output, {recursive:true});
 
       // Ledger verify destination address (match)
       await page.evaluate(addr=>{ window.__hwMock.calls=[]; window.__hwMock.nextVerifyAddr=addr; }, firstAddress);
-      await page.locator('#verify-hw-device').selectOption('ledger');
-      await page.locator('#new-verify-device-btn').click();
+      await openVerifyPicker(page); await pickHw(page,'#verify-hw-device','ledger');
+      await page.getByRole('button',{name:'Show the address on my Ledger',exact:true}).click();
       await page.waitForFunction(()=>/device matches/i.test(document.getElementById('new-verify-device-msg')?.textContent||''));
       hwCalls=await page.evaluate(()=>window.__hwMock.calls);
       assert.deepEqual(hwCalls.find(c=>c.fn==='display_address_by_path'),{fn:'display_address_by_path',dev:'ledger',path:"m/84'/1'/0'/0/0",display:true,addressFormat:'native-segwit'});
@@ -2878,7 +3609,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
       await page.evaluate(()=>{ window.__hwMock.calls=[]; });
       await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
       await page.locator('#sign-tab-usb').click();
-      await page.locator('#sign-hw-device').selectOption('ledger');
+      await pickHw(page,'#sign-hw-device','ledger');
       await page.locator('#sign-all-hw').click();
       await page.waitForFunction(()=>/signed on Ledger/.test(document.getElementById('batch-results')?.textContent||''));
       assert.equal(singleSignSubmits[0],'cHNidP8BAA-signed-ledger','Ledger signed PSBT submitted');
@@ -2890,7 +3621,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
       await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
       await page.locator('#new-replace-btn').click();
       await page.locator('#new-method-device').click();
-      await page.locator('#new-hw-device').selectOption('coldcard');
+      await pickHw(page,'#new-hw-device','coldcard');
       await page.locator('#new-import-device').click();
       await page.waitForFunction(()=>window.__hwMock.calls.some(c=>c.fn==='get_extended_pubkey' && c.dev==='coldcard'));
       await page.waitForSelector('#new-import.hidden',{state:'attached',timeout:5000});
@@ -2899,15 +3630,30 @@ if (output) fs.mkdirSync(output, {recursive:true});
       assert.equal(deviceImports[1].body.transport,'webhid','Coldcard sends webhid transport');
       assert.equal(deviceImports[1].body.display_verified,true,'destination import displays xpub on device');
       assert.equal(deviceImports[1].body.fingerprint,'cc44cc44');
+      assert.equal(deviceImports[1].body.device,'coldcard','the import names the device it came from');
       assert.match(await page.locator('#new-msg').textContent(),/imported from your Coldcard/,'Coldcard destination import names Coldcard');
       assert.doesNotMatch(await page.locator('#new-msg').textContent(),/Trezor/,'Coldcard import status never hardcodes Trezor');
       hwCalls=await page.evaluate(()=>window.__hwMock.calls);
       assert.equal(hwCalls.find(c=>c.fn==='connect_coldcard')?.argc,1,'connect_coldcard takes only onClose (no network)');
+      assert.equal(await page.locator('#usb-device-name').textContent(),'Coldcard Mk4','the connected Coldcard reports its model: get_info answered, so the session was started first');
       assert.deepEqual(hwCalls.find(c=>c.fn==='get_extended_pubkey'),{fn:'get_extended_pubkey',dev:'coldcard',path:"m/84'/1'/0'",display:true});
+
+      // The address check asks the device the destination was imported from, whichever device
+      // is picked elsewhere on the page, and the Sign dock keeps naming the picked one.
+      await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
+      await page.locator('#sign-tab-usb').click();
+      await pickHw(page,'#sign-hw-device','ledger');
+      await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+      await page.evaluate(()=>{ window.__hwMock.calls=[]; });
+      await page.getByRole('button',{name:'Show the address on my Coldcard',exact:true}).click();
+      await page.waitForFunction(()=>/device matches/i.test(document.getElementById('new-verify-device-msg')?.textContent||''));
+      assert.match(await page.locator('#new-verify-device-msg').textContent(),/Coldcard confirmed/,'the Coldcard answered');
+      assert.deepEqual((await page.evaluate(()=>window.__hwMock.calls)).filter(c=>c.fn==='display_address_by_path').map(c=>c.dev),['coldcard'],'only the Coldcard was asked');
+      assert.equal(await page.locator('#usb-device-name').textContent(),'Ledger','the Sign dock still names the device picked there');
 
       // Coldcard verify destination address
       await page.evaluate(()=>{ window.__hwMock.calls=[]; });
-      await page.locator('#verify-hw-device').selectOption('coldcard');
+      await openVerifyPicker(page); await pickHw(page,'#verify-hw-device','coldcard');
       await page.locator('#new-verify-device-btn').click();
       await page.waitForFunction(()=>/Coldcard/.test(document.getElementById('new-verify-device-msg')?.textContent||'') && /device matches/i.test(document.getElementById('new-verify-device-msg')?.textContent||''));
 
@@ -2915,10 +3661,64 @@ if (output) fs.mkdirSync(output, {recursive:true});
       await page.evaluate(()=>{ window.__hwMock.calls=[]; });
       await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
       await page.locator('#sign-tab-usb').click();
-      await page.locator('#sign-hw-device').selectOption('coldcard');
+      await pickHw(page,'#sign-hw-device','coldcard');
       await page.locator('#sign-all-hw').click();
       await page.waitForFunction(()=>/signed on Coldcard/.test(document.getElementById('batch-results')?.textContent||''));
       assert.equal(singleSignSubmits[1],'cHNidP8BAA-signed-coldcard','Coldcard signed PSBT submitted');
+
+      // first-box-run 01: a Coldcard is unlocked before its first command. unlock(network) is
+      // the encrypted-session handshake; the page says so while it runs, and frees the client
+      // when it fails.
+      {
+        const importsBefore = deviceImports.length;
+        await page.evaluate(()=>{
+          window.__hwMock.calls=[];
+          window.__hwMock.coldcardUnlockHook=()=>new Promise((resolve,reject)=>{
+            window.__hwMock.resolveColdcardUnlock=resolve;
+            window.__hwMock.rejectColdcardUnlock=reject;
+          });
+        });
+        await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-device').click();
+        await pickHw(page,'#old-hw-device','coldcard');
+        await page.locator('#old-import-device').click();
+        await page.waitForFunction(()=>window.__hwMock.calls.some(c=>c.fn==='unlock' && c.dev==='coldcard'), null, {timeout:5000});
+        assert.deepEqual(await stepRows(),[['done','Connected'],['now','Starting an encrypted session']],'the Coldcard handshake is the current step');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-words').textContent(),'starting an encrypted session with the Coldcard…','the step names the Coldcard handshake while it runs, and promises no prompt');
+        assert.equal(await page.locator('#old-import-device').isDisabled(),true,'import button stays busy during the Coldcard handshake');
+        await page.evaluate(()=>window.__hwMock.resolveColdcardUnlock());
+        await page.waitForSelector('#old-import.hidden',{state:'attached',timeout:5000});
+        assert.equal(deviceImports.length,importsBefore+1,'Coldcard source import posted to /import-device');
+        assert.equal(deviceImports[deviceImports.length-1].role,'old');
+        assert.equal(deviceImports[deviceImports.length-1].body.fingerprint,'cc44cc44');
+        let ccCalls=await page.evaluate(()=>window.__hwMock.calls);
+        assert.deepEqual(ccCalls.slice(0,3),[
+          {fn:'connect_coldcard',argc:1,hasOnClose:true},
+          {fn:'unlock',dev:'coldcard',net:'regtest'},
+          {fn:'get_info',dev:'coldcard'},
+        ],'Coldcard: connect_coldcard, then unlock with the vault network, then the first command');
+        assert.equal(ccCalls.filter(c=>c.fn==='unlock').length,1,'one unlock per Coldcard client');
+
+        // The handshake fails: the error is shown, the client is freed, nothing is imported.
+        await page.evaluate(()=>{
+          window.__hwMock.calls=[];
+          window.__hwMock.coldcardUnlockHook=async()=>{ throw new Error('Failed to unlock: Transport(Timeout)'); };
+        });
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-device').click();
+        await pickHw(page,'#old-hw-device','coldcard');
+        await page.locator('#old-import-device').click();
+        await page.waitForFunction(()=>/Failed to unlock: Transport\(Timeout\)/.test(document.getElementById('old-msg')?.textContent||''), null, {timeout:5000});
+        assert.deepEqual(await stepRows(),[['done','Connected'],['failed','Starting an encrypted session']],'the failed handshake is the red step, and the last one shown');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="failed"] .hw-step-words').textContent(),'Failed to unlock: Transport(Timeout)','the red step carries the device\'s words');
+        ccCalls=await page.evaluate(()=>window.__hwMock.calls);
+        assert.deepEqual(ccCalls.map(c=>c.fn),['connect_coldcard','unlock','free'],'a failed Coldcard handshake frees the client and sends no command');
+        assert.equal(deviceImports.length,importsBefore+1,'a failed Coldcard handshake does not import');
+        assert.equal(await page.locator('#old-import-device').isDisabled(),false,'import button restored after a failed Coldcard handshake');
+        await page.evaluate(()=>{ window.__hwMock.coldcardUnlockHook=null; });
+        await page.locator('#old-import-cancel').click();
+      }
 
       // 3. BitBox02, Jade & Trezor connect wiring via generalized connector (Verify address) + Trezor get_info() display
       await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
@@ -2928,9 +3728,10 @@ if (output) fs.mkdirSync(output, {recursive:true});
         ['trezor','connect_trezor', c=>c.net==='regtest' && c.hasThp===true],
       ]){
         await page.evaluate(()=>{ window.__hwMock.calls=[]; });
-        await page.locator('#verify-hw-device').selectOption(dev);
+        await openVerifyPicker(page); await pickHw(page,'#verify-hw-device',dev);
         await page.locator('#new-verify-device-btn').click();
-        await page.waitForFunction((fn)=>window.__hwMock.calls.some(c=>c.fn===fn && c.fn!=='none') && window.__hwMock.calls.some(c=>c.fn==='display_address_by_path'), expectedFn);
+        // The answer, not only the call: a refused command is also a call.
+        await page.waitForFunction(name=>{ const t=document.getElementById('new-verify-device-msg')?.textContent||''; return t.includes(name) && /device matches/i.test(t); }, HW_NAMES[dev], {timeout:5000});
         const calls=await page.evaluate(()=>window.__hwMock.calls);
         const conn=calls.find(c=>c.fn===expectedFn);
         assert.ok(conn && extra(conn), `${dev} called ${expectedFn} with expected arguments: ${JSON.stringify(conn)}`);
@@ -2943,13 +3744,9 @@ if (output) fs.mkdirSync(output, {recursive:true});
       await page.locator('#new-method-multi').click();
       await page.locator('input[name="ms-mode"][value="form"]').check();
       assert.equal(await page.locator('#ms-hw-device').isVisible(), true, 'multisig cosigner form exposes synchronized device picker');
-      assert.deepEqual(
-        await page.locator('#ms-hw-device option').evaluateAll(opts=>opts.map(o=>[o.value,o.textContent.trim()])),
-        [['trezor','Trezor'],['ledger','Ledger'],['bitbox','BitBox02'],['coldcard','Coldcard (USB)'],['jade','Jade']],
-        'multisig device picker populated from single-source HW_DEVICES'
-      );
-      await page.locator('#ms-hw-device').selectOption('ledger');
-      assert.equal(await page.locator('#sign-hw-device').inputValue(), 'ledger', 'selecting in #ms-hw-device syncs Sign picker');
+      assert.deepEqual(await hwBoxNames(page,'#ms-hw-device'),['Trezor','Ledger','BitBox02','Coldcard','Jade'],'multisig cosigner fetch offers one box per device');
+      await pickHw(page,'#ms-hw-device','ledger');
+      assert.equal(await hwBox(page,'#sign-hw-device','ledger').isChecked(), true, 'picking in the multisig form picks the same box in the Sign dock');
       await page.locator('#ms-rows .ms-row').first().locator('button:has-text("Read this cosigner from device")').click();
       await page.waitForFunction(()=>window.__hwMock.calls.some(c=>c.fn==='get_extended_pubkey' && c.dev==='ledger' && c.path==="m/48'/1'/0'/2'"), null, {timeout:5000});
       assert.equal(await page.locator('#ms-rows .ms-row .ms-key').first().inputValue(), publicFixture, 'cosigner fetch fills xpub from selected device');
@@ -2962,17 +3759,24 @@ if (output) fs.mkdirSync(output, {recursive:true});
         const importsBefore = deviceImports.length;
         await page.evaluate(code => {
           window.__hwMock.calls = [];
-          window.__hwMock.bitboxHook = (_net, _onClose, onPairing) => new Promise((resolve, reject) => {
+          window.__hwMock.bitboxUnlockHook = (_onClose, onPairing) => new Promise((resolve, reject) => {
             window.__hwMock.confirmBitbox = resolve;
             window.__hwMock.rejectBitbox = reject;
-            onPairing(code);
+            window.__hwMock.showBitboxCode = () => onPairing(code);
           });
         }, bbCode1);
         await page.locator('#old-replace-btn').click();
         await page.locator('#old-method-device').click();
-        await page.locator('#old-hw-device').selectOption('bitbox');
+        await pickHw(page,'#old-hw-device','bitbox');
         await page.locator('#old-import-device').click();
+        // unlock runs first: the device asks for its password, and there is no code to compare yet.
+        await page.waitForFunction(() => window.__hwMock.showBitboxCode, null, {timeout: 5000});
+        assert.deepEqual(await stepRows(), [['done','Connected'],['now','Unlocking on the device']], 'the BitBox02 unlock is the current step');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-words').textContent(), 'unlocking — enter the password on the BitBox02 if it asks…', 'the unlock step says what to do on the device');
+        assert.equal(await page.locator('#dlg-title').count(), 0, 'no pairing dialog before the BitBox02 shows a code');
+        await page.evaluate(() => window.__hwMock.showBitboxCode());
         await page.locator('#dlg-title').waitFor({timeout: 5000});
+        assert.deepEqual(await stepRows(), [['done','Connected'],['done','Unlocked on the device'],['now','Pairing with the device']], 'the pairing code opens its own step');
         assert.match(await page.locator('#dlg-title').textContent(), /BitBox02 pairing code/i, 'BitBox02 pairing modal title shown');
         assert.equal(await page.locator('#dlg-code').textContent(), bbCode1, 'BitBox02 pairing code displayed verbatim');
         assert.equal(await page.locator('#dlg-no').isVisible(), true, 'BitBox02 pairing modal offers Cancel');
@@ -2983,14 +3787,22 @@ if (output) fs.mkdirSync(output, {recursive:true});
         await page.waitForSelector('#old-import.hidden', {state: 'attached', timeout: 5000});
         assert.equal(deviceImports.length, importsBefore + 1, 'BitBox02 source import completes after device confirmation');
         assert.equal(deviceImports[deviceImports.length - 1].body.transport, 'webhid');
+        assert.equal(deviceImports[deviceImports.length - 1].body.device, 'bitbox', 'the import names the device it came from');
         assert.equal(await page.locator('#old-import-device').isDisabled(), false, 'import button restored after BitBox02 import');
+        const bbImportCalls = await page.evaluate(() => window.__hwMock.calls);
+        assert.deepEqual(bbImportCalls.slice(0, 3), [
+          {fn: 'connect_bitbox', net: 'regtest', hasOnClose: true, hasOnPairing: true},
+          {fn: 'unlock', dev: 'bitbox', net: 'regtest'},
+          {fn: 'get_info', dev: 'bitbox'},
+        ], 'BitBox02: connect_bitbox, then unlock with the vault network, then the first command');
+        assert.equal(bbImportCalls.filter(c => c.fn === 'unlock').length, 1, 'one unlock per BitBox02 client');
 
         // BitBox02 Sign PSBT with pairing dialog
         const bbCode2 = 'ZZZZZ 99999\nYYYYY 88888';
         const submitsBefore = singleSignSubmits.length;
         await page.evaluate(code => {
           window.__hwMock.calls = [];
-          window.__hwMock.bitboxHook = (_net, _onClose, onPairing) => new Promise((resolve, reject) => {
+          window.__hwMock.bitboxUnlockHook = (_onClose, onPairing) => new Promise((resolve, reject) => {
             window.__hwMock.confirmBitbox = resolve;
             window.__hwMock.rejectBitbox = reject;
             onPairing(code);
@@ -2998,7 +3810,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         }, bbCode2);
         await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
         await page.locator('#sign-tab-usb').click();
-        await page.locator('#sign-hw-device').selectOption('bitbox');
+        await pickHw(page,'#sign-hw-device','bitbox');
         await page.locator('#sign-all-hw').click();
         await page.locator('#dlg-title').waitFor({timeout: 5000});
         assert.equal(await page.locator('#dlg-code').textContent(), bbCode2, 'BitBox02 sign shows pairing code');
@@ -3008,7 +3820,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         assert.equal(singleSignSubmits.length, submitsBefore + 1, 'BitBox02 signed PSBT submitted');
         assert.equal(singleSignSubmits[singleSignSubmits.length - 1], 'cHNidP8BAA-signed-bitbox');
         assert.equal(await page.locator('#sign-all-hw').isDisabled(), false, 'Sign button restored after BitBox02 sign');
-        await page.evaluate(() => { window.__hwMock.bitboxHook = null; });
+        await page.evaluate(() => { window.__hwMock.bitboxUnlockHook = null; });
       }
 
       // Ticket 02 — Slice 2: BitBox02 pairing cancel (browser Cancel & device reject) leaves UI clean.
@@ -3017,12 +3829,12 @@ if (output) fs.mkdirSync(output, {recursive:true});
         await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
         await page.locator('#old-replace-btn').click();
         await page.locator('#old-method-device').click();
-        await page.locator('#old-hw-device').selectOption('bitbox');
+        await pickHw(page,'#old-hw-device','bitbox');
 
-        // 2a. User clicks Cancel in browser pairing modal while connect_bitbox is still pending
+        // 2a. User clicks Cancel in browser pairing modal while unlock is still pending
         await page.evaluate(() => {
           window.__hwMock.calls = [];
-          window.__hwMock.bitboxHook = (_net, onClose, onPairing) => new Promise((resolve, reject) => {
+          window.__hwMock.bitboxUnlockHook = (onClose, onPairing) => new Promise((resolve, reject) => {
             window.__hwMock.confirmBitbox = resolve;
             window.__hwMock.rejectBitbox = reject;
             window.__hwMock.fireBitboxClose = onClose;
@@ -3036,6 +3848,8 @@ if (output) fs.mkdirSync(output, {recursive:true});
         await page.waitForFunction(() => !document.getElementById('old-import-device').disabled, null, {timeout: 5000});
         assert.equal(await page.locator('#old-import-device').evaluate(el => el.classList.contains('busy') || el.hasAttribute('aria-busy')), false, 'import button not stuck busy after browser Cancel');
         assert.match(await page.locator('#old-msg').textContent(), /pairing cancelled/i, 'browser cancel reports pairing cancelled');
+        assert.deepEqual(await stepRows(), [['done','Connected'],['done','Unlocked on the device'],['failed','Pairing with the device']], 'a cancelled pairing is the red step, and the last one shown');
+        assert.equal(await page.evaluate(() => window.__hwMock.calls.some(c => c.fn === 'free')), false, 'the BitBox02 client is not freed while its unlock is still running');
         assert.equal(deviceImports.length, importsBefore, 'cancelled BitBox02 pairing does not import');
         // Late settlement + late disconnect on abandoned client frees client and causes no stray toast/error
         const toastsBefore = await page.locator('#toasts > *').count();
@@ -3047,25 +3861,26 @@ if (output) fs.mkdirSync(output, {recursive:true});
         assert.equal(await page.evaluate(() => window.__hwMock.calls.some(c => c.fn === 'free' && c.dev === 'bitbox')), true, 'abandoned BitBox02 client freed on settlement');
         assert.equal(await page.locator('#toasts > *').count(), toastsBefore, 'late disconnect on abandoned BitBox02 client produces no stray toast');
 
-        // 2b. BitBox02 rejects pairing on device (NoisePairingRejected)
+        // 2b. The user rejects the pairing on the BitBox02. bhwi reports that as AuthenticationRefused
+        // (read from its source at the pinned commit; the fake in hw-wasm-check.mjs cannot get there).
         await page.evaluate(() => {
           window.__hwMock.calls = [];
-          window.__hwMock.bitboxHook = (_net, _onClose, onPairing) => new Promise((_resolve, reject) => {
+          window.__hwMock.bitboxUnlockHook = (_onClose, onPairing) => new Promise((_resolve, reject) => {
             window.__hwMock.rejectBitbox = reject;
             onPairing('55555 66666\n77777 88888');
           });
         });
         await page.locator('#old-import-device').click();
         await page.locator('#dlg-title').waitFor({timeout: 5000});
-        await page.evaluate(() => window.__hwMock.rejectBitbox(new Error('bitbox device error: NoisePairingRejected')));
+        await page.evaluate(() => window.__hwMock.rejectBitbox(new Error('Failed to unlock: Interpreter(AuthenticationRefused)')));
         await page.waitForFunction(() => document.querySelectorAll('#dlg-title').length === 0, null, {timeout: 5000});
         await page.waitForFunction(() => !document.getElementById('old-import-device').disabled, null, {timeout: 5000});
         assert.equal(await page.locator('#old-import-device').evaluate(el => el.classList.contains('busy') || el.hasAttribute('aria-busy')), false, 'import button not stuck busy after device reject');
-        assert.match(await page.locator('#old-msg').textContent(), /pairing rejected on the device/i, 'NoisePairingRejected reports pairing rejected on device');
+        assert.match(await page.locator('#old-msg').textContent(), /rejected on the device/i, 'a pairing refused on the BitBox02 is reported as rejected on the device');
         assert.equal(await page.evaluate(() => window.__hwMock.calls.some(c => c.fn === 'free' && c.dev === 'bitbox')), true, 'rejected BitBox02 client freed');
         assert.equal(deviceImports.length, importsBefore, 'rejected BitBox02 pairing does not import');
         await page.locator('#old-import-cancel').click();
-        await page.evaluate(() => { window.__hwMock.bitboxHook = null; });
+        await page.evaluate(() => { window.__hwMock.bitboxUnlockHook = null; });
       }
 
       // Ticket 02 — Slice 3: Blockstream Jade unlock(network) on import & sign, plus cancel & CSP PIN-server guidance.
@@ -3084,7 +3899,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         });
         await page.locator('#old-replace-btn').click();
         await page.locator('#old-method-device').click();
-        await page.locator('#old-hw-device').selectOption('jade');
+        await pickHw(page,'#old-hw-device','jade');
         await page.locator('#old-import-device').click();
         await page.waitForFunction(() => window.__hwMock.calls.some(c => c.fn === 'unlock' && c.dev === 'jade'), null, {timeout: 5000});
         assert.match(await page.locator('#old-msg').textContent(), /unlocking Jade/i, 'status narrates Jade unlock while waiting');
@@ -3093,6 +3908,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         await page.waitForSelector('#old-import.hidden', {state: 'attached', timeout: 5000});
         assert.equal(deviceImports.length, importsBefore + 1, 'Jade source import completes after unlock');
         assert.equal(deviceImports[deviceImports.length - 1].body.transport, 'webserial');
+        assert.equal(deviceImports[deviceImports.length - 1].body.device, 'jade', 'the import names the device it came from');
         let jadeCalls = await page.evaluate(() => window.__hwMock.calls);
         assert.deepEqual(jadeCalls.find(c => c.fn === 'unlock' && c.dev === 'jade'), {fn: 'unlock', dev: 'jade', net: 'regtest'}, 'Jade unlock receives active vault network');
         assert.equal(await page.locator('#old-import-device').isDisabled(), false, 'import button restored after Jade import');
@@ -3104,7 +3920,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         });
         await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
         await page.locator('#sign-tab-usb').click();
-        await page.locator('#sign-hw-device').selectOption('jade');
+        await pickHw(page,'#sign-hw-device','jade');
         await page.locator('#sign-all-hw').click();
         await page.waitForFunction(() => /signed on Jade/.test(document.getElementById('batch-results')?.textContent || ''), null, {timeout: 5000});
         assert.equal(singleSignSubmits.length, submitsBefore + 1, 'Jade signed PSBT submitted');
@@ -3130,7 +3946,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
         await page.locator('#old-replace-btn').click();
         await page.locator('#old-method-device').click();
-        await page.locator('#old-hw-device').selectOption('jade');
+        await pickHw(page,'#old-hw-device','jade');
         await page.evaluate(() => {
           window.__hwMock.calls = [];
           window.__hwMock.jadeUnlockHook = async () => { throw new Error('Failed to unlock: HttpClient(TypeError: Failed to fetch)'); };
@@ -3196,10 +4012,10 @@ if (output) fs.mkdirSync(output, {recursive:true});
         // Sign queue table & header update dynamically when switching between Trezor and Ledger/BitBox02
         await page.locator('#sign-list tr.c-row[data-tx="2"]').click();
         await page.locator('#sign-tab-usb').click();
-        await page.locator('#sign-hw-device').selectOption('trezor');
+        await pickHw(page,'#sign-hw-device','trezor');
         assert.match(await page.locator('#sign-list tr.c-row[data-tx="2"]').textContent(), /in Sparrow/, 'Trezor shows multisig row as in Sparrow');
         assert.match(await page.locator('#sign-sel-sub').textContent(), /Sparrow/, 'Trezor shows multisig selected subtitle as Sparrow');
-        await page.locator('#sign-hw-device').selectOption('ledger');
+        await pickHw(page,'#sign-hw-device','ledger');
         assert.match(await page.locator('#sign-list tr.c-row[data-tx="2"]').textContent(), /on Ledger/, 'Ledger re-renders multisig row as on Ledger');
         assert.doesNotMatch(await page.locator('#sign-list tr.c-row[data-tx="2"]').textContent(), /in Sparrow/, 'Ledger does not label multisig row as in Sparrow');
         assert.match(await page.locator('#sign-sel-sub').textContent(), /Ledger/, 'Ledger re-renders multisig selected subtitle for Ledger');
@@ -3238,7 +4054,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
 
         // BitBox02 multisig signing: calls register_wallet (no HMAC) and passes (psbt, policyName, descriptor, null) -> completes 2 of 2.
         await page.evaluate(() => { window.__hwMock.calls = []; });
-        await page.locator('#sign-hw-device').selectOption('bitbox');
+        await pickHw(page,'#sign-hw-device','bitbox');
         assert.match(await page.locator('#sign-list tr.c-row[data-tx="2"]').textContent(), /on BitBox02/, 'BitBox02 re-renders multisig row as on BitBox02');
         assert.equal(await page.locator('#sign-all-hw').isVisible(), true, 'BitBox02 offers Sign button for awaiting multisig tx');
         await page.locator('#sign-all-hw').click();
@@ -3265,7 +4081,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
           await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
           await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
           await page.locator('#sign-tab-usb').click();
-          await page.locator('#sign-hw-device').selectOption('ledger');
+          await pickHw(page,'#sign-hw-device','ledger');
           assert.match(await page.locator('#sign-list tr.c-row[data-tx="2"]').textContent(), /Next to sign.*on Ledger/, 'sole awaiting multisig tx is marked Next to sign on Ledger');
           await page.evaluate(() => {
             window.__hwMock.calls = [];
@@ -3295,7 +4111,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         for (const nonPolicyDev of ['trezor', 'coldcard', 'jade']) {
           await page.evaluate(() => { window.__hwMock.calls = []; });
           await page.locator('#sign-tab-usb').click();
-          await page.locator('#sign-hw-device').selectOption(nonPolicyDev);
+          await pickHw(page,'#sign-hw-device',nonPolicyDev);
           assert.equal(await page.locator('#sign-all-hw').isVisible(), true, `${nonPolicyDev} offers Sign button for single-sig tx in mixed plan`);
           await page.locator('#sign-all-hw').click();
           await page.waitForFunction((dev) => window.__hwMock.calls.some(c => c.fn === 'sign_psbt' && c.dev === dev), nonPolicyDev, {timeout: 5000});
@@ -3313,7 +4129,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
         for (const nonPolicyDev of ['trezor', 'coldcard', 'jade']) {
           await page.locator('#sign-tab-usb').click();
-          await page.locator('#sign-hw-device').selectOption(nonPolicyDev);
+          await pickHw(page,'#sign-hw-device',nonPolicyDev);
           assert.equal(await page.locator('#sign-all-hw').isVisible(), false, `${nonPolicyDev} hides Sign button when only multisig tx awaits`);
           assert.match(await page.locator('#usb-next-line').textContent(), /Sparrow/, `${nonPolicyDev} directs multisig-only queue to Sparrow`);
         }
@@ -3333,7 +4149,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         await page.evaluate(() => { window.__hwMock.calls = []; });
         await page.locator('#nav button.nv[data-s="wizard"][data-step="3"]').click();
         await page.locator('#sign-tab-usb').click();
-        await page.locator('#sign-hw-device').selectOption('ledger');
+        await pickHw(page,'#sign-hw-device','ledger');
         await page.locator('#sign-all-hw').click();
         await page.waitForFunction(() => window.__hwMock.calls.some(c => c.fn === 'sign_psbt' && c.dev === 'ledger'), null, {timeout: 5000});
         const afterLockCalls = await page.evaluate(() => window.__hwMock.calls);
@@ -3371,8 +4187,8 @@ if (output) fs.mkdirSync(output, {recursive:true});
         assert.equal(await page.locator('#verify-hw-device').isVisible(), true, 'device picker visible for multisig destination verification');
 
         // 1. Ledger: Verify via #new-verify-device-btn (index 0) -> register_wallet ONCE + display_address_by_descriptor(name, 0, false, true, hmac, desc)
-        await page.locator('#verify-hw-device').selectOption('ledger');
-        assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), 'Verify on Ledger');
+        await openVerifyPicker(page); await pickHw(page,'#verify-hw-device','ledger');
+        assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), 'Show the address on my Ledger');
         await page.locator('#new-verify-device-btn').click();
         await page.waitForFunction(() => /device matches/i.test(document.getElementById('new-verify-device-msg')?.textContent || ''), null, {timeout: 5000});
         let calls = await page.evaluate(() => window.__hwMock.calls);
@@ -3427,8 +4243,8 @@ if (output) fs.mkdirSync(output, {recursive:true});
 
         // 6. BitBox02: register_wallet returns {status:'complete'} without HMAC; display_address_by_descriptor receives (name, idx, false, true, null, desc)
         await page.evaluate((addr0) => { window.__hwMock.calls = []; window.__hwMock.nextMsVerifyAddr = addr0; }, msDestAddrs[0]);
-        await page.locator('#verify-hw-device').selectOption('bitbox');
-        assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), 'Verify on BitBox02');
+        await openVerifyPicker(page); await pickHw(page,'#verify-hw-device','bitbox');
+        assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), 'Show the address on my BitBox02');
         await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').click();
         await page.waitForFunction(() => /BitBox02/.test(document.querySelector('.ms-verify-0')?.textContent || '') && /device matches/i.test(document.querySelector('.ms-verify-0')?.textContent || ''), null, {timeout: 5000});
         calls = await page.evaluate(() => window.__hwMock.calls);
@@ -3452,7 +4268,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
           window.__hwMock.nextMsVerifyAddr = addr0;
           window.__hwMock.registerHook = async () => ({status: 'pending_user_confirmation'});
         }, msDestAddrs[0]);
-        await page.locator('#verify-hw-device').selectOption('ledger');
+        await openVerifyPicker(page); await pickHw(page,'#verify-hw-device','ledger');
         await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').click();
         await page.waitForFunction(() => /confirmation/i.test(document.querySelector('.ms-verify-0')?.textContent || ''), null, {timeout: 5000});
         calls = await page.evaluate(() => window.__hwMock.calls);
@@ -3465,8 +4281,8 @@ if (output) fs.mkdirSync(output, {recursive:true});
 
         // 8. Trezor preserves server-USB POST /wallets/new/verify-address and never calls browser register_wallet
         await page.evaluate(() => { window.__hwMock.calls = []; });
-        await page.locator('#verify-hw-device').selectOption('trezor');
-        assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), 'Show on Trezor');
+        await openVerifyPicker(page); await pickHw(page,'#verify-hw-device','trezor');
+        assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), 'Show the address on my Trezor');
         await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').click();
         await page.waitForFunction(() => /cosigner aaaaaaaa/.test(document.querySelector('.ms-verify-0')?.textContent || ''), null, {timeout: 5000});
         assert.deepEqual(trezorMsVerifyCalls, [{index: 0}], 'Trezor multisig verify still uses server-USB /wallets/new/verify-address');
@@ -3476,7 +4292,8 @@ if (output) fs.mkdirSync(output, {recursive:true});
         // 9. Coldcard & Jade show clean not-checked guidance and never call register_wallet or /verify-address
         for (const dev of ['coldcard', 'jade']) {
           await page.evaluate(() => { window.__hwMock.calls = []; });
-          await page.locator('#verify-hw-device').selectOption(dev);
+          await openVerifyPicker(page); await pickHw(page,'#verify-hw-device',dev);
+          assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), {coldcard: 'Show the address on my Coldcard', jade: 'Show the address on my Jade'}[dev]);
           await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').click();
           await page.waitForFunction(() => /not checked/i.test(document.querySelector('.ms-verify-0')?.textContent || ''), null, {timeout: 5000});
           calls = await page.evaluate(() => window.__hwMock.calls);
@@ -3494,7 +4311,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
         await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
         for (const dev of ['ledger', 'bitbox']) {
           await page.evaluate(() => { window.__hwMock.calls = []; });
-          await page.locator('#verify-hw-device').selectOption(dev);
+          await openVerifyPicker(page); await pickHw(page,'#verify-hw-device',dev);
           await page.locator('#new-verify-device-btn').click();
           await page.waitForFunction((label) => (document.getElementById('new-verify-device-msg')?.textContent || '').includes(label) && /device matches/i.test(document.getElementById('new-verify-device-msg')?.textContent || ''), dev === 'ledger' ? 'Ledger' : 'BitBox02', {timeout: 5000});
           calls = await page.evaluate(() => window.__hwMock.calls);
@@ -3505,19 +4322,52 @@ if (output) fs.mkdirSync(output, {recursive:true});
         // 11. Real #lock-btn click locks the vault cleanly and returns to Welcome (confirming full UI lock + unlock path)
         lockVaultSucceeds = true;
         openVaultSucceeds = true;
+        // first-box-run 09: locking in the middle of a connection test stops the progress requests.
+        await page.locator('#nav button.nv[data-s="connection"]').click();
+        await page.waitForSelector('#connect-retest:not(.hidden)', {timeout: 5000});
+        holdStatus = true; progressAnswer = {running:true,read:'pending',tor:'not_needed',servers:[]};
+        await page.locator('#connect-retest').click();
+        await page.waitForSelector('#conn-checks li[data-check="read"][data-state="now"]', {timeout: 5000});
         await page.locator('#lock-btn').click();
         await page.locator('#dlg-yes').click();
         await page.waitForSelector('#welcome:not(.hidden)', {timeout: 5000});
+        await page.waitForTimeout(300);
+        const asksLocked = requests.filter(r => r.path === '/api/chain/status/progress').length;
+        await page.waitForTimeout(2500);
+        assert.equal(requests.filter(r => r.path === '/api/chain/status/progress').length, asksLocked, 'no progress request behind the vault list');
+        holdStatus = false; progressAnswer = null; releaseStatus();
         await page.locator('.vault-item').first().click();
         await page.locator('#open-pass').fill('synthetic-password');
         await page.locator('#open-vault-btn').click();
         await page.waitForSelector('#welcome.hidden', {state: 'attached', timeout: 5000});
         lockVaultSucceeds = false;
+        // first-box-run follow-ups 06: locked from another tab in the middle of a test, the page is not
+        // loaded again. The closed vault's test answers behind the vault list; the vault opened next
+        // gets a test of its own, also when its first step is Wallets.
+        await page.locator('#nav button.nv[data-s="connection"]').click();
+        await page.waitForSelector('#connect-retest:not(.hidden)', {timeout: 5000});
+        holdStatus = true;
+        await page.locator('#connect-retest').click();
+        await page.waitForSelector('#connect-apply[data-state="testing"]', {timeout: 5000});
+        vaultLocked423 = true;
+        await page.locator('#nav button.nv[data-s="dash"]').click();
+        await page.waitForSelector('#welcome:not(.hidden)', {timeout: 5000});
+        holdStatus = false; releaseStatus();
+        await page.waitForTimeout(300);
+        walletRecords = []; coins = []; plan = null;
+        const testsLocked = requests.filter(r => r.path === '/api/chain/status' && r.pool !== null).length;
+        await page.locator('.vault-item').first().click();
+        await page.locator('#open-pass').fill('synthetic-password');
+        await page.locator('#open-vault-btn').click();
+        await page.waitForSelector('#welcome.hidden', {state: 'attached', timeout: 5000});
+        await page.locator('#nav button.nv[data-s="connection"]').click();
+        await page.waitForSelector('#connect-apply[data-state="ok"]', {timeout: 5000});
+        assert.equal(requests.filter(r => r.path === '/api/chain/status' && r.pool !== null).length, testsLocked + 1, 'the opened vault is tested, once');
 
         for (const r of requests.slice(t3vMark)) if (r.path === '/api/wallets/new/verify-address') r.deliberate = true;
       }
 
-      for(const r of requests.slice(slice3Mark)) if(/^\/api\/(wallets\/(old|new)\/(import-device|sync)|txs\/1\/submit-signed)$/.test(r.path)) r.deliberate=true;
+      for(const r of requests.slice(slice3Mark)) if(/^\/api\/(wallets\/(old|new)\/(import-device|import|sync)|txs\/1\/submit-signed)$/.test(r.path)) r.deliberate=true;
       mockHwJs=null;
     }
 

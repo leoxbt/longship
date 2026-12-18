@@ -7,6 +7,7 @@
 mod address_check;
 mod auth;
 mod broadcast_port;
+mod connection_test;
 pub mod detect;
 mod diagnostics;
 mod error;
@@ -36,7 +37,7 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
 
-pub use state::{AppState, ChainSettings, FoundServer};
+pub use state::{AppState, ChainSettings, FoundServer, StartosBoot};
 /// The local-node locality rule (D58), re-exported so the binary can refuse `--electrum-local`
 /// for a public or named host at parse time without a direct `chain` dependency.
 pub use chain::{
@@ -45,7 +46,7 @@ pub use chain::{
 };
 /// The Trezor explorer scan with its device boundary injectable (tests stub the device).
 pub use routes::{
-    cosigner_key_with, import_wallet_trezor_with, trezor_passphrase_get_with,
+    check_startos_mempool_link, cosigner_key_with, import_wallet_trezor_with, trezor_passphrase_get_with,
     trezor_passphrase_set_with, verify_multisig_address_with, xpub_scan_trezor_with,
     AccountDiscovery, CapturedDescriptor, CosignerKeyReq, CosignerKeyResp, CosignerReq,
     CosignerSummary, DeviceAccount, DevicePassphraseReq, DevicePassphraseResp,
@@ -76,6 +77,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/wallets", get(routes::list_wallets))
         .route("/wallets/old/utxos", get(routes::list_old_utxos))
         .route("/wallets/old/sync", post(routes::sync_old_wallet))
+        .route("/wallets/old/sync/progress", get(routes::sync_old_wallet_progress))
         .route("/plan/generate", post(routes::generate_plan))
         .route("/plan", get(routes::get_plan))
         .route("/plan/detail", get(routes::plan_detail))
@@ -121,6 +123,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/engine/resume", post(routes::engine_resume))
         // Chain node + Tor status (custom node, live Tor proof on demand).
         .route("/chain/status", get(routes::chain_status))
+        // The page's connection test as it runs (no I/O; the page polls it).
+        .route("/chain/status/progress", get(routes::chain_status_progress))
         .route("/chain/detect", post(routes::chain_detect))
         .route("/chain/fee", get(routes::chain_fee))
         .route("/chain/node", post(routes::set_chain_node))

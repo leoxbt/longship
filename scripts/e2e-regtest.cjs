@@ -378,34 +378,33 @@ async function main() {
   await page.waitForSelector('#ob-step-1:not(.hidden)');
   must('vault created and open', (await text('#workspace-vault')) === VAULT && (await api('/vault/status')).unlocked === true, VAULT);
   check('header names the vault network', (await text('#net-name')) === 'Regtest');
-  check('Regtest onboarding hides Step 2 and offers Continue to Wallets', await page.locator('#ob-step-ind-2').isHidden() && (await text('#ob-next-btn')) === 'Continue to Wallets →', await text('#ob-next-btn'));
+  check('Regtest onboarding hides Step 2 and its one button saves and tests', await page.locator('#ob-step-ind-2').isHidden() && (await text('#ob-next-btn')) === 'Save & test →', await text('#ob-next-btn'));
 
   // ---- 2. connect (onboarding Step 1 + dedicated Connection screen) ----
   setPhase('connect');
-  // The vault open runs a quiet test of the boot default (60401, direct); wait for its
-  // verdict before editing, as a user reading the strip would.
+  // The vault open runs a quiet test of the boot default (60401, direct). Step 1 is unfolded
+  // and names the step until a send route is chosen (first-box-run 08); wait for that first
+  // test to end before editing: the read controls are in view, or the found row is.
   await page.waitForFunction(() => {
-    const st = document.getElementById('connect-apply')?.getAttribute('data-state');
-    return st === 'ok' || st === 'bad';
+    const vis = el => !!el && el.getClientRects().length > 0;
+    return document.getElementById('connect-apply')?.getAttribute('data-state') !== 'testing'
+      && (vis(document.getElementById('wz-node-url')) || vis(document.querySelector('#conn-read-found .nd-row')));
   }, null, { timeout: 30000 });
-  check('boot default tested on vault open', (await page.locator('#connect-apply').getAttribute('data-state')) === 'ok', await text('#connect-status-detail'));
-  if (await page.locator('#conn-editor').isHidden()) {
-    await page.locator('#connect-edit-toggle').click();
-    await page.waitForSelector('#conn-editor:not(.hidden)');
-  }
+  check('a new vault has no send route selected and the button waits', (await page.locator('input[name="wz-send"]:checked').count()) === 0 && await page.locator('#ob-next-btn').isDisabled(), await text('#ob-step-1-hint'));
+  if (await page.locator('#wz-node-url').isHidden()) await page.getByRole('button', { name: 'Use a different server', exact: true }).click();
   await page.locator('input[name="wz-read"][value="local"]').check();
   await page.locator('#wz-node-url').fill(`tcp://127.0.0.1:${PROXY_PORT}`);
   await page.locator('input[name="wz-send"][value="same"]').check();
   check('unsaved connection is a draft', (await page.locator('#connect-apply').getAttribute('data-state')) === 'draft');
-  check('Continue to Wallets is gated until Save & test', await page.locator('#ob-next-btn').isDisabled());
-  await page.locator('#connect-save').click();
-  await page.waitForFunction(() => document.getElementById('connect-apply')?.getAttribute('data-state') === 'ok' && document.getElementById('connect-save')?.classList.contains('hidden'), null, { timeout: 30000 });
+  check('the one button reads Save & test until the saved connection has passed', (await text('#ob-next-btn')) === 'Save & test →' && !(await page.locator('#ob-next-btn').isDisabled()), await text('#ob-next-btn'));
+  await page.locator('#ob-next-btn').click();
+  await page.waitForFunction(() => document.getElementById('connect-apply')?.getAttribute('data-state') === 'ok' && document.getElementById('ob-next-btn')?.textContent === 'Continue to Wallets →' && !document.getElementById('ob-next-btn').disabled, null, { timeout: 30000 });
   const nodePost = posted.filter(p => p.path === '/api/chain/node').at(-1);
   check('the page posted own node + the proxy URL', nodePost && JSON.parse(nodePost.body).local === true && JSON.parse(nodePost.body).electrum_url === `tcp://127.0.0.1:${PROXY_PORT}`, `${nodePost?.body}`);
   check('Save & test passed', (await text('#connect-status-title')) === 'Connection works', await text('#connect-status-detail'));
   // On regtest every read goes through the regtest backend, so the strip and the status
   // route say "direct server" whatever the radio said; the saved URL is what must change.
-  check('status says the server responds, sends through the same server', /Reads: .* responding · Sends: through the same server/.test(await text('#connect-status-detail')));
+  check('status names the read server, sends through the same server', /^Reads: direct server · Sends: through the same server · tested /.test(await text('#connect-status-detail')));
   const chain = await api('/chain/status?probe=false');
   check('server holds the saved connection', chain.electrum_url === `tcp://127.0.0.1:${PROXY_PORT}` && chain.tor_enabled === false, `${chain.electrum_url} tor=${chain.tor_enabled} transport=${chain.transport}`);
   check('the proxy saw the test', proxy.connections > 0, `${proxy.connections} connections`);
@@ -428,8 +427,8 @@ async function main() {
   await page.locator('#old-xpub').fill(oldKey.tpub);
   await page.locator('#old-fp').fill(oldKey.fingerprint);
   await page.locator('#old-import-key').click();
-  await page.waitForFunction(() => /found \d+ coins?/.test(document.getElementById('old-msg').textContent), null, { timeout: 120000 });
-  const foundN = +(/found (\d+) coins?/.exec(await text('#old-msg'))[1]);
+  await page.waitForFunction(() => /Found \d+ coins?/.test(document.getElementById('old-msg').textContent), null, { timeout: 120000 });
+  const foundN = +(/Found (\d+) coins?/.exec(await text('#old-msg'))[1]);
   check('import scan found every funded coin', foundN === SCALE, `${foundN} of ${SCALE}`);
   await page.waitForFunction(b => document.getElementById('old-headline').textContent.includes(b), btc8(totalSats), { timeout: 30000 });
   check('headline shows the amount found', new RegExp(`${btc8(totalSats)}.*BTC`).test(await text('#old-headline')) && new RegExp(`${SCALE} coins?`).test(await text('#old-facts')), `${await text('#old-headline')} · ${await text('#old-facts')}`);
@@ -469,16 +468,16 @@ async function main() {
 
   // ---- 6. pace ----
   setPhase('pace');
-  await page.waitForSelector('#dial-chart svg.wb-trade', { state: 'attached', timeout: 60000 });
-  check('trade-off chart drawn', (await count('#dial-chart svg.wb-trade')) === 1 && (await count('#dial-chart .wb-mark-pt')) === 3);
+  await page.waitForSelector('#dial-chart .wb-trade', { state: 'attached', timeout: 60000 });
+  check('trade-off chart drawn', (await count('#dial-chart .wb-panel > svg')) === 3 && (await count('#dial-chart .wb-mark-pt')) === 3);
   await page.locator('#dial').fill('2');
   check('dial reads 2', (await text('#dial-v')) === '2' && /Pace 2 of 10/.test(await text('#plan-choice-summary')), await text('#plan-choice-summary'));
   await page.waitForFunction(() => document.getElementById('dial-preview').textContent.length > 10);
   await shot('pace');
   await page.locator('#generate-plan').click();
-  await page.waitForFunction(() => /plan generated/.test(document.getElementById('plan-gen-msg').textContent), null, { timeout: 120000 });
-  await page.waitForSelector('#wz-6:not(.hidden)', { timeout: 30000 });
-  check('plan generated', /plan generated/.test(await text('#plan-gen-msg')), (await text('#plan-gen-msg')).slice(0, 120));
+  // first-box-run 16: a created plan leaves nothing under the Create button; it opens Saved review.
+  await page.waitForSelector('#wz-6:not(.hidden)', { timeout: 120000 });
+  check('plan generated', (await text('#plan-gen-msg')) === '', (await text('#plan-gen-msg')).slice(0, 120));
 
   // ---- 7. review ----
   setPhase('review');
@@ -533,21 +532,31 @@ async function main() {
   await page.waitForFunction(() => document.getElementById('sign-done-n').textContent !== '—', null, { timeout: 30000 });
   check('nothing signed yet', (await text('#sign-done-n')) === '0' && new RegExp(`of ${N} signed and held`).test(await text('#sign-progress')));
   await page.locator('#build-all-btn').click();
-  await page.waitForFunction(n => document.querySelectorAll('#batch-psbts .psbt-row').length === n && !document.getElementById('psbt-download').classList.contains('hidden'), N, { timeout: 180000 });
+  await page.waitForFunction(n => document.querySelector('#psbt-zip span').textContent === `Download all ${n} (.zip)`, N, { timeout: 180000 });
   await page.locator('#sign-tab-ext').click();
   await page.waitForSelector('#sign-panel-ext:not(.hidden)');
-  const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#psbt-download').click()]);
+  check('no box per transaction in the dock', await page.locator('#sign-dock .psbt-row').count() === 0);
+  const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#psbt-txt').click()]);
   const psbtFile = path.join(OUT, download.suggestedFilename());
   await download.saveAs(psbtFile);
   const unsigned = fs.readFileSync(psbtFile, 'utf8').split('\n').map(s => s.trim()).filter(Boolean);
   check('downloaded one PSBT per transaction', unsigned.length === N && unsigned.every(p => p.startsWith('cHNidP')), download.suggestedFilename());
   const awaiting = await api('/txs/awaiting');
   check('download matches /txs/awaiting', awaiting.count === N && awaiting.items.every(i => unsigned.includes(i.psbt)));
+  // The .zip holds the same PSBTs as binary files: each one's bytes are in it, after the magic bytes.
+  const [zipDownload] = await Promise.all([page.waitForEvent('download'), page.locator('#psbt-zip').click()]);
+  const zipFile = path.join(OUT, zipDownload.suggestedFilename());
+  await zipDownload.saveAs(zipFile);
+  const zip = fs.readFileSync(zipFile);
+  check('the .zip ends with an end record for N files', zip.readUInt32LE(zip.length - 22) === 0x06054b50 && zip.readUInt16LE(zip.length - 12) === N, zipDownload.suggestedFilename());
+  check('the .zip holds every PSBT as it is', unsigned.every(p => zip.includes(Buffer.from(p, 'base64'))));
   await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async t => { window.__copied = t; } } }));
-  await page.locator('#batch-psbts [data-psbt-copy]').first().click();
-  check('copy button copies the first PSBT', unsigned.includes(await page.evaluate(() => window.__copied)));
+  await page.locator('#ext-one [data-psbt-copy]').click();
+  await page.waitForFunction(() => !!window.__copied, null, { timeout: 5000 });
+  check('the single row copies a prepared PSBT', unsigned.includes(await page.evaluate(() => window.__copied)));
   const signed = unsigned.map(p => { const r = cli(OLD, 'walletprocesspsbt', p); if (!r.complete) throw new Error('Core could not complete a PSBT'); return r.psbt; });
   check('Core signed every PSBT', signed.length === N);
+  await page.locator('#ext-paste-toggle').click();
   await page.locator('#batch-signed').fill(signed.join('\n'));
   await page.getByRole('button', { name: /Validate & hold signed results/ }).click();
   await page.waitForFunction(n => new RegExp(`^${n} signed & held`).test(document.getElementById('batch-msg').textContent), N, { timeout: 60000 });

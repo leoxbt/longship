@@ -12,6 +12,8 @@
 //!                                  [--tor-auth cookie|password|none]
 //!                                  [--tick-secs N]   (default 60; 0 = scheduler off)
 //!                                  [--keep-sending-after-restart]
+//!                                  [--startos [--startos-mempool URL]
+//!                                             [--startos-mempool-link URL]]
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,7 +30,8 @@ struct Config {
     /// `--electrum` names a trusted LOCAL node on this host / private network (the StartOS
     /// same-box electrs over the container bridge): direct connection, allowed on mainnet
     /// without the clearnet ack, transport label `local node`. Refused at parse time unless
-    /// the URL's host is a private-range IP literal, and refused together with `--tor` (D58).
+    /// the URL's host is a private-range IP literal or StartOS's `startos.internal`, and
+    /// refused together with `--tor` (D58).
     electrum_local: bool,
     /// The **broadcast pool** (D60/D62): public Electrum servers reached over Tor (SOCKS5,
     /// stream-isolated per send, a different server per send), used for
@@ -65,6 +68,16 @@ struct Config {
     /// carries on. Anyone who can read the vault directory can then open that vault. Off by
     /// default; the StartOS package turns it on.
     keep_sending_after_restart: bool,
+    /// `--startos`: this process runs as a StartOS service. "Detect my node" then tries the
+    /// saved node and the StartOS services only, and the page is told so.
+    startos: bool,
+    /// `--startos-mempool http://10.0.3.1:<port>`: where the server reaches Mempool over the
+    /// container bridge (the probe, dollar values). Plain http to a private or loopback IP
+    /// literal or to `startos.internal:<port>`; needs `--startos`.
+    startos_mempool: Option<String>,
+    /// `--startos-mempool-link <url>`: the Mempool address a browser can open (explorer
+    /// links). The saved-explorer rule applies; needs `--startos`.
+    startos_mempool_link: Option<String>,
 }
 
 /// Default heartbeat interval. Matches the StartOS package's default and `run.sh`. Idle beats
@@ -97,6 +110,9 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Config, String
         token_file: None,
         create: false, // opt in with --create — never create a vault from a typo'd --db
         keep_sending_after_restart: false, // D123: opt in (the StartOS package does)
+        startos: false,
+        startos_mempool: None,
+        startos_mempool_link: None,
     };
     let mut args = args.peekable();
     while let Some(a) = args.next() {
@@ -163,6 +179,19 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Config, String
             "--tor-socks5" => cfg.tor_socks5 = Some(value("--tor-socks5", &mut args)?),
             "--token-file" => cfg.token_file = Some(PathBuf::from(value("--token-file", &mut args)?)),
             "--keep-sending-after-restart" => cfg.keep_sending_after_restart = true,
+            "--startos" => cfg.startos = true,
+            "--startos-mempool" => {
+                let v = value("--startos-mempool", &mut args)?;
+                cfg.startos_mempool = Some(
+                    server::detect::check_startos_mempool_url(&v).map_err(|e| format!("--startos-mempool: {e}"))?,
+                );
+            }
+            "--startos-mempool-link" => {
+                let v = value("--startos-mempool-link", &mut args)?;
+                cfg.startos_mempool_link = Some(
+                    server::check_startos_mempool_link(&v).map_err(|e| format!("--startos-mempool-link: {e}"))?,
+                );
+            }
             "--tick-secs" => {
                 let v = value("--tick-secs", &mut args)?;
                 cfg.tick_secs = v.parse().map_err(|_| format!("--tick-secs must be a number, got '{v}'"))?;
@@ -190,6 +219,15 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Config, String
     for url in &cfg.broadcast_pool {
         server::check_broadcast_electrum_url_for(url, cfg.network)
             .map_err(|e| format!("--broadcast-electrum: {e}"))?;
+    }
+    // After the loop: --startos may come in any position.
+    if !cfg.startos {
+        if cfg.startos_mempool.is_some() {
+            return Err("--startos-mempool requires --startos".into());
+        }
+        if cfg.startos_mempool_link.is_some() {
+            return Err("--startos-mempool-link requires --startos".into());
+        }
     }
     if cfg.electrum_local {
         // A local node is a direct connection by definition — never both.
@@ -455,6 +493,10 @@ async fn main() {
     // D123: the vault whose plan was sending opens by itself after a restart (server::run
     // does it before listening). Never for the `--db` dev path: that vault is already open.
     state.set_keep_sending_after_restart(cfg.keep_sending_after_restart);
+    state.set_startos(cfg.startos.then(|| server::StartosBoot {
+        mempool: cfg.startos_mempool.clone(),
+        mempool_link: cfg.startos_mempool_link.clone(),
+    }));
 
     // Headless/service runs (StartOS): expose the per-run token via a 0600 file the service
     // wrapper can surface (Properties panel) — nobody is reading the printed URL there.
@@ -641,6 +683,136 @@ mod tests {
             .err()
             .expect("a public IP is refused");
         assert!(e.contains("public address"), "{e}");
+    }
+
+    /// Newer StartOS names its container bridge: `startos.internal:<port>` (SDK 5.0.0) where it
+    /// gave `10.0.3.1:<port>`. Both bridge flags take that exact name. What it resolves to is
+    /// checked at each connection, so the flags look nothing up.
+    #[test]
+    fn bridge_flags_accept_startos_internal_and_no_other_name() {
+        let cfg = parse_args_from(args(&[
+            "--network", "bitcoin", "--electrum", "tcp://startos.internal:49517", "--electrum-local",
+            "--startos", "--startos-mempool", "http://startos.internal:49720/",
+        ]))
+        .unwrap();
+        assert!(cfg.electrum_local);
+        assert_eq!(cfg.electrum, "tcp://startos.internal:49517");
+        assert_eq!(cfg.startos_mempool.as_deref(), Some("http://startos.internal:49720"));
+
+        for bad in [
+            "tcp://startos:49517",
+            "tcp://electrs.startos:49517",
+            "tcp://electrs.startos.internal:49517",
+            "tcp://startos.internal.example.com:49517",
+            "tcp://startos.internal.:49517",
+            "tcp://STARTOS.INTERNAL:49517",
+            "tcp://user@startos.internal:49517",
+            "tcp://startos.internal@example.com:49517",
+            "tcp://startos.internal:1@example.com:49517",
+            "tcp://startos.internal:49517/x",
+            "tcp://startos.internal:+49517",
+            "tcp://startos.internal:0",
+            "tcp://startos.internal",
+            "ssl://startos.internal:49517",
+        ] {
+            let e = parse_args_from(args(&["--electrum", bad, "--electrum-local"])).err().unwrap_or_else(|| panic!("{bad} must be refused"));
+            assert!(e.starts_with("--electrum-local: "), "{bad}: {e}");
+        }
+        for bad in [
+            "http://startos:49720",
+            "http://mempool.startos.internal:49720",
+            "http://startos.internal.example.com:49720",
+            "http://startos.internal.:49720",
+            "http://STARTOS.INTERNAL:49720",
+            "http://user@startos.internal:49720",
+            "http://startos.internal:49720/api",
+            "http://startos.internal:0",
+            "http://startos.internal",
+            "http://[startos.internal]:49720",
+            "https://startos.internal:49720",
+        ] {
+            let e = parse_args_from(args(&["--startos", "--startos-mempool", bad])).err().unwrap_or_else(|| panic!("{bad} must be refused"));
+            assert!(e.starts_with("--startos-mempool: "), "{bad}: {e}");
+        }
+        // A browser cannot open the name, and a public broadcast server is never the box itself.
+        assert!(parse_args_from(args(&["--startos", "--startos-mempool-link", "http://startos.internal:49720"])).is_err());
+        let e = parse_args_from(args(&["--network", "signet", "--broadcast-electrum", "tcp://startos.internal:49517"])).err().expect("refused");
+        assert!(e.contains("this StartOS box"), "{e}");
+    }
+
+    /// The StartOS wrapper's flags: `--startos`, where the server reaches Mempool over the
+    /// bridge, and the address a browser opens. Each bad value is refused at start with a
+    /// message naming the flag.
+    #[test]
+    fn startos_flags_parse_and_each_bad_value_is_refused_by_name() {
+        let cfg = parse_args_from(args(&[])).unwrap();
+        assert_eq!((cfg.startos, cfg.startos_mempool, cfg.startos_mempool_link), (false, None, None));
+        let cfg = parse_args_from(args(&["--startos"])).unwrap();
+        assert_eq!((cfg.startos, cfg.startos_mempool, cfg.startos_mempool_link), (true, None, None));
+
+        // Order-independent; the bridge address is kept without a trailing slash, the link with one.
+        let cfg = parse_args_from(args(&[
+            "--startos-mempool", "http://10.0.3.1:49720/",
+            "--startos-mempool-link", "https://mempool-abc.local",
+            "--startos",
+        ]))
+        .unwrap();
+        assert!(cfg.startos);
+        assert_eq!(cfg.startos_mempool.as_deref(), Some("http://10.0.3.1:49720"));
+        assert_eq!(cfg.startos_mempool_link.as_deref(), Some("https://mempool-abc.local/"));
+        let cfg = parse_args_from(args(&["--startos", "--startos-mempool", "http://127.0.0.1:3006"])).unwrap();
+        assert_eq!(cfg.startos_mempool.as_deref(), Some("http://127.0.0.1:3006"));
+        let cfg = parse_args_from(args(&["--startos", "--startos-mempool-link", "http://abcdef.onion/"])).unwrap();
+        assert_eq!(cfg.startos_mempool_link.as_deref(), Some("http://abcdef.onion/"));
+
+        let refused = |line: &[&str]| parse_args_from(args(line)).err().unwrap_or_else(|| panic!("{line:?} must be refused"));
+        // Each Mempool flag needs --startos.
+        assert_eq!(refused(&["--startos-mempool", "http://10.0.3.1:49720"]), "--startos-mempool requires --startos");
+        assert_eq!(refused(&["--startos-mempool-link", "https://mempool-abc.local/"]), "--startos-mempool-link requires --startos");
+        // --startos-mempool: plain http to a private or loopback IP literal.
+        assert_eq!(
+            refused(&["--startos", "--startos-mempool", "https://10.0.3.1:49720"]),
+            "--startos-mempool: 'https://10.0.3.1:49720' must start with http:// (the StartOS bridge is plain HTTP, e.g. http://10.0.3.1:49720)"
+        );
+        assert_eq!(
+            refused(&["--startos", "--startos-mempool", "http://8.8.8.8:49720"]),
+            "--startos-mempool: '8.8.8.8' is a public address: only a private or loopback IP is accepted"
+        );
+        assert_eq!(
+            refused(&["--startos", "--startos-mempool", "http://mempool.embassy:8080"]),
+            "--startos-mempool: 'mempool.embassy' is neither an IP address nor startos.internal: use the address StartOS gives the service (e.g. http://10.0.3.1:49720)"
+        );
+        assert_eq!(
+            refused(&["--startos", "--startos-mempool", "http://10.0.3.1:49720/api"]),
+            "--startos-mempool: 'http://10.0.3.1:49720/api' must be just http://ip[:port], with no path, credentials, query or fragment"
+        );
+        assert_eq!(
+            refused(&["--startos", "--startos-mempool", "http://10.0.3.1:port"]),
+            "--startos-mempool: 'http://10.0.3.1:port' has a port that is not a number"
+        );
+        // A bracketed IPv6 address takes a port or nothing after the bracket.
+        let cfg = parse_args_from(args(&["--startos", "--startos-mempool", "http://[::1]:3006"])).unwrap();
+        assert_eq!(cfg.startos_mempool.as_deref(), Some("http://[::1]:3006"));
+        assert_eq!(
+            refused(&["--startos", "--startos-mempool", "http://[::1]junk"]),
+            "--startos-mempool: 'http://[::1]junk' has text after ']' that is not a port"
+        );
+        assert_eq!(
+            refused(&["--startos", "--startos-mempool", "http://[::1]3006"]),
+            "--startos-mempool: 'http://[::1]3006' has text after ']' that is not a port"
+        );
+        assert_eq!(refused(&["--startos", "--startos-mempool"]), "--startos-mempool requires a value");
+        // --startos-mempool-link: the explorer rule (the user's own explorer only).
+        assert_eq!(
+            refused(&["--startos", "--startos-mempool-link", "https://mempool.space/"]),
+            "--startos-mempool-link: 'mempool.space' is not your own explorer: use a private IP (10/8, 172.16/12, 192.168/16), localhost, a .local LAN name \
+             or a .onion — a public explorer learns every address and transaction you click"
+        );
+        assert_eq!(
+            refused(&["--startos", "--startos-mempool-link", "mempool-abc.local"]),
+            "--startos-mempool-link: explorer URL must start with http:// or https:// (e.g. https://192.168.1.10:4080/)"
+        );
+        assert_eq!(refused(&["--startos", "--startos-mempool-link", ""]), "--startos-mempool-link: the address is empty");
     }
 
     /// Audit F6: the scheduler — the privacy mechanism — is ON by default; `0` is the

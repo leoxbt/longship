@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chain::{ChainBackend, TorAuth, TorControlConfig};
 use store::Store;
@@ -35,7 +35,7 @@ pub struct ChainSettings {
     /// The electrum server is a trusted **local node** on this host / private network (the
     /// StartOS same-box electrs over the container bridge): direct connection, no Tor, no
     /// clearnet ack — allowed on mainnet because `chain::ChainBackend::local` proves the host
-    /// is a private-range IP literal. Seeded by `--electrum-local`; persisted per vault like
+    /// is a private-range IP literal (or `startos.internal`, checked when it connects). Seeded by `--electrum-local`; persisted per vault like
     /// the other node settings. Tor, when enabled, always wins over this flag (D58).
     pub electrum_local: bool,
     /// The **broadcast pool** (D60/D62): public Electrum servers reached over Tor for
@@ -53,6 +53,27 @@ pub struct ChainSettings {
     /// node); the app cannot see Core's settings, so it is recorded as declared, never as
     /// verified.
     pub node_private_broadcast: bool,
+}
+
+/// `--startos`: this process runs as a StartOS service, with what the wrapper told it about
+/// the other services on the box. Boot flags only, never persisted: StartOS assigns ports at
+/// run time, so a saved address would go stale when a service is reinstalled.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartosBoot {
+    /// `--startos-mempool`: where the server reaches Mempool over the container bridge
+    /// (`http://10.0.3.1:<port>` or `http://startos.internal:<port>`), for the detect probe and for dollar values.
+    pub mempool: Option<String>,
+    /// `--startos-mempool-link`: the Mempool address a browser can open, for explorer links.
+    pub mempool_link: Option<String>,
+}
+
+/// The box's own node at the address this process was started with, offered to a vault that
+/// saved another port of the same host ([`AppState::offered_node`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OfferedNode {
+    pub electrum_url: String,
+    /// The local flag the boot default carries; saved together with the address.
+    pub electrum_local: bool,
 }
 
 /// Setting keys (single place; stored in the vault's `settings` table).
@@ -249,6 +270,13 @@ pub struct AppState {
     /// a discovery is network-tagged and its result is written only into the vault that
     /// started it (lifecycle generation unchanged).
     pub(crate) discovery: Mutex<DiscoveryState>,
+    /// The page's connection test in flight, or the last one that finished (first-box-run
+    /// 05). Cleared when the vault is locked or switched.
+    pub(crate) connection_test: Arc<crate::connection_test::Progress>,
+    /// The source scans in flight, oldest first (first-box-run 04): each `POST
+    /// /wallets/old/sync` adds one and removes it when it answers. A count per scan and
+    /// nothing else: no address, script or index is kept here.
+    scans: Mutex<Vec<RunningScan>>,
     /// Servers contacted by the directory check or a discovery (`host:port`), so the
     /// audit trail's contact table can name their role: neither reads nor sends.
     pub(crate) directory_contacts: Mutex<std::collections::BTreeSet<String>>,
@@ -287,6 +315,8 @@ pub struct AppState {
     /// saved beside it (`<db>.resume`) and the next boot opens it by itself, screen-locked.
     /// Off by default; the StartOS package turns it on (`--keep-sending-after-restart`).
     keep_sending_after_restart: AtomicBool,
+    /// `--startos` and what the wrapper named with it; `None` off StartOS. Set once at boot.
+    startos: Mutex<Option<StartosBoot>>,
     /// D122: since when (unix) the server a send would go to has been found catching up
     /// (its tip far behind the clock) — the audit trail gets one line when it starts and
     /// one when it ends, never one per held beat.
@@ -314,6 +344,50 @@ pub struct BackgroundNote {
     /// What is left for the user, in plain words (empty when settled).
     pub detail: String,
     pub at: u64,
+}
+
+/// One source scan in flight: whose it is, when it began, how far it is.
+struct RunningScan {
+    vault_uuid: String,
+    started_at: u64,
+    checked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A source scan's place among the scans in flight, held by the request that runs it and
+/// by the scan. The scan counts through [`Self::counter`]; dropping the ticket ends the
+/// scan's progress, however the request ends.
+pub struct ScanTicket {
+    state: Arc<AppState>,
+    checked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ScanTicket {
+    /// The scan's own count of addresses asked about; the scan adds to it.
+    pub fn counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.checked.clone()
+    }
+
+    /// Addresses asked about so far.
+    pub fn checked(&self) -> usize {
+        self.checked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for ScanTicket {
+    fn drop(&mut self) {
+        // A poisoned list is still a list: the entry must go either way.
+        let mut scans = self.state.scans.lock().unwrap_or_else(|e| e.into_inner());
+        scans.retain(|s| !Arc::ptr_eq(&s.checked, &self.checked));
+    }
+}
+
+/// How far the open vault's source scan is, as `GET /wallets/old/sync/progress` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
+pub struct ScanProgress {
+    pub running: bool,
+    /// Addresses asked about so far, across every active source descriptor.
+    pub checked: usize,
+    pub started_at: Option<u64>,
 }
 
 /// A server discovery (D99) as the status surface reports it.
@@ -490,6 +564,8 @@ impl AppState {
             trail: Mutex::new(crate::trail::TrailState::starting(unix_now())),
             failed_opens: std::sync::atomic::AtomicU64::new(0),
             discovery: Mutex::new(DiscoveryState::default()),
+            connection_test: Arc::default(),
+            scans: Mutex::new(Vec::new()),
             directory_contacts: Mutex::new(std::collections::BTreeSet::new()),
             pool_memory_dirty: AtomicBool::new(false),
             build_batch: Mutex::new(None),
@@ -499,6 +575,7 @@ impl AppState {
             node_not_ready_holds: Mutex::new(std::collections::HashMap::new()),
             vault_key: Mutex::new(None),
             keep_sending_after_restart: AtomicBool::new(false),
+            startos: Mutex::new(None),
             send_server_catching_up: Mutex::new(None),
             address_check_unavailable: Mutex::new(None),
             address_used_stops: std::sync::atomic::AtomicUsize::new(0),
@@ -575,6 +652,8 @@ impl AppState {
             trail: Mutex::new(crate::trail::TrailState::starting(unix_now())),
             failed_opens: std::sync::atomic::AtomicU64::new(0),
             discovery: Mutex::new(DiscoveryState::default()),
+            connection_test: Arc::default(),
+            scans: Mutex::new(Vec::new()),
             directory_contacts: Mutex::new(std::collections::BTreeSet::new()),
             pool_memory_dirty: AtomicBool::new(false),
             build_batch: Mutex::new(None),
@@ -584,6 +663,7 @@ impl AppState {
             node_not_ready_holds: Mutex::new(std::collections::HashMap::new()),
             vault_key: Mutex::new(None),
             keep_sending_after_restart: AtomicBool::new(false),
+            startos: Mutex::new(None),
             send_server_catching_up: Mutex::new(None),
             address_check_unavailable: Mutex::new(None),
             address_used_stops: std::sync::atomic::AtomicUsize::new(0),
@@ -603,6 +683,8 @@ impl AppState {
     /// atomic with respect to them.
     fn bump_generation(&self) {
         self.lifecycle.fetch_add(1, Ordering::SeqCst);
+        // A connection test's progress (server addresses, results) ends with the session.
+        self.connection_test.clear();
         // D121: a finished Prepare batch's record (coin names, reasons) belongs to the
         // session that just ended. A running one keeps its slot — only one batch may run —
         // and drops its record itself when it ends. Lock order: store → build_batch.
@@ -742,6 +824,16 @@ impl AppState {
     /// Is a broadcast pool configured (D60/D62)?
     pub fn broadcast_split(&self) -> bool {
         !self.chain_settings().broadcast_pool.is_empty()
+    }
+
+    /// Does the open vault hold a send route of its own? What `load_chain_settings` reads as
+    /// one: the pool key, also `[]` (sends go where reads go), or the pre-D62 single server.
+    /// False for the boot default and while no vault is open.
+    pub fn send_route_saved(&self) -> bool {
+        let Ok(store) = self.store_guard() else { return false };
+        [setting_keys::BROADCAST_POOL, setting_keys::BROADCAST_ELECTRUM_URL]
+            .iter()
+            .any(|k| matches!(store.get_setting(k), Ok(Some(_))))
     }
 
     /// D119: sends go through the user's own node and the user declared it uses Core's
@@ -1122,6 +1214,36 @@ impl AppState {
             .unwrap_or_else(|| "tcp://127.0.0.1:60401".to_string())
     }
 
+    /// The box's own node at the boot address, when this vault reads from another port of the
+    /// same host: StartOS gives a reinstalled electrs a new port, and the vault keeps the one
+    /// it saved. An offer only. The vault does not record which boot address it was saved
+    /// against, so a node that moved cannot be told from another server on the same box chosen
+    /// on purpose, and only the user can say which it is.
+    ///
+    /// `None` off StartOS, for a saved server on another host, over Tor or not marked local,
+    /// when the boot node is not a local one, and for a vault of another network than the boot
+    /// address serves.
+    pub fn offered_node(&self) -> Option<OfferedNode> {
+        self.startos()?;
+        let boot = &self.boot_chain;
+        if !boot.electrum_local || self.network() != self.boot_network {
+            return None;
+        }
+        if self.use_tor() || !self.chain_settings().electrum_local {
+            return None;
+        }
+        // A local node is an IP literal with a port, or StartOS's name for its bridge
+        // (`chain::check_local_electrum_url`). That name and the bridge's IP are the same box:
+        // a vault saved before StartOS used the name is offered the new port too.
+        let addr = |url: &str| {
+            chain::own_node_addr(url.strip_prefix("tcp://").or_else(|| url.strip_prefix("ssl://"))?.trim_end_matches('/'))
+        };
+        let boot_url = boot.electrum_url.as_deref()?;
+        let (offered, saved) = (addr(boot_url)?, addr(&self.electrum_url())?);
+        (offered.ip() == saved.ip() && offered.port() != saved.port())
+            .then(|| OfferedNode { electrum_url: boot_url.to_string(), electrum_local: true })
+    }
+
     /// Whether Tor is in effect right now (persisted override, else the boot default).
     pub fn use_tor(&self) -> bool {
         // Default true for mainnet (Tor-by-default), false elsewhere (regtest direct). The boot
@@ -1140,8 +1262,8 @@ impl AppState {
     /// - Other networks: Tor unless `use_tor()` is false. Tor is checked FIRST — if anything
     ///   says Tor, it is Tor; the local-node flag never overrides it.
     /// - Tor off + `electrum_local` → `Local` (re-validated here: the URL's host must be a
-    ///   private-range IP literal, else the call fails closed — no fall-through to a clearnet
-    ///   path the user never acknowledged).
+    ///   private-range IP literal or `startos.internal`, else the call fails closed — no
+    ///   fall-through to a clearnet path the user never acknowledged).
     /// - Tor off otherwise → a custom clearnet node via `direct_mainnet_acknowledged`
     ///   (mainnet: requires the stored ack; enforced again here so a stale/partial write can't
     ///   bypass it).
@@ -1231,6 +1353,28 @@ impl AppState {
             return Err(no_vault_error());
         }
         Ok(StoreGuard { guard })
+    }
+
+    /// Register a source scan of the vault `vault_uuid` as in flight, from now.
+    pub fn begin_scan(self: &Arc<Self>, vault_uuid: &str) -> ScanTicket {
+        let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut scans = self.scans.lock().unwrap_or_else(|e| e.into_inner());
+        scans.push(RunningScan { vault_uuid: vault_uuid.to_string(), started_at: unix_now(), checked: checked.clone() });
+        ScanTicket { state: self.clone(), checked }
+    }
+
+    /// The progress of the vault's source scan: the one started last when several run;
+    /// the idle answer when none does. A scan of another vault is never reported.
+    pub fn scan_progress(&self, vault_uuid: &str) -> ScanProgress {
+        let scans = self.scans.lock().unwrap_or_else(|e| e.into_inner());
+        match scans.iter().rev().find(|s| s.vault_uuid == vault_uuid) {
+            Some(s) => ScanProgress {
+                running: true,
+                checked: s.checked.load(std::sync::atomic::Ordering::Relaxed),
+                started_at: Some(s.started_at),
+            },
+            None => ScanProgress::default(),
+        }
     }
 
     /// Whether a vault is currently open.
@@ -1772,6 +1916,8 @@ impl AppState {
     pub fn lock_screen(&self) -> bool {
         let Ok(guard) = self.store.lock() else { return false };
         let Some(store) = guard.as_ref() else { return false };
+        // A connection test's progress is the page's; the page is gone until the password.
+        self.connection_test.clear();
         if !self.screen_locked.swap(true, Ordering::SeqCst) {
             let _ = store.conn().execute(
                 "INSERT INTO events (kind, detail) VALUES ('vault.screen_locked', 'the screen was locked — the plan keeps sending, confirming and completing in the background; the vault opens again with its password')",
@@ -1807,6 +1953,30 @@ impl AppState {
     /// `--keep-sending-after-restart`; the StartOS package passes it).
     pub fn set_keep_sending_after_restart(&self, on: bool) {
         self.keep_sending_after_restart.store(on, Ordering::SeqCst);
+    }
+
+    /// The StartOS boot flags, or `None` when the process does not run as a StartOS service.
+    pub fn startos(&self) -> Option<StartosBoot> {
+        self.startos.lock().ok().and_then(|s| s.clone())
+    }
+
+    /// `--startos-mempool`: where the server reaches the StartOS Mempool, when it was named.
+    pub fn startos_mempool(&self) -> Option<String> {
+        self.startos().and_then(|s| s.mempool)
+    }
+
+    /// The source a price fetch contacts for the saved `source`: itself, except the StartOS
+    /// Mempool, which is saved by name and becomes the `--startos-mempool` address here (an
+    /// error when the app was started without one).
+    pub fn price_fetch_source(&self, source: &chain::price::PriceSource) -> Result<chain::price::PriceSource, String> {
+        source.resolve(self.startos_mempool().as_deref())
+    }
+
+    /// Boot only (`--startos`, `--startos-mempool`, `--startos-mempool-link`).
+    pub fn set_startos(&self, startos: Option<StartosBoot>) {
+        if let Ok(mut s) = self.startos.lock() {
+            *s = startos;
+        }
     }
 
     /// D123: make the saved key beside the open vault match what its plan needs. While the
@@ -2664,6 +2834,104 @@ mod tests {
         let s = AppState::new(c, Network::Bitcoin, "tok".into(), boot);
         assert_eq!(s.chain_backend().unwrap().electrum_url(), "tcp://192.168.1.9:50001");
         assert_eq!(s.chain_backend().unwrap().transport_label(), "local node");
+    }
+
+    /// On StartOS a vault that saved the box's node at a port it no longer has is offered the
+    /// boot address; it keeps reading from the saved one until it is told otherwise. Every
+    /// other saved server is left alone, with no offer.
+    #[test]
+    fn a_vault_on_another_port_of_the_box_is_offered_the_boot_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let boot = ChainSettings {
+            electrum_url: Some("tcp://10.0.3.1:50011".into()),
+            tor_enabled: Some(false),
+            electrum_local: true,
+            ..Default::default()
+        };
+        // A vault with `saved` = (url, tor, local), or nothing saved, on the given boot.
+        let open = |name: &str, saved: Option<(&str, bool, bool)>, boot: &ChainSettings, startos: bool| {
+            let store = store::Store::open(&dir.path().join(name), "pw").unwrap();
+            if let Some((url, tor, local)) = saved {
+                store.set_setting(setting_keys::ELECTRUM_URL, url).unwrap();
+                store.set_setting(setting_keys::TOR_ENABLED, &tor.to_string()).unwrap();
+                store.set_setting(setting_keys::ELECTRUM_LOCAL, &local.to_string()).unwrap();
+            }
+            let s = AppState::new(store, Network::Bitcoin, "tok".into(), boot.clone());
+            s.set_startos(startos.then(StartosBoot::default));
+            s
+        };
+
+        let moved = open("moved.db", Some(("tcp://10.0.3.1:50001", false, true)), &boot, true);
+        assert_eq!(
+            moved.offered_node(),
+            Some(OfferedNode { electrum_url: "tcp://10.0.3.1:50011".into(), electrum_local: true })
+        );
+        assert_eq!(moved.chain_backend().unwrap().electrum_url(), "tcp://10.0.3.1:50001", "the vault wins");
+
+        for (name, saved) in [
+            ("nothing-saved.db", None),
+            ("same.db", Some(("tcp://10.0.3.1:50011", false, true))),
+            ("same-port-tls.db", Some(("ssl://10.0.3.1:50011", false, true))),
+            ("same-by-name.db", Some(("tcp://startos.internal:50011", false, true))),
+            ("other-host.db", Some(("tcp://192.168.1.9:50001", false, true))),
+            ("longer-host.db", Some(("tcp://10.0.3.10:50001", false, true))),
+            ("onion.db", Some(("tcp://abc.onion:50001", true, false))),
+            ("box-over-tor.db", Some(("tcp://10.0.3.1:50001", true, true))),
+            ("not-local.db", Some(("tcp://10.0.3.1:50001", false, false))),
+        ] {
+            assert_eq!(open(name, saved, &boot, true).offered_node(), None, "{name}");
+        }
+
+        // A newer StartOS names its bridge. The name and 10.0.3.1 are the same box, so a vault
+        // saved under either is offered the boot address when the port moved, and only then.
+        let by_name = ChainSettings { electrum_url: Some("tcp://startos.internal:50011".into()), ..boot.clone() };
+        for (name, saved, boot, offered) in [
+            ("ip-then-name.db", "tcp://10.0.3.1:50001", &by_name, Some("tcp://startos.internal:50011")),
+            ("name-then-name.db", "tcp://startos.internal:50001", &by_name, Some("tcp://startos.internal:50011")),
+            ("name-then-ip.db", "tcp://startos.internal:50001", &boot, Some("tcp://10.0.3.1:50011")),
+            ("same-ip-then-name.db", "tcp://10.0.3.1:50011", &by_name, None),
+            ("same-name.db", "tcp://startos.internal:50011", &by_name, None),
+            ("lan-then-name.db", "tcp://192.168.1.9:50001", &by_name, None),
+        ] {
+            let s = open(name, Some((saved, false, true)), boot, true);
+            assert_eq!(s.offered_node().map(|o| o.electrum_url).as_deref(), offered, "{name}");
+            assert_eq!(s.chain_backend().unwrap().electrum_url(), saved, "{name}: the vault wins");
+        }
+
+        let old = Some(("tcp://10.0.3.1:50001", false, true));
+        assert_eq!(open("off-startos.db", old, &boot, false).offered_node(), None, "not on StartOS");
+        let not_local = ChainSettings { electrum_local: false, ..boot.clone() };
+        assert_eq!(open("boot-not-local.db", old, &not_local, true).offered_node(), None, "the boot node is not the box's own");
+    }
+
+    /// The boot address is a server of the boot network: a vault of another network is never
+    /// offered it, and a locked app offers nothing.
+    #[test]
+    fn the_boot_address_is_offered_on_its_own_network_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let boot = ChainSettings {
+            electrum_url: Some("tcp://10.0.3.1:50011".into()),
+            tor_enabled: Some(false),
+            electrum_local: true,
+            ..Default::default()
+        };
+        let s = AppState::locked(Network::Bitcoin, "tok".into(), boot, dir.path().to_path_buf());
+        s.set_startos(Some(StartosBoot::default()));
+        for (name, network, offered) in [
+            ("main.db", Network::Bitcoin, Some("tcp://10.0.3.1:50011")),
+            ("signet.db", Network::Signet, None),
+        ] {
+            let path = dir.path().join(name);
+            let store = AppState::create_stamped(&path, "pw", network).unwrap();
+            store.set_setting(setting_keys::ELECTRUM_URL, "tcp://10.0.3.1:60601").unwrap();
+            store.set_setting(setting_keys::TOR_ENABLED, "false").unwrap();
+            store.set_setting(setting_keys::ELECTRUM_LOCAL, "true").unwrap();
+            drop(store);
+            s.unlock(&path, "pw").unwrap();
+            assert_eq!(s.offered_node().map(|o| o.electrum_url).as_deref(), offered, "{name}");
+            s.lock();
+            assert_eq!(s.offered_node(), None, "{name}, locked");
+        }
     }
 
     /// Locking a vault must reset the live chain settings to the BOOT defaults: vault A's custom node URL and clearnet ack must never

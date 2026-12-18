@@ -25,15 +25,25 @@ pub enum PriceSource {
     Coinbase,
     /// A mempool instance (`http(s)://host[:port]/`): `GET <base>api/v1/prices` → `USD`.
     Mempool(String),
+    /// The Mempool service on the same StartOS box, by name. It has no address of its own:
+    /// StartOS assigns the port at run time, so [`Self::resolve`] turns it into a
+    /// [`Self::Mempool`] from the boot flag at each fetch.
+    StartosMempool,
 }
 
+/// The stored name of [`PriceSource::StartosMempool`].
+const STARTOS_MEMPOOL: &str = "startos-mempool";
+const STARTOS_MEMPOOL_MISSING: &str =
+    "the StartOS Mempool is not available: this app was not started with --startos-mempool";
+
 impl PriceSource {
-    /// Parse the stored setting: `kraken`, `coinbase`, or a mempool base URL.
+    /// Parse the stored setting: `kraken`, `coinbase`, `startos-mempool`, or a mempool base URL.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let s = raw.trim();
         match s {
             "kraken" => Ok(Self::Kraken),
             "coinbase" => Ok(Self::Coinbase),
+            STARTOS_MEMPOOL => Ok(Self::StartosMempool),
             _ => {
                 let (_, host, _, _) = split_url(s)?;
                 if host.is_empty() {
@@ -50,6 +60,21 @@ impl PriceSource {
             Self::Kraken => "kraken".into(),
             Self::Coinbase => "coinbase".into(),
             Self::Mempool(base) => base.clone(),
+            Self::StartosMempool => STARTOS_MEMPOOL.into(),
+        }
+    }
+
+    /// The source a fetch contacts: itself, except the StartOS Mempool, which becomes the
+    /// mempool at `startos_mempool` (the `--startos-mempool` address) or an error when the
+    /// app was started without one.
+    pub fn resolve(&self, startos_mempool: Option<&str>) -> Result<Self, String> {
+        match self {
+            Self::StartosMempool => {
+                let base = startos_mempool.ok_or(STARTOS_MEMPOOL_MISSING)?;
+                split_url(base)?;
+                Ok(Self::Mempool(format!("{}/", base.trim_end_matches('/'))))
+            }
+            other => Ok(other.clone()),
         }
     }
 
@@ -59,6 +84,7 @@ impl PriceSource {
             Self::Kraken => "Kraken".into(),
             Self::Coinbase => "Coinbase".into(),
             Self::Mempool(base) => split_url(base).map(|(_, h, _, _)| format!("mempool at {h}")).unwrap_or_else(|_| "mempool".into()),
+            Self::StartosMempool => "StartOS mempool".into(),
         }
     }
 
@@ -71,6 +97,7 @@ impl PriceSource {
                 let (tls, host, port, path) = split_url(base)?;
                 Ok((tls, host, port, format!("{}api/v1/prices", if path.ends_with('/') { path } else { format!("{path}/") })))
             }
+            Self::StartosMempool => Err(STARTOS_MEMPOOL_MISSING.into()),
         }
     }
 
@@ -119,6 +146,8 @@ pub fn fetch_usd(source: &PriceSource, socks: Option<&str>) -> Result<f64, Strin
     let result = (|| {
         let stream = match socks {
             Some(proxy) => crate::tor::socks5_connect_isolated(proxy, &host, port)?,
+            // By name only to the addresses that were checked (`startos_host`).
+            None if host == crate::STARTOS_HOST => TcpStream::connect(&crate::startos_host::addrs(port)?[..]).map_err(|e| format!("connect {label}: {e}"))?,
             None => TcpStream::connect((host.as_str(), port)).map_err(|e| format!("connect {label}: {e}"))?,
         };
         stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
@@ -168,7 +197,7 @@ pub(crate) fn parse_price(source: &PriceSource, resp: &str) -> Result<f64, Strin
     let price = match source {
         PriceSource::Kraken => v["result"]["XXBTZUSD"]["c"][0].as_str().and_then(|s| s.parse::<f64>().ok()),
         PriceSource::Coinbase => num(&v["data"]["amount"]),
-        PriceSource::Mempool(_) => num(&v["USD"]),
+        PriceSource::Mempool(_) | PriceSource::StartosMempool => num(&v["USD"]),
     };
     match price {
         Some(p) if p.is_finite() && p > 0.0 && p < 100_000_000.0 => Ok(p),
@@ -213,6 +242,48 @@ mod tests {
             eprintln!("{source:?}: {p}");
             assert!(p > 1_000.0);
         }
+    }
+
+    /// The StartOS Mempool is a name: it has no request of its own, and resolves to the
+    /// mempool at the boot flag's address.
+    #[test]
+    fn the_startos_mempool_is_a_name_resolved_to_the_flag_address() {
+        let named = PriceSource::parse("startos-mempool").unwrap();
+        assert_eq!(named, PriceSource::StartosMempool);
+        assert_eq!(named.as_setting(), "startos-mempool");
+        assert_eq!(named.label(), "StartOS mempool");
+        let missing = "the StartOS Mempool is not available: this app was not started with --startos-mempool";
+        assert_eq!(named.request().unwrap_err(), missing);
+        assert_eq!(named.resolve(None).unwrap_err(), missing);
+        let resolved = named.resolve(Some("http://10.0.3.1:49720")).unwrap();
+        assert_eq!(resolved, PriceSource::Mempool("http://10.0.3.1:49720/".into()));
+        assert_eq!(resolved.request().unwrap(), (false, "10.0.3.1".into(), 49720, "/api/v1/prices".into()));
+        // Every other source resolves to itself, whatever the flag says.
+        assert_eq!(PriceSource::Kraken.resolve(Some("http://10.0.3.1:49720")).unwrap(), PriceSource::Kraken);
+        assert_eq!(PriceSource::Mempool("http://x.onion/".into()).resolve(None).unwrap(), PriceSource::Mempool("http://x.onion/".into()));
+    }
+
+    /// Dollar values from `startos.internal` connect only to an address that was checked.
+    #[test]
+    fn a_price_from_startos_internal_needs_every_address_private() {
+        use crate::startos_host::fake_dns;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = conn.read(&mut buf).unwrap();
+            conn.write_all(ok(r#"{"USD":82522}"#).as_bytes()).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let source = PriceSource::StartosMempool.resolve(Some(&format!("http://startos.internal:{port}"))).unwrap();
+        fake_dns::answers(&[&["127.0.0.1", "8.8.8.8"], &["127.0.0.1"]]);
+        let refused = fetch_usd(&source, None).unwrap_err();
+        assert!(refused.contains("startos.internal leads to a public address (8.8.8.8)"), "{refused}");
+        assert_eq!(fetch_usd(&source, None), Ok(82522.0));
+        // The refused fetch never reached the server: the one it served is the second.
+        let request = server.join().unwrap();
+        assert!(request.starts_with("GET /api/v1/prices HTTP/1.0\r\nHost: startos.internal\r\n"), "{request}");
     }
 
     #[test]

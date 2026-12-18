@@ -134,7 +134,7 @@ impl ChainService {
             builder = builder.socks5(Some(config));
         }
         let config = builder.build();
-        let raw = Client::from_config(backend.electrum_url(), config)
+        let raw = Client::from_config(&backend.dial_url()?, config)
             .map_err(|e| Error::Electrum(format!("connect {}: {e}", backend.electrum_url())))?;
 
         // A successful TCP connect proves nothing about the server: a port-forward (Docker,
@@ -233,7 +233,18 @@ impl ChainService {
     /// Use this on first import (unknown which addresses are used). For subsequent refreshes
     /// prefer [`Self::sync_wallet`], which only re-scans revealed scripts.
     pub fn full_scan_wallet(&self, wallet: &mut WatchWallet) -> Result<Vec<LocalUtxo>> {
-        let request = wallet.bdk().start_full_scan().build();
+        self.full_scan_wallet_counted(wallet, || ())
+    }
+
+    /// [`Self::full_scan_wallet`], calling `on_checked` once for each address the scan
+    /// asks the server about, as it goes. The callback gets nothing: which address it was
+    /// stays inside this crate; a caller can only count.
+    pub fn full_scan_wallet_counted(
+        &self,
+        wallet: &mut WatchWallet,
+        mut on_checked: impl FnMut() + Send + 'static,
+    ) -> Result<Vec<LocalUtxo>> {
+        let request = wallet.bdk().start_full_scan().inspect(move |_, _, _| on_checked()).build();
         let update = self
             .client
             .full_scan(request, STOP_GAP, BATCH_SIZE, FETCH_PREV_TXOUTS)
@@ -948,11 +959,15 @@ pub fn probe_electrum(backend: &ChainBackend, network: wallet::Network) -> Elect
     // A probe is a contact like any other (D93) — on a shared Tor circuit: probes carry
     // no wallet data and do not ask for a circuit of their own.
     let tor = backend.socks5().is_some();
-    let client = match Client::from_config(backend.electrum_url(), builder.build()) {
+    let connected = backend
+        .dial_url()
+        .map_err(|e| e.to_string())
+        .and_then(|url| Client::from_config(&url, builder.build()).map_err(|e| friendly_connect_error(&e.to_string())));
+    let client = match connected {
         Ok(c) => c,
         Err(e) => {
             crate::ledger::note(backend.electrum_url(), tor, false, false);
-            return fail(format!("cannot reach {}: {}", backend.electrum_url(), friendly_connect_error(&e.to_string())));
+            return fail(format!("cannot reach {}: {e}", backend.electrum_url()));
         }
     };
     let answered = client.ping();
@@ -1086,6 +1101,88 @@ mod tests {
     }
 
     use super::*;
+    use crate::startos_host::fake_dns;
+
+    /// The mainnet genesis block's header, mined at 1231006505.
+    const GENESIS_HEADER: &str = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c";
+
+    /// An Electrum server on loopback whose chain is the mainnet genesis block. It hangs up after
+    /// answering one `server.ping` (what opening a service sends), so the next call has to
+    /// connect again. Returns its port and how often it was connected to.
+    fn spawn_one_ping_electrum() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = connections.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { break };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                for line in BufReader::new(conn.try_clone().unwrap()).lines().map_while(std::result::Result::ok) {
+                    let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else { break };
+                    let ping = req["method"] == "server.ping";
+                    let result = match req["method"].as_str() {
+                        Some("server.ping") => serde_json::Value::Null,
+                        Some("blockchain.headers.subscribe") => serde_json::json!({"height": 0, "hex": GENESIS_HEADER}),
+                        _ => serde_json::json!(["pretend/1.0", "1.4"]),
+                    };
+                    let _ = writeln!(conn, "{}", serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result}));
+                    if ping {
+                        break;
+                    }
+                }
+                let _ = conn.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        (port, connections)
+    }
+
+    /// `startos.internal` is looked up once per service and the checked address is what is
+    /// dialled, also when the connection drops: an answer that turns public later is not followed.
+    #[test]
+    fn startos_internal_connects_to_the_address_that_was_checked() {
+        let (port, connections) = spawn_one_ping_electrum();
+        let backend = || ChainBackend::local(format!("tcp://startos.internal:{port}")).unwrap();
+        fake_dns::answers(&[&["127.0.0.1"], &["8.8.8.8"]]);
+        let svc = ChainService::new(backend(), wallet::Network::Bitcoin).unwrap();
+        assert_eq!(svc.backend().electrum_url(), format!("tcp://startos.internal:{port}"), "it is still named as configured");
+        assert_eq!(svc.tip().expect("the reconnect goes to the checked address"), (0, 1_231_006_505));
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(fake_dns::left(), 1, "the reconnect looks nothing up");
+        // The next connection looks again, and refuses what it now finds.
+        let err = ChainService::new(backend(), wallet::Network::Bitcoin).err().expect("refused").to_string();
+        assert!(err.contains("startos.internal leads to a public address (8.8.8.8)"), "{err}");
+    }
+
+    /// One public address among private ones, no address or a failed lookup: nothing is dialled,
+    /// by the service or by the probe, on mainnet or on a direct regtest backend.
+    #[test]
+    fn startos_internal_is_refused_unless_every_address_is_private() {
+        let (port, connections) = spawn_one_ping_electrum();
+        let url = format!("tcp://startos.internal:{port}");
+        for (answers, why) in [
+            (&[&["127.0.0.1", "8.8.8.8"][..]][..], "startos.internal leads to a public address (8.8.8.8)"),
+            (&[&["2001:db8::1", "127.0.0.1"][..]][..], "startos.internal leads to a public address (2001:db8::1)"),
+            (&[&["::ffff:8.8.8.8"][..]][..], "startos.internal leads to a public address (::ffff:8.8.8.8)"),
+            (&[&[][..]][..], "startos.internal has no address"),
+            (&[][..], "startos.internal could not be looked up: no such host"),
+        ] {
+            for (backend, network) in [
+                (ChainBackend::local(url.clone()).unwrap(), wallet::Network::Bitcoin),
+                (ChainBackend::regtest(url.clone()), wallet::Network::Regtest),
+                (ChainBackend::direct_mainnet_acknowledged(url.clone(), true).unwrap(), wallet::Network::Bitcoin),
+            ] {
+                fake_dns::answers(answers);
+                let err = ChainService::new(backend.clone(), network).err().expect(why).to_string();
+                assert!(err.contains(why), "{err}");
+                fake_dns::answers(answers);
+                let probe = probe_electrum(&backend, network);
+                assert!(!probe.ok && probe.detail.contains(why), "{}", probe.detail);
+            }
+        }
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn refuses_non_tor_backend_on_mainnet() {

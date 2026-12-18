@@ -161,6 +161,9 @@ pub struct WalletRow {
     pub account: u32,
     pub path: String,
     pub source: String,
+    /// The device family it was imported from, one of [`DEVICE_FAMILIES`]. `None` = a pasted
+    /// key, a multisig descriptor, or an import from before the vault recorded it.
+    pub device: Option<String>,
     /// Whether this row belongs to the role's ACTIVE set (F1). Superseded imports stay in
     /// the vault as history (`active = false`) but are never scanned, planned, or paid.
     pub active: bool,
@@ -257,17 +260,99 @@ pub struct SkippedReasonResp {
     pub outpoints: Vec<String>,
 }
 
-impl From<&planner::SkippedCoins> for SkippedCoinsResp {
-    fn from(skipped: &planner::SkippedCoins) -> Self {
-        let reason = |r: planner::SkipReason| {
-            let s = skipped.with_reason(r);
-            SkippedReasonResp { count: s.count(), sats: s.sats(), outpoints: s.outpoints() }
-        };
+impl From<store::SkippedCoins> for SkippedCoinsResp {
+    fn from(skipped: store::SkippedCoins) -> Self {
+        let reason = |g: store::SkippedGroup| SkippedReasonResp { count: g.outpoints.len(), sats: g.sats, outpoints: g.outpoints };
+        let (uneconomical, unconfirmed) = (reason(skipped.uneconomical), reason(skipped.unconfirmed));
         SkippedCoinsResp {
-            count: skipped.count(),
-            sats: skipped.sats(),
-            uneconomical: reason(planner::SkipReason::Uneconomical),
-            unconfirmed: reason(planner::SkipReason::Unconfirmed),
+            count: uneconomical.count + unconfirmed.count,
+            sats: uneconomical.sats + unconfirmed.sats,
+            uneconomical,
+            unconfirmed,
+        }
+    }
+}
+
+/// The planner's skipped coins, by reason.
+fn skipped_by_reason(skipped: &planner::SkippedCoins) -> store::SkippedCoins {
+    let group = |r: planner::SkipReason| {
+        let s = skipped.with_reason(r);
+        store::SkippedGroup { sats: s.sats(), outpoints: s.outpoints() }
+    };
+    store::SkippedCoins {
+        uneconomical: group(planner::SkipReason::Uneconomical),
+        unconfirmed: group(planner::SkipReason::Unconfirmed),
+    }
+}
+
+/// The facts behind "Notes on this plan" ([`store::PlanNotes`]) as the plan endpoints answer
+/// them. A plan made before v17 has none: its sources are "unknown" and the rest is empty.
+#[derive(Serialize)]
+pub struct PlanNotesResp {
+    /// P2.5: where the fee center came from — "live" (node estimate), "live-clamped" (node
+    /// estimate exceeded the automatic ceiling and was capped there — a hostile or broken
+    /// server may be inflating rates; audit N10), "override" (the user's manual range), or
+    /// "fallback" (5 sat/vB default because the node had nothing; regtest/testnet only —
+    /// mainnet errors instead). A fallback plan risks stuck txs inside bounded windows;
+    /// the UI warns. "unknown" for a plan made before v17.
+    pub fee_source: String,
+    /// The sat/vB center actually used (context for the fee_source warning).
+    pub fee_sat_per_vb: f64,
+    /// Why the plan did NOT use a live estimate, when `fee_source` is "fallback": the
+    /// server answered a rate below the 0.1 sat/vB minimum relay (D107), or the estimate
+    /// call failed (named).
+    /// Honesty for the UI (regtest e2e F7: "unavailable" when the server actually answered).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_note: Option<String>,
+    /// Outpoints excluded from the plan because they were too small to cover their own fee
+    /// (dust griefing guard) — the UI lists them so exclusion is never silent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_dust: Vec<String>,
+    /// D65: how many coins the plan left behind as uneconomical at this rate, and their
+    /// value — zero when none, so a caller can trust it; absent only for a plan made before
+    /// the notes were kept (v17).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_coins: Option<SkippedCoinsResp>,
+    /// D65: set when the plan's fees exceed `FeeContext::MAX_PLAN_FEE_PERCENT` of the
+    /// amount moved and the plan was allowed anyway because the fee range was set by hand.
+    /// Without a manual range such a plan is refused (400) and nothing is written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_warning: Option<String>,
+    /// Whether the drawn destination addresses were verified UNUSED against the chain
+    /// before committing (audit N2): "checked", "unchecked" (the verification could not
+    /// run — test networks only; mainnet refuses to plan instead), or "unknown" (a plan
+    /// made before v17).
+    pub address_freshness: String,
+    /// Destination addresses skipped because the chain shows history on them (a previous
+    /// tranche in an erased vault, or the destination wallet in concurrent use) — the plan
+    /// advanced past them instead of reusing (audit N2). Never silent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_addresses_skipped: Vec<String>,
+}
+
+impl From<Option<store::PlanNotes>> for PlanNotesResp {
+    fn from(notes: Option<store::PlanNotes>) -> Self {
+        let Some(n) = notes else {
+            return PlanNotesResp {
+                fee_source: "unknown".into(),
+                fee_sat_per_vb: 0.0,
+                fee_note: None,
+                skipped_dust: Vec::new(),
+                skipped_coins: None,
+                fee_warning: None,
+                address_freshness: "unknown".into(),
+                stale_addresses_skipped: Vec::new(),
+            };
+        };
+        PlanNotesResp {
+            fee_source: n.fee_source,
+            fee_sat_per_vb: n.fee_sat_per_vb,
+            fee_note: n.fee_note,
+            skipped_dust: n.skipped_coins.uneconomical.outpoints.clone(),
+            skipped_coins: Some(n.skipped_coins.into()),
+            fee_warning: n.fee_warning,
+            address_freshness: n.address_freshness,
+            stale_addresses_skipped: n.stale_addresses_skipped,
         }
     }
 }
@@ -293,45 +378,10 @@ pub struct PlanResp {
     pub completion_unix: u64,
     pub privacy_score: f64,
     pub privacy_notes: String,
-    /// P2.5: where the fee center came from — "live" (node estimate), "live-clamped" (node
-    /// estimate exceeded the automatic ceiling and was capped there — a hostile or broken
-    /// server may be inflating rates; audit N10), "override" (the user's manual range), or
-    /// "fallback" (5 sat/vB default because the node had nothing; regtest/testnet only —
-    /// mainnet errors instead). A fallback plan risks stuck txs inside bounded windows;
-    /// the UI warns.
-    pub fee_source: String,
-    /// The sat/vB center actually used (context for the fee_source warning).
-    pub fee_sat_per_vb: f64,
-    /// Why the plan did NOT use a live estimate, when `fee_source` is "fallback": the
-    /// server answered a rate below the 0.1 sat/vB minimum relay (D107), or the estimate
-    /// call failed (named).
-    /// Honesty for the UI (regtest e2e F7: "unavailable" when the server actually answered).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fee_note: Option<String>,
-    /// Outpoints excluded from the plan because they were too small to cover their own fee
-    /// (dust griefing guard) — the UI lists them so exclusion is never silent.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub skipped_dust: Vec<String>,
-    /// D65: how many coins the plan left behind as uneconomical at this rate, and their
-    /// value — always present on a generate response (zero when none), so a caller can
-    /// trust it; absent on `/plan` (not persisted per plan; the notes carry the sentence).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skipped_coins: Option<SkippedCoinsResp>,
-    /// D65: set when the plan's fees exceed `FeeContext::MAX_PLAN_FEE_PERCENT` of the
-    /// amount moved and the plan was allowed anyway because the fee range was set by hand.
-    /// Without a manual range such a plan is refused (400) and nothing is written.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fee_warning: Option<String>,
-    /// Whether the drawn destination addresses were verified UNUSED against the chain
-    /// before committing (audit N2): "checked", "unchecked" (the verification could not
-    /// run — test networks only; mainnet refuses to plan instead), or "unknown" (a
-    /// summary endpoint that doesn't persist provenance).
-    pub address_freshness: String,
-    /// Destination addresses skipped because the chain shows history on them (a previous
-    /// tranche in an erased vault, or the destination wallet in concurrent use) — the plan
-    /// advanced past them instead of reusing (audit N2). Never silent.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub stale_addresses_skipped: Vec<String>,
+    /// What making the plan had to say, kept with it: the same on the response that made
+    /// the plan and on every later `GET /plan`.
+    #[serde(flatten)]
+    pub notes: PlanNotesResp,
     /// Decision #13: `"split"` (the 1–4 output default) or `"whole"` (one output per coin).
     pub output_shape: String,
     /// D109: the plan's smallest output in sats; `None` for a plan made before it existed
@@ -542,7 +592,7 @@ pub async fn import_wallet(
         .iter()
         .map(|e| ImportEntry { script_type: e.script_type, account, descriptor: &e.descriptor, identity: xpub })
         .collect();
-    let outcome = persist_wallet_import(&store, &role, req.label.as_deref(), "xpub", &import_entries)?;
+    let outcome = persist_wallet_import(&store, &role, req.label.as_deref(), "xpub", None, &import_entries)?;
     let warning = merge_warning(warning, &role, &outcome.dropped);
     log_event(&store, "wallet.imported", &format!(
         "role={role} descriptors={} accounts={} replaced={}",
@@ -871,6 +921,7 @@ fn persist_wallet_import(
     role: &str,
     label: Option<&str>,
     source: &str,
+    device: Option<&str>,
     entries: &[ImportEntry<'_>],
 ) -> ApiResult<ImportOutcome> {
     // (id, script_type, account, descriptor) of the role's currently-active set — on the
@@ -996,9 +1047,9 @@ fn persist_wallet_import(
     let mut inserted: Vec<i64> = Vec::with_capacity(entries.len());
     for e in entries {
         tx.execute(
-            "INSERT INTO wallets (role, label, descriptor, script_type, account, source, active)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
-            rusqlite::params![role, label, e.descriptor, e.script_type.db_str(), e.account, source],
+            "INSERT INTO wallets (role, label, descriptor, script_type, account, source, device, active)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+            rusqlite::params![role, label, e.descriptor, e.script_type.db_str(), e.account, source, device],
         )?;
         let id = tx.last_insert_rowid();
         if first_id == 0 {
@@ -1080,7 +1131,7 @@ pub async fn list_wallets(
     let network = state.network();
     let store = state.store_guard()?;
     let mut stmt = store.conn().prepare(
-        "SELECT id, role, label, descriptor, script_type, source, active, account
+        "SELECT id, role, label, descriptor, script_type, source, active, account, device
          FROM wallets ORDER BY role, active DESC, id",
     )?;
     let rows = stmt
@@ -1108,6 +1159,7 @@ pub async fn list_wallets(
                 account,
                 path,
                 source: r.get(5)?,
+                device: r.get(8)?,
                 active: active == 1,
             })
         })?
@@ -1219,6 +1271,7 @@ pub async fn import_wallet_trezor_with(
         &role,
         req.label.as_deref(),
         "trezor-usb",
+        Some("trezor"),
         captured,
         discovery,
         &format!(
@@ -1332,6 +1385,7 @@ fn finish_device_import(
     role: &str,
     label: Option<&str>,
     source: &str,
+    device: Option<&str>,
     captured: Vec<CapturedDescriptor>,
     discovery: Option<Vec<AccountDiscovery>>,
     audit: &str,
@@ -1370,7 +1424,7 @@ fn finish_device_import(
         .zip(&captured)
         .map(|(e, c)| ImportEntry { script_type: e.script_type, account: c.account, descriptor: &e.descriptor, identity: &c.xpub })
         .collect();
-    let outcome = persist_wallet_import(&store, role, label, source, &import_entries)?;
+    let outcome = persist_wallet_import(&store, role, label, source, device, &import_entries)?;
     let warning = merge_warning(warning, role, &outcome.dropped);
     let discovery_line = discovery
         .as_ref()
@@ -1434,6 +1488,23 @@ pub struct ImportDeviceReq {
     pub vault_generation: Option<u64>,
     /// Transport label for the audit line (`webusb`).
     pub transport: Option<String>,
+    /// The device family the page drove, one of [`DEVICE_FAMILIES`]: stored on the wallet row
+    /// so the page can name and ask that device for the address check later. The page's claim:
+    /// nothing else reads it. Absent = not recorded.
+    pub device: Option<String>,
+}
+
+/// The device families a wallet row can name: the ids of the page's `HW_DEVICES`.
+const DEVICE_FAMILIES: [&str; 5] = ["trezor", "ledger", "bitbox", "coldcard", "jade"];
+
+/// One of [`DEVICE_FAMILIES`] (or none), or a 400.
+fn check_device_family(device: Option<&str>) -> ApiResult<Option<&str>> {
+    match device {
+        Some(d) if !DEVICE_FAMILIES.contains(&d) => Err(ApiError::bad_request(format!(
+            "device must be one of {}", DEVICE_FAMILIES.join(", ")
+        ))),
+        other => Ok(other),
+    }
 }
 
 /// One account xpub the page fetched from the device.
@@ -1476,7 +1547,8 @@ fn parse_fingerprint(fp: &str) -> ApiResult<&str> {
 /// validates a paste — account-level key on the right network sitting at the account it is
 /// labelled with, well-formed origin fingerprint, one entry for the destination, no
 /// duplicate (type, account) — and records the source as `trezor-browser` (a
-/// device-attested source key, for the cross-role guard). Whether the destination xpub was
+/// device-attested source key, for the cross-role guard) whatever the device was; the
+/// family the page names goes in its own column. Whether the destination xpub was
 /// shown on the device screen is the page's claim: logged, not trusted. The user's
 /// comparison of the page against the device screen is the verification, as on the
 /// server-USB path (N8).
@@ -1490,6 +1562,7 @@ pub async fn import_wallet_device(
     }
     let network = state.network();
     let fp = parse_fingerprint(&req.fingerprint)?;
+    let device = check_device_family(req.device.as_deref())?;
     if req.accounts.is_empty() {
         return Err(ApiError::bad_request(
             "accounts must list at least one script type with its account xpub",
@@ -1530,6 +1603,7 @@ pub async fn import_wallet_device(
         &role,
         req.label.as_deref(),
         "trezor-browser",
+        device,
         captured,
         None,
         &format!("path=browser transport={transport} display_verified={}", req.display_verified),
@@ -1992,7 +2066,7 @@ pub async fn generate_plan(
             return Err(active_plan_refusal(&store));
         }
         let engine = Engine::new(&store);
-        let plan_id = engine.commit_plan(&made.plan, dial, Some(new_wallet_id), &made.handed_out)?;
+        let plan_id = engine.commit_plan(&made.plan, dial, Some(new_wallet_id), &made.handed_out, Some(&made.notes))?;
         // Decision #13: the shape is a property of the plan, shown on every later visit.
         store.conn().execute(
             "UPDATE plans SET output_shape = ?1, min_output_sats = ?3 WHERE id = ?2",
@@ -2001,7 +2075,7 @@ pub async fn generate_plan(
         log_plan_made(&store, plan_id, dial, shape, min_output, scope_line.as_deref(), &inputs, &made);
         plan_id
     };
-    plan_resp(&state, plan_id, inputs, made, shape, min_output)
+    plan_resp(&state, plan_id, made, shape, min_output)
 }
 
 /// The destination a plan pays: descriptor AND wallet id from the SAME (single active)
@@ -2118,11 +2192,8 @@ struct MadePlan {
     plan: planner::MigrationPlan,
     /// The addresses the plan consumed (only these are recorded as handed out).
     handed_out: Vec<(String, i64)>,
-    skipped: planner::SkippedCoins,
-    uneconomical: planner::SkippedCoins,
-    unconfirmed: planner::SkippedCoins,
-    skipped_dust: Vec<String>,
-    fee_warning: Option<String>,
+    /// What making it had to say: kept with the plan and answered by every plan endpoint.
+    notes: store::PlanNotes,
 }
 
 fn make_plan(
@@ -2147,25 +2218,11 @@ fn make_plan(
     let mut rng = rand::rngs::OsRng;
     let planner::PlanOutcome { mut plan, addresses_consumed: consumed, skipped } =
         plan_skipping_uneconomical(utxos, &inputs.addrs, dial, &fee, inputs.fee.band_cap, shape, min_output, fee_source, &mut rng)?;
-    // Two reasons, reported separately everywhere (D65 uneconomical, D68 unconfirmed):
-    // `skipped_dust` keeps its documented meaning — the uneconomical outpoints only.
-    let uneconomical = skipped.with_reason(planner::SkipReason::Uneconomical);
-    let unconfirmed = skipped.with_reason(planner::SkipReason::Unconfirmed);
-    let skipped_dust = uneconomical.outpoints();
-    if !uneconomical.is_empty() {
-        plan.privacy_notes.push_str(&skipped_coins_note(&uneconomical, market_sat_per_vb));
-    }
-    if !unconfirmed.is_empty() {
-        plan.privacy_notes.push_str(&unconfirmed_coins_note(&unconfirmed));
-    }
     // D65 plan-level fee guard: a plan that would burn more than 10% of what it moves is
     // refused unless the user set the fee range by hand (then planned with a warning that
-    // is persisted in the notes and logged). Nothing has been written yet — a refusal
+    // is kept with the plan and logged). Nothing has been written yet — a refusal
     // here leaves no trace.
     let fee_warning = plan_fee_guard(&plan, market_sat_per_vb, fee_source, manual_fee)?;
-    if let Some(w) = &fee_warning {
-        plan.privacy_notes.push_str(&format!(" Fee warning: {w}."));
-    }
     // Decision #14: a scoped plan says so in its own record — the rest of the wallet is
     // for a later plan, and each account's coins never share a transaction with another's.
     if let Some(s) = scope_line {
@@ -2180,7 +2237,17 @@ fn make_plan(
     // 20, so a normal restore of the new seed could MISS migrated funds.
     let mut handed_out = inputs.handed_out.clone();
     handed_out.truncate(consumed);
-    Ok(MadePlan { plan, handed_out, skipped, uneconomical, unconfirmed, skipped_dust, fee_warning })
+    let notes = store::PlanNotes {
+        fee_source: fee_source.into(),
+        fee_sat_per_vb: market_sat_per_vb,
+        fee_note: inputs.fee.note.clone(),
+        fee_warning,
+        // Two reasons, reported separately everywhere (D65 uneconomical, D68 unconfirmed).
+        skipped_coins: skipped_by_reason(&skipped),
+        address_freshness: if inputs.freshness_checked { "checked" } else { "unchecked" }.into(),
+        stale_addresses_skipped: inputs.stale_skipped.iter().map(|(a, _)| a.clone()).collect(),
+    };
+    Ok(MadePlan { plan, handed_out, notes })
 }
 
 /// The events a newly written plan logs: `plan.generated` (its fee source is read back by
@@ -2219,20 +2286,21 @@ fn log_plan_made(
              deliberately.",
             FeeContext::MAX_AUTO_SAT_PER_VB, FeeContext::MAX_SAT_PER_VB));
     }
-    if !made.uneconomical.is_empty() {
+    let store::SkippedCoins { uneconomical, unconfirmed } = &made.notes.skipped_coins;
+    if !uneconomical.outpoints.is_empty() {
         log_event(store, "plan.dust_skipped", &format!(
             "excluded {} coin(s) ({} sats) uneconomical at {} sat/vB ({fee_source}) — \
              each would lose more than {}% of its value to fees: {}",
-            made.uneconomical.count(), made.uneconomical.sats(), fmt_rate(market_sat_per_vb),
-            FeeContext::MAX_COIN_FEE_PERCENT, made.skipped_dust.join(",")));
+            uneconomical.outpoints.len(), uneconomical.sats, fmt_rate(market_sat_per_vb),
+            FeeContext::MAX_COIN_FEE_PERCENT, uneconomical.outpoints.join(",")));
     }
-    if !made.unconfirmed.is_empty() {
+    if !unconfirmed.outpoints.is_empty() {
         log_event(store, "plan.unconfirmed_skipped", &format!(
             "set aside {} coin(s) ({} sats) with zero confirmations (D68) — never planned \
              until mined; they enter the next plan once a block includes them: {}",
-            made.unconfirmed.count(), made.unconfirmed.sats(), made.unconfirmed.outpoints().join(",")));
+            unconfirmed.outpoints.len(), unconfirmed.sats, unconfirmed.outpoints.join(",")));
     }
-    if let Some(w) = &made.fee_warning {
+    if let Some(w) = &made.notes.fee_warning {
         log_event(store, "plan.fee_warning", w);
     }
     if !inputs.stale_skipped.is_empty() {
@@ -2254,7 +2322,6 @@ fn log_plan_made(
 fn plan_resp(
     state: &Arc<AppState>,
     plan_id: i64,
-    inputs: PlanInputs,
     made: MadePlan,
     shape: planner::OutputShape,
     min_output: u64,
@@ -2276,14 +2343,7 @@ fn plan_resp(
         completion_unix: plan.completion_unix,
         privacy_score: plan.privacy_score,
         privacy_notes: plan.privacy_notes,
-        fee_source: inputs.fee.source.into(),
-        fee_sat_per_vb: inputs.fee.market_sat_per_vb,
-        fee_note: inputs.fee.note,
-        skipped_dust: made.skipped_dust,
-        skipped_coins: Some(SkippedCoinsResp::from(&made.skipped)),
-        fee_warning: made.fee_warning,
-        address_freshness: if inputs.freshness_checked { "checked".into() } else { "unchecked".into() },
-        stale_addresses_skipped: inputs.stale_skipped.into_iter().map(|(a, _)| a).collect(),
+        notes: Some(made.notes).into(),
         output_shape: shape.as_str().into(),
         min_output_sats: Some(min_output),
     }))
@@ -2401,30 +2461,6 @@ fn plan_skipping_uneconomical<R: rand::Rng>(
         }
         other => other.into(),
     })
-}
-
-/// The sentence a plan's `privacy_notes` carries for its skipped coins (D65) — persisted
-/// with the plan, so the Review step shows it on every visit, not only right after generate.
-fn skipped_coins_note(skipped: &planner::SkippedCoins, rate: f64) -> String {
-    format!(
-        " {} coin(s) ({} sats) skipped as uneconomical at {} sat/vB — each would lose more \
-         than {}% of its value to fees.",
-        skipped.count(),
-        skipped.sats(),
-        fmt_rate(rate),
-        FeeContext::MAX_COIN_FEE_PERCENT
-    )
-}
-
-/// The sentence a plan's `privacy_notes` carries for its unconfirmed coins (D68) — same
-/// persistence as the D65 sentence, so Review shows why a coin is missing on every visit.
-fn unconfirmed_coins_note(unconfirmed: &planner::SkippedCoins) -> String {
-    format!(
-        " {} coin(s) ({} sats) skipped as unconfirmed — not yet in a block; they enter the \
-         next plan once mined.",
-        unconfirmed.count(),
-        unconfirmed.sats()
-    )
 }
 
 /// D65 plan-level fee guard. `Ok(None)`: fees within `FeeContext::MAX_PLAN_FEE_PERCENT`
@@ -2640,7 +2676,7 @@ pub async fn plan_preview(
                 "expected_gap_secs": planner::expected_gap_secs(dial),
                 "privacy_score": plan.privacy_score,
                 "skipped_dust": skipped.with_reason(planner::SkipReason::Uneconomical).count(),
-                "skipped_coins": SkippedCoinsResp::from(&skipped),
+                "skipped_coins": SkippedCoinsResp::from(skipped_by_reason(&skipped)),
                 "fee_over_limit": plan.fee_exceeds_plan_limit(),
             }));
         }
@@ -2802,16 +2838,7 @@ pub async fn get_plan(State(state): State<Arc<AppState>>) -> ApiResult<Json<Plan
         completion_unix: completion,
         privacy_score: score,
         privacy_notes: format!("{notes} (progress: {confirmed}/{total} confirmed)"),
-        // Fee/freshness provenance isn't persisted per-plan; only the generate response
-        // carries it.
-        fee_source: "unknown".into(),
-        fee_sat_per_vb: 0.0,
-        fee_note: None,
-        skipped_dust: Vec::new(),
-        skipped_coins: None,
-        fee_warning: None,
-        address_freshness: "unknown".into(),
-        stale_addresses_skipped: Vec::new(),
+        notes: store.plan_notes(plan_id)?.into(),
         output_shape,
         min_output_sats: min_output_sats.map(|v| v as u64),
     }))
@@ -3015,6 +3042,7 @@ pub async fn regenerate_plan(State(state): State<Arc<AppState>>) -> ApiResult<Js
         let new = engine::NewPlan {
             plan: made.plan.clone(),
             handout: Some(engine::Handout { wallet_id: new_wallet_id, drawn_above: cursor, addresses: made.handed_out.clone() }),
+            notes: Some(made.notes.clone()),
         };
         made_plan = Some(made);
         Ok(new)
@@ -3031,7 +3059,7 @@ pub async fn regenerate_plan(State(state): State<Arc<AppState>>) -> ApiResult<Js
     log_event(&store, "plan.selection", &format!("selected={}", basis.coins.len()));
     log_plan_made(&store, redrawn.plan_id, basis.pace, shape, min_output, None, &inputs, &made);
     drop(store);
-    plan_resp(&state, redrawn.plan_id, inputs, made, shape, min_output)
+    plan_resp(&state, redrawn.plan_id, made, shape, min_output)
 }
 
 /// GET /plan/journey — everything the Timeline page shows, in one call (D104): the plan
@@ -4099,6 +4127,7 @@ impl ReportContext {
             price_server: state.store_guard().ok().and_then(|s| price_settings(&s).ok())
                 .filter(|p| p.mode == "fetch")
                 .and_then(|PriceSettings { source, .. }| {
+                    let source = state.price_fetch_source(&source).ok()?;
                     let host = source.host().ok()?;
                     let port = match &source {
                         chain::price::PriceSource::Mempool(base) => {
@@ -4692,6 +4721,9 @@ pub struct SyncResp {
     /// The scan showed NONE of the previously known unclaimed coins and was refused as
     /// authoritative (nothing removed; `chain.scan_suspicious` logged — §7 note 57).
     pub suspicious: bool,
+    /// How many addresses the scan asked the server about, across every active source
+    /// descriptor. The count only: which addresses is never reported.
+    pub checked: usize,
 }
 
 /// POST /wallets/old/sync — sync the old wallet from the chain and populate `store.utxos`.
@@ -4747,14 +4779,25 @@ pub async fn sync_old_wallet(State(state): State<Arc<AppState>>) -> ApiResult<Js
     type Found = Vec<(i64, String, wallet::LocalUtxo)>; // (wallet_id, script_type, utxo)
     type Scanned = (Found, Vec<String>, Vec<WatchWallet>);
     let scan_backend = backend.clone();
+    // In flight from here until this request answers AND the scan itself has ended: the
+    // scan holds the ticket too, because a request the browser dropped leaves the scan
+    // contacting the server. The last holder's drop takes it off the progress route.
+    let ticket = Arc::new(state.begin_scan(&vault_uuid));
+    let scan_checked = ticket.counter();
+    let scan_ticket = ticket.clone();
     let (found, failed, wallets): Scanned = tokio::task::spawn_blocking(move || -> ApiResult<Scanned> {
+        let _in_flight = scan_ticket;
         let svc = chain::ChainService::new(scan_backend, network)?;
         let mut found: Found = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         let mut wallets: Vec<WatchWallet> = Vec::new();
         for (desc, script_type, wallet_id) in descriptors {
             let mut w = WatchWallet::from_descriptor(&desc, network)?;
-            match svc.full_scan_wallet(&mut w) {
+            let count = scan_checked.clone();
+            let counted = svc.full_scan_wallet_counted(&mut w, move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+            match counted {
                 Ok(utxos) => found.extend(utxos.into_iter().map(|u| (wallet_id, script_type.clone(), u))),
                 Err(e) => {
                     tracing::warn!(script_type = %script_type, error = %e, "old-wallet descriptor scan failed");
@@ -4858,7 +4901,22 @@ pub async fn sync_old_wallet(State(state): State<Arc<AppState>>) -> ApiResult<Js
             }
         }
     }
-    Ok(Json(SyncResp { utxos: n, total_sats: total, pruned: prune.deleted, suspicious: prune.suspicious }))
+    Ok(Json(SyncResp {
+        utxos: n,
+        total_sats: total,
+        pruned: prune.deleted,
+        suspicious: prune.suspicious,
+        checked: ticket.checked(),
+    }))
+}
+
+/// GET /wallets/old/sync/progress — how far the open vault's source scan is: whether one
+/// runs, how many addresses it has asked about, when it began. No network I/O: the page
+/// polls this while `POST /wallets/old/sync` is in flight. The count only; which addresses
+/// were asked about is never reported.
+pub async fn sync_old_wallet_progress(State(state): State<Arc<AppState>>) -> ApiResult<Json<crate::state::ScanProgress>> {
+    let vault_uuid = state.store_guard()?.vault_uuid()?;
+    Ok(Json(state.scan_progress(&vault_uuid)))
 }
 
 // ---------- sign flow (export-PSBT fallback, spec §4.4) ----------
@@ -7357,6 +7415,10 @@ pub struct ChainStatusQuery {
     /// minute is still about 1 440 contacts a day with servers the user does not run, and
     /// an app that is waiting for a window has nothing to say to them. Default `true`.
     pub send_probe: Option<bool>,
+    /// An id the page made up for its own test. With `probe=true`, the probes of a request
+    /// that carries one write their progress as each finishes, for
+    /// `GET /chain/status/progress` to read back. A request without one writes nothing.
+    pub test: Option<String>,
 }
 
 /// GET /api/chain/status — the current transport, electrum URL, a live Tor proof, and a live
@@ -7389,33 +7451,58 @@ pub async fn chain_status(
     let split = state.broadcast_split();
     let broadcast_backends = state.broadcast_backends()?;
     let broadcast_backend = broadcast_backends[0].clone();
+    if let Some(id) = q.test.as_deref() {
+        crate::connection_test::check_id(id).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
     let (electrum, broadcast_electrum, pool_probes) = if q.probe.unwrap_or(true) {
         // The probes do real network I/O (blocking); run them off the async executor, in
         // parallel — each can take up to its own timeout.
         let tor_backend = if split { broadcast_backend.clone() } else { backend.clone() };
         let electrum_backend = backend.clone();
         let want_tor_proof = q.tor_proof.unwrap_or(true);
-        let tor_task = want_tor_proof
-            .then(|| tokio::task::spawn_blocking(move || chain::probe_tor(&tor_backend)));
-        let electrum_task =
-            tokio::task::spawn_blocking(move || chain::probe_electrum(&electrum_backend, network));
         // The pool probes: every server (Save & test), just the next one, or — for a
         // periodic caller (`send_probe=false`, D94) — none; in parallel, each bounded by the
         // probe timeout.
         let probe_all = q.pool.unwrap_or(false);
         let probe_sends = split && q.send_probe.unwrap_or(true);
+        let targets: Vec<chain::ChainBackend> = match (probe_sends, probe_all) {
+            (false, _) => Vec::new(),
+            (true, true) => broadcast_backends.clone(),
+            (true, false) => vec![broadcast_backend.clone()],
+        };
+        // The page's own test (it sent an id) records each check as it finishes; any other
+        // caller, and a vault behind a locked screen, records nothing. The record is marked
+        // finished when the last probe and this request have let go of it.
+        let progress = q.test.as_deref().filter(|_| state.is_unlocked() && !state.is_screen_locked()).map(|id| {
+            let asked: Vec<String> = targets.iter().map(|b| b.electrum_url().to_string()).collect();
+            state.connection_test.begin(id, want_tor_proof && tor_backend.socks5().is_some(), &asked)
+        });
+        let tor_progress = progress.clone();
+        let tor_task = want_tor_proof.then(|| tokio::task::spawn_blocking(move || {
+            let proof = chain::probe_tor(&tor_backend);
+            if let Some(p) = &tor_progress { p.tor_done(&proof); }
+            proof
+        }));
+        let read_progress = progress.clone();
+        let electrum_task = tokio::task::spawn_blocking(move || {
+            let probe = chain::probe_electrum(&electrum_backend, network);
+            if let Some(p) = &read_progress { p.read_done(&probe); }
+            probe
+        });
         let pool_tasks: Vec<(String, tokio::task::JoinHandle<chain::ElectrumProbe>)> = if probe_sends {
-            let targets: Vec<chain::ChainBackend> = if probe_all { broadcast_backends.clone() } else { vec![broadcast_backend.clone()] };
             // In waves, like the directory check (D117): a whole 64-server pool opened at once
             // strains the user's Tor, healthy servers time out and get marked unhealthy.
             let wave = Arc::new(tokio::sync::Semaphore::new(DIRECTORY_PROBE_CONCURRENCY));
             let rt = tokio::runtime::Handle::current();
-            targets.into_iter().map(|b| {
+            targets.into_iter().enumerate().map(|(i, b)| {
                 let url = b.electrum_url().to_string();
-                let (wave, rt) = (wave.clone(), rt.clone());
+                let (wave, rt, progress) = (wave.clone(), rt.clone(), progress.clone());
                 (url, tokio::task::spawn_blocking(move || {
                     let _turn = rt.block_on(wave.acquire_owned());
-                    chain::probe_electrum(&b, network)
+                    if let Some(p) = &progress { p.server_asking(i); }
+                    let probe = chain::probe_electrum(&b, network);
+                    if let Some(p) = &progress { p.server_done(i, &probe); }
+                    probe
                 }))
             }).collect()
         } else {
@@ -7508,11 +7595,19 @@ pub async fn chain_status(
     Ok(Json(serde_json::json!({
         "network": format!("{:?}", network),
         "electrum_url": state.electrum_url(),
+        // `--startos`: the app runs as a StartOS service; the page does not infer it.
+        "startos": state.startos().is_some(),
+        // The box's node at its boot address, for a vault that saved another port of the same
+        // host; null otherwise. Nothing changes until the page saves it (`POST /chain/node`).
+        "offered_node": state.offered_node(),
         // D60: where SENDS go. `split` = a separate broadcast server over Tor; reads stay on
         // the node. `isolated` = every broadcast connection gets its own Tor circuit (SOCKS
         // stream isolation), with or without NEWNYM.
         "broadcast": {
             "split": split,
+            // Does the vault hold this route itself, or is it the boot default? Vault setup
+            // selects a saved route after a refresh, and nothing for a vault without one.
+            "saved": state.send_route_saved(),
             // The server the NEXT send would try first (a fresh order each time).
             "electrum_url": if split { Some(broadcast_backend.electrum_url().to_string()) } else { None },
             "pool": state.broadcast_pool(),
@@ -7556,6 +7651,27 @@ pub async fn chain_status(
     })))
 }
 
+/// Query for `GET /api/chain/status/progress`.
+#[derive(Deserialize)]
+pub struct ChainStatusProgressQuery {
+    /// The id the page gave its test (`GET /chain/status?test=<id>`).
+    pub test: String,
+}
+
+/// GET /chain/status/progress?test=<id> — the page's connection test as it runs: the read
+/// server, the Tor route and each sending server, each written as its probe finishes. After
+/// the test, its results stay until the next test or a lock. Any other id, or none on
+/// record, answers `running: false` with empty parts. No network I/O: the page polls this
+/// while its status request is out. It adds no data the status response does not carry.
+pub async fn chain_status_progress(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ChainStatusProgressQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    // A vault must be open: the record belongs to its session.
+    state.store_guard()?;
+    Ok(Json(state.connection_test.report(&q.test)))
+}
+
 /// Optional body for `POST /api/chain/detect`.
 #[derive(Deserialize, Default)]
 pub struct ChainDetectReq {
@@ -7580,8 +7696,10 @@ pub async fn chain_detect(
         network: state.network(),
         electrum_local: cs.electrum_local,
         electrum_url: cs.electrum_url,
+        offered_url: state.offered_node().map(|o| o.electrum_url),
         host_hint,
         timeout: crate::detect::DEFAULT_PROBE_TIMEOUT,
+        startos: state.startos(),
     })
     .await;
     Ok(Json(report))
@@ -7598,7 +7716,7 @@ pub struct SetNodeReq {
     pub clearnet_ack: Option<bool>,
     /// The server is a trusted **local node** on this device / private network (D58): direct
     /// connection, Tor off, no clearnet ack. Refused unless the URL's host is a private-range
-    /// IP literal (`chain::check_local_electrum_url`). Default false.
+    /// IP literal or `startos.internal` (`chain::check_local_electrum_url`). Default false.
     pub local: Option<bool>,
     /// D60: a single **broadcast server** (kept for compatibility: a one-entry pool). `""`
     /// clears the pool; absent leaves it.
@@ -7772,17 +7890,37 @@ fn check_explorer_base(raw: &str) -> ApiResult<Option<String>> {
     if rest.trim_end_matches('/').contains('/') {
         return Err(ApiError::bad_request("explorer URL must be the instance root (https://host[:port]/), not a page inside it"));
     }
-    // host[:port], with a bracketed IPv6 literal allowed.
+    // host[:port], with a bracketed IPv6 literal allowed. The host read here must be the host
+    // a browser reads: nothing may follow a bracketed literal but `:port`, and a bare host
+    // holds only letters, digits, `.` and `-` (a browser takes `\` for `/`).
+    let malformed = || ApiError::bad_request("explorer URL must be just scheme://host[:port]/ with a plain host name or IP address");
+    let port_ok = |p: &str| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit());
     let host = if let Some(h) = authority.strip_prefix('[') {
-        h.split(']').next().unwrap_or("")
+        let (inside, after) = h.split_once(']').ok_or_else(malformed)?;
+        if !(after.is_empty() || after.strip_prefix(':').is_some_and(port_ok)) || inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(malformed());
+        }
+        inside
     } else {
-        authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+        let (h, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') || port.is_some_and(|p| !port_ok(p)) {
+            return Err(malformed());
+        }
+        h
     };
     let lower = host.to_ascii_lowercase();
     let own = lower == "localhost"
         || lower.ends_with(".local")
         || lower.ends_with(".onion")
-        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| chain::check_local_electrum_url(&format!("tcp://{ip}:1")).is_ok());
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+            // A bracketed literal for IPv6, or the local rule cannot read it (it never could:
+            // a private IPv6 explorer was refused until the audit of 2026-12-18).
+            let url = if ip.is_ipv6() { format!("tcp://[{ip}]:1") } else { format!("tcp://{ip}:1") };
+            chain::check_local_electrum_url(&url).is_ok()
+        });
     if !own {
         return Err(ApiError::bad_request(format!(
             "'{host}' is not your own explorer: use a private IP (10/8, 172.16/12, 192.168/16), localhost, a .local LAN name \
@@ -7790,6 +7928,14 @@ fn check_explorer_base(raw: &str) -> ApiResult<Option<String>> {
         )));
     }
     Ok(Some(format!("{}/", url.trim_end_matches('/'))))
+}
+
+/// `--startos-mempool-link`: the address a browser opens for the StartOS Mempool. The same
+/// rule as a saved explorer ([`check_explorer_base`]); returns the normalised base.
+pub fn check_startos_mempool_link(raw: &str) -> Result<String, String> {
+    check_explorer_base(raw)
+        .map_err(|e| e.message)?
+        .ok_or_else(|| "the address is empty".to_string())
 }
 
 /// GET /settings/explorer — the vault's explorer base, or null (no links).
@@ -7915,7 +8061,8 @@ pub struct PriceSettingReq {
     pub mode: String,
     /// With "manual": the BTC/USD price the user typed.
     pub manual_usd: Option<f64>,
-    /// With "fetch": "kraken", "coinbase" or a mempool base URL (`http(s)://host[:port]/`).
+    /// With "fetch": "kraken", "coinbase", "startos-mempool" (the box's Mempool, by name) or a
+    /// mempool base URL (`http(s)://host[:port]/`).
     pub source: Option<String>,
 }
 
@@ -7967,7 +8114,8 @@ pub async fn get_price_setting(State(state): State<Arc<AppState>>) -> ApiResult<
 
 /// POST /settings/price — turn dollar values off, set a typed price, or choose a source to
 /// fetch from. A typed price must be a positive number under 100 000 000; a source must be
-/// "kraken", "coinbase" or a `http(s)://host[:port]/` mempool base.
+/// "kraken", "coinbase", "startos-mempool" (refused unless the app was started with
+/// `--startos-mempool`) or a `http(s)://host[:port]/` mempool base.
 pub async fn set_price_setting(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PriceSettingReq>,
@@ -7985,6 +8133,8 @@ pub async fn set_price_setting(
             "fetch" => {
                 let source = chain::price::PriceSource::parse(req.source.as_deref().unwrap_or("kraken"))
                     .map_err(ApiError::bad_request)?;
+                // By name: refused unless the boot flag says where the StartOS Mempool is.
+                state.price_fetch_source(&source).map_err(ApiError::bad_request)?;
                 store.set_setting(k::PRICE_SOURCE, &source.as_setting())?;
             }
             other => return Err(ApiError::bad_request(format!("mode must be off, manual or fetch, not '{other}'"))),
@@ -8020,21 +8170,28 @@ pub async fn get_price(State(state): State<Arc<AppState>>) -> ApiResult<Json<ser
             None => serde_json::json!({ "usd": null, "mode": mode, "reason": "no price typed yet" }),
         }));
     }
-    let key = source.as_setting();
+    // The StartOS Mempool is saved by name; its address is the boot flag's, taken now. The
+    // fetched source is also the cache key, so a new address is never answered from the old one.
+    let fetch_source = match state.price_fetch_source(&source) {
+        Ok(s) => s,
+        Err(e) => return Ok(Json(serde_json::json!({ "usd": null, "mode": mode, "source": source.label(), "error": e }))),
+    };
+    let key = fetch_source.as_setting();
     let now = now_unix();
+    let host = fetch_source.host().map_err(ApiError::bad_request)?;
+    // The StartOS Mempool is on this box whatever its address is called.
+    let over_tor = source != chain::price::PriceSource::StartosMempool && !own_network_host(&host);
     if let Some((usd, at)) = state.cached_price(&key) {
         if now.saturating_sub(at) < PRICE_TTL_SECS {
-            return Ok(Json(serde_json::json!({ "usd": usd, "at": at, "source": source.label(), "mode": mode, "over_tor": !own_network_host(&source.host().unwrap_or_default()) })));
+            return Ok(Json(serde_json::json!({ "usd": usd, "at": at, "source": source.label(), "mode": mode, "over_tor": over_tor })));
         }
     }
-    let host = source.host().map_err(ApiError::bad_request)?;
-    let socks = (!own_network_host(&host)).then(|| state.tor_socks5());
-    let over_tor = socks.is_some();
-    let fetch_source = source.clone();
+    let socks = over_tor.then(|| state.tor_socks5());
+    let server = fetch_source.server();
     let fetched = tokio::task::spawn_blocking(move || chain::price::fetch_usd(&fetch_source, socks.as_deref()))
         .await
         .map_err(|e| ApiError::internal(format!("price task: {e}")))?;
-    if let (Ok(server), Ok(store)) = (source.server(), state.store_guard()) {
+    if let (Ok(server), Ok(store)) = (server, state.store_guard()) {
         remember_price_server(&store, &server);
     }
     Ok(Json(match fetched {
@@ -9440,7 +9597,7 @@ pub async fn import_multisig(
         descriptor: &descriptor,
         identity: &identity,
     }];
-    let outcome = persist_wallet_import(&store, "new", req.label.as_deref(), "multisig", &entries)?;
+    let outcome = persist_wallet_import(&store, "new", req.label.as_deref(), "multisig", None, &entries)?;
     log_event(&store, "wallet.imported", &format!(
         "role=new descriptors=1 accounts=wsh@0(policy) kind=sortedmulti policy={} origins={} replaced={}",
         policy.label(), fingerprints.len(), outcome.replaced));
@@ -9635,7 +9792,7 @@ pub async fn import_multisig_source(
         .filter(|p| p.identity() != identity);
     let entries = [ImportEntry { script_type: ScriptType::Wsh, account, descriptor: &descriptor, identity: &identity }];
     let label = req.label.as_deref().map(str::trim).filter(|l| !l.is_empty());
-    let outcome = persist_wallet_import(&store, "old", label, "descriptor", &entries)?;
+    let outcome = persist_wallet_import(&store, "old", label, "descriptor", None, &entries)?;
     let mut warnings: Vec<String> = same_seed.into_iter().collect();
     if !outcome.dropped.is_empty() {
         warnings.push(dropped_accounts_warning("old", &outcome.dropped));
@@ -10194,6 +10351,27 @@ mod tests {
     /// and outputs in ITS order (the wallet shuffles outputs; the plan's order is not the
     /// device's), each with amount and address, the fee they imply — and it says whether
     /// those outputs are exactly the plan's. A blob it cannot read is `null`, never a guess.
+    /// Audit 2026-12-18: a browser reads `\` as `/`, and text after a bracketed literal is
+    /// part of the host for a browser; neither may pass as the user's own host.
+    #[test]
+    fn explorer_base_refuses_a_host_a_browser_reads_differently() {
+        for bad in [
+            "http://evil.example\\.local",
+            "http://evil.example\\@mempool.local",
+            "https://[fd00::1].evil.example/",
+            "https://[fd00::1]evil.example",
+            "http://[::1]:80x/",
+            "http://evil.example%2f.local",
+            "http://evil.example;.local",
+        ] {
+            assert!(crate::routes::check_explorer_base(bad).is_err(), "{bad} must be refused");
+        }
+        assert_eq!(crate::routes::check_explorer_base("https://mempool.local").unwrap().as_deref(), Some("https://mempool.local/"));
+        assert_eq!(crate::routes::check_explorer_base("http://192.168.1.10:4080/").unwrap().as_deref(), Some("http://192.168.1.10:4080/"));
+        assert_eq!(crate::routes::check_explorer_base("http://[fd00::1]:4080").unwrap().as_deref(), Some("http://[fd00::1]:4080/"));
+        assert!(crate::routes::check_explorer_base("http://abcdefghijklmnop.onion/").unwrap().is_some());
+    }
+
     #[test]
     fn signing_view_is_the_psbt_in_its_own_order_checked_against_the_plan() {
         use bdk_wallet::bitcoin::hashes::Hash;

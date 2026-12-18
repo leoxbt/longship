@@ -1,4 +1,4 @@
-# bhwi patches — Trezor over WebUSB, and the Safe 7's THP
+# bhwi patches — Trezor over WebUSB, the Safe 7's THP, and a Ledger under any name
 
 What longship adds on top of [wizardsardine/bhwi](https://github.com/wizardsardine/bhwi) at
 the commit pinned in `../build-bhwi-wasm.sh` (`BHWI_REV`), carried here until merged
@@ -9,6 +9,15 @@ upstream. `build-bhwi-wasm.sh` applies the patches in order with `git am` and bu
   `bhwi-wasm`; host passphrase; passphrase toggle; richer `get_info` (D59–D64).
 - `0002-bhwi-trezor-host-protocol-safe-7.patch` — THP, the protocol of the Trezor Safe 7
   (D91). Depends on 0001. Its commit message is its description; the PR body is below.
+- `0003-bhwi-wasm-ledger-any-product-name.patch` — `connect_ledger` no longer tests the WebHID
+  product name. It passes `""` where it passed `"Ledger"`; `get_webhid_device` tests
+  `product_name().contains(name)`, which is true for every name then. The names in Ledger's own
+  source (`Nano X`, `Stax`, …) do not contain `Ledger`. The picker's vendor id filter (0x2c97) is
+  unchanged, and Coldcard and BitBox02 keep their name tests. Applies after 0001 and 0002 but
+  uses nothing from them. `../hw-wasm-check.mjs` pins all of this.
+
+Rebuilding with 0001 and 0002 alone (2026-12-17, rustc 1.97.1) gave the `.js` and `.wasm` checked
+in before 0003, byte for byte, so the build that added 0003 differs from it by that patch only.
 
 ## Submitting it upstream
 
@@ -17,7 +26,7 @@ No `gh` on the build machine, so by hand:
 ```
 git clone https://github.com/wizardsardine/bhwi && cd bhwi
 git checkout <BHWI_REV> -b webusb-trezor
-git am <path-to-longship>/scripts/bhwi/0001-*.patch   # and 0002-*.patch for the THP PR
+git am <path-to-longship>/scripts/bhwi/0001-*.patch   # 0002-*.patch for the THP PR; 0003-*.patch for the Ledger PR
 git push <your-fork> webusb-trezor        # then open the PR from the fork
 ```
 
@@ -115,3 +124,9 @@ against a device built on the device half of `trezor-thp` (first pairing, creden
 reconnect, wrong / malformed / cancelled code, refusals on the device, on-device
 passphrase, lost packets, timeouts, a forgotten channel, protocol detection) on protocol
 2.0 and 2.1. Device and emulator results were recorded in the private design log (D91).
+
+## PR description, patch 0003
+
+Its commit message is the PR body. Upstream `master` (read 2026-12-17) has since made the name
+optional but still passes `Some("Ledger")`, so against `master` the change is to pass `None`
+there instead. The patch keeps the line breaks as they were; run `cargo fmt` before a PR.

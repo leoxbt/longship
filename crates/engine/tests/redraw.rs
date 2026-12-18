@@ -7,7 +7,7 @@ use engine::{Engine, Error, Handout, NewPlan, RedrawRefusal, Verdict};
 use planner::{Dial, FeeContext, InputUtxo, MigrationPlan, OutputShape, ScriptType, VecAddressSource};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-use store::Store;
+use store::{PlanNotes, SkippedCoins, SkippedGroup, Store};
 
 const NOW: u64 = 1_700_000_000;
 const DEST: i64 = 2;
@@ -50,7 +50,7 @@ fn make(coins: &[String], pace: u8, cursor: i64, seed: u64) -> NewPlan {
     let mut addrs = VecAddressSource::new((cursor + 1..cursor + 1 + 40).map(dest).collect());
     let fee = FeeContext { market_sat_per_vb: 5.0, now_unix: NOW };
     let plan = planner::Planner::plan(&utxos, &mut addrs, Dial::new(pace).unwrap(), &fee, &mut ChaCha8Rng::seed_from_u64(seed)).unwrap();
-    NewPlan { handout: Some(handout_of(&plan, cursor)), plan }
+    NewPlan { handout: Some(handout_of(&plan, cursor)), plan, notes: None }
 }
 
 /// The addresses `plan` pays, as a handout drawn above `cursor`.
@@ -70,9 +70,25 @@ fn committed(store: &Store, coins: &[&str]) -> i64 {
     let coins: Vec<String> = coins.iter().map(|c| c.to_string()).collect();
     let made = make(&coins, 3, -1, 7);
     let h = made.handout.unwrap();
-    let id = Engine::new(store).commit_plan(&made.plan, Dial::new(3).unwrap(), Some(DEST), &h.addresses).unwrap();
+    let id = Engine::new(store).commit_plan(&made.plan, Dial::new(3).unwrap(), Some(DEST), &h.addresses, None).unwrap();
     store.conn().execute("UPDATE plans SET output_shape='split', min_output_sats=600000 WHERE id=?1", [id]).unwrap();
     id
+}
+
+/// Plan notes of a plan made at `rate` without a live estimate, with `left_out` set aside.
+fn notes(rate: f64, left_out: &[&str]) -> PlanNotes {
+    PlanNotes {
+        fee_source: "fallback".into(),
+        fee_sat_per_vb: rate,
+        fee_note: Some("electrum fee estimate unavailable (refused)".into()),
+        fee_warning: None,
+        skipped_coins: SkippedCoins {
+            unconfirmed: SkippedGroup { sats: 300_000, outpoints: left_out.iter().map(|o| o.to_string()).collect() },
+            ..Default::default()
+        },
+        address_freshness: "unchecked".into(),
+        stale_addresses_skipped: vec![],
+    }
 }
 
 /// The `plan.generated` line the server writes when it makes a plan (by SQL: the server
@@ -149,7 +165,7 @@ fn the_plan_gate_answers_whether_the_plan_may_be_redrawn() {
     // A plan that spends nothing.
     let empty = MigrationPlan { txs: vec![], tx_count: 0, total_input_sats: 0, total_fee_sats: 0,
         completion_unix: NOW, privacy_score: 0.0, privacy_notes: String::new() };
-    let empty_id = engine.commit_plan(&empty, Dial::new(3).unwrap(), None, &[]).unwrap();
+    let empty_id = engine.commit_plan(&empty, Dial::new(3).unwrap(), None, &[], None).unwrap();
     assert_eq!(refusal(engine.plan_gate(empty_id).unwrap().redraw()), (RedrawRefusal::NoCoins,
         "the plan has no coins to draw again".into()));
 }
@@ -191,7 +207,35 @@ fn a_redraw_makes_a_new_plan_from_the_saved_one_and_discards_it_in_one_step() {
 
     // The coins are claimed by the new plan: a second plan over them is a double spend.
     let again = make(&["aa:0".to_string()], 3, 50, 1);
-    assert!(matches!(engine.commit_plan(&again.plan, Dial::new(3).unwrap(), None, &[]), Err(Error::DoubleSpend(_))));
+    assert!(matches!(engine.commit_plan(&again.plan, Dial::new(3).unwrap(), None, &[], None), Err(Error::DoubleSpend(_))));
+}
+
+/// Plan notes are kept with the plan they were made with, and a Redraw puts the new plan's in
+/// their place: what the old plan left out is no longer said. A Redraw that fails keeps them.
+#[test]
+fn plan_notes_belong_to_their_plan_and_a_redraw_replaces_them() {
+    let (_dir, store) = vault(&["aa:0", "bb:0"]);
+    let engine = Engine::new(&store);
+    let made = make(&["aa:0".to_string()], 3, -1, 7);
+    let handed_out = made.handout.unwrap().addresses;
+    let first = notes(5.0, &["uu:0"]);
+    let old = engine.commit_plan(&made.plan, Dial::new(3).unwrap(), Some(DEST), &handed_out, Some(&first)).unwrap();
+    assert_eq!(store.plan_notes(old).unwrap(), Some(first.clone()));
+
+    let basis = engine.redraw_basis(old).unwrap();
+    engine.redraw_plan(&basis, || Err::<NewPlan, _>(Error::Invariant("no fee estimate".into()))).unwrap_err();
+    assert_eq!(store.plan_notes(old).unwrap(), Some(first), "a failed redraw leaves the plan its notes");
+
+    let second = notes(2.5, &[]);
+    let cursor = engine.address_cursor_after_discard(old, DEST).unwrap();
+    let made = NewPlan { notes: Some(second.clone()), ..make(&basis.coins, 3, cursor, 99) };
+    let redrawn = engine.redraw_plan(&basis, || Ok::<_, Error>(made)).unwrap();
+    assert_eq!(store.plan_notes(redrawn.plan_id).unwrap(), Some(second));
+
+    // A plan made without any has none.
+    let other = make(&["bb:0".to_string()], 3, 50, 1);
+    let bare = engine.commit_plan(&other.plan, Dial::new(3).unwrap(), None, &[], None);
+    assert_eq!(store.plan_notes(bare.unwrap()).unwrap(), None);
 }
 
 /// Any failure leaves the current plan, its coins and its addresses exactly as they were:

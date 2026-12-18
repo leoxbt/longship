@@ -526,6 +526,39 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         "#,
         backfill: None,
     },
+    Migration {
+        version: 16,
+        name: "wallet import device persisted",
+        sql: r#"
+        -- The hardware wallet family a wallet was imported from (trezor, ledger, bitbox,
+        -- coldcard, jade), so the destination's address check names the right device after a
+        -- page reload. `source` cannot say it: every import through the browser is stored as
+        -- 'trezor-browser', and other code reads that value. The server checks the value when
+        -- it writes it. NULL = a pasted key, a multisig descriptor, or a wallet imported
+        -- before v16. Plain ADD COLUMN.
+        ALTER TABLE wallets ADD COLUMN device TEXT;
+        "#,
+        backfill: None,
+    },
+    Migration {
+        version: 17,
+        name: "plan notes persisted",
+        sql: r#"
+        -- What creating a plan had to say (see `plan_notes.rs`): where its fee came from and
+        -- the rate, why there was no live estimate, the fee warning, the coins left out, the
+        -- destination addresses passed over, and whether they were checked on the chain.
+        -- `skipped_coins` and `stale_addresses_skipped` hold JSON. Written with the plan.
+        -- All NULL = a plan made before v17: its facts are unknown. Plain ADD COLUMNs.
+        ALTER TABLE plans ADD COLUMN fee_source TEXT;
+        ALTER TABLE plans ADD COLUMN fee_sat_per_vb REAL;
+        ALTER TABLE plans ADD COLUMN fee_note TEXT;
+        ALTER TABLE plans ADD COLUMN fee_warning TEXT;
+        ALTER TABLE plans ADD COLUMN skipped_coins TEXT;
+        ALTER TABLE plans ADD COLUMN stale_addresses_skipped TEXT;
+        ALTER TABLE plans ADD COLUMN address_freshness TEXT;
+        "#,
+        backfill: None,
+    },
 ];
 
 /// The highest schema version this build supports.

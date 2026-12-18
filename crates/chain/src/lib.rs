@@ -3,7 +3,7 @@
 //! Syncs watch-only wallets from Electrum, estimates fees, and broadcasts signed transactions.
 //! Transport is **Tor-by-default for mainnet** (spec §4.5); the only non-Tor mainnet paths are
 //! an explicitly acknowledged clearnet custom node and a structurally-local node (private-IP
-//! literal — the StartOS same-box electrs, D58), and the regtest backend stays hard-refused on
+//! literal, or StartOS's `startos.internal` — the same-box electrs, D58), and the regtest backend stays hard-refused on
 //! mainnet. See `docs/planning/decisions.md` #4.
 
 mod backend;
@@ -14,6 +14,7 @@ mod pool;
 mod pool_defaults;
 pub mod price;
 mod service;
+mod startos_host;
 mod tor;
 
 pub use backend::{
@@ -32,6 +33,7 @@ pub use service::{
     ChainService, ElectrumProbe, HeaderCheck, IdentityInfo, TxInclusion, MIN_MAINNET_DIFFICULTY,
     TIP_REGRESSION_TOLERANCE,
 };
+pub use startos_host::{is_startos_host, own_node_addr, startos_port, STARTOS_HOST};
 pub use tor::{
     default_cookie_path as probe_tor_cookie_path, probe_tor, rotate_identity, NewnymOutcome,
     ProofState, TorControl, TorProof, DEFAULT_CONTROL_ADDR,

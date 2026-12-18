@@ -1401,7 +1401,7 @@ fn the_plan_gate_answers_whether_the_plan_may_start() {
 
     // A plan with no transactions.
     let empty = engine.commit_plan(&planner::MigrationPlan { txs: vec![], tx_count: 0, total_input_sats: 0, total_fee_sats: 0,
-        completion_unix: now, privacy_score: 0.5, privacy_notes: String::new() }, Dial::new(2).unwrap(), None, &[]).unwrap();
+        completion_unix: now, privacy_score: 0.5, privacy_notes: String::new() }, Dial::new(2).unwrap(), None, &[], None).unwrap();
     assert_eq!(refused(empty), (StartRefusal::NoTransactions, format!("plan {empty} cannot be started: the plan has no transactions")));
 
     assert!(matches!(engine.start_plan_anchored(999, now, now), Err(Error::PlanNotFound(999))));

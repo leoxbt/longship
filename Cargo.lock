@@ -350,7 +350,7 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "chain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bdk_electrum",
  "bdk_wallet",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bdk_wallet",
  "chain",
@@ -1055,7 +1055,7 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "longship"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bdk_wallet",
  "hex",
@@ -1270,7 +1270,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
 name = "planner"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rand",
  "rand_chacha",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "bdk_wallet",
@@ -1742,7 +1742,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "bitcoin",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "trezor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bitcoin",
  "rusb",
@@ -2199,7 +2199,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wallet"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bdk_wallet",
  "serde",

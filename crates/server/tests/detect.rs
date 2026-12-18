@@ -4,10 +4,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use server::detect::{
-    build_targets, detect_targets, is_private_ip, parse_electrum_version_response,
+    build_targets, detect_local_nodes, detect_targets, electrum_candidate_url, is_private_ip, parse_electrum_version_response,
     parse_mempool_tip_height, verify_resolved_private_addrs, CandidateKind, CandidatePreset,
     DetectConfig, DetectTarget, DetectedCandidate, TriedTarget, DEFAULT_PROBE_TIMEOUT,
 };
+use server::StartosBoot;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use wallet::Network;
@@ -149,8 +150,10 @@ fn build_targets_covers_startos_network_ports_umbrel_and_private_host_hint() {
         network: Network::Bitcoin,
         electrum_local: true,
         electrum_url: Some("tcp://10.0.3.1:49517".into()),
+        offered_url: None,
         host_hint: Some("192.168.1.50".into()),
         timeout: DEFAULT_PROBE_TIMEOUT,
+        startos: None,
     });
     assert_eq!(
         targets,
@@ -227,8 +230,10 @@ fn build_targets_covers_startos_network_ports_umbrel_and_private_host_hint() {
         network: Network::Bitcoin,
         electrum_local: true,
         electrum_url: Some("tcp://192.168.1.50:50001".into()),
+        offered_url: None,
         host_hint: Some("::1".into()),
         timeout: DEFAULT_PROBE_TIMEOUT,
+        startos: None,
     });
     assert_eq!(
         own_node[0],
@@ -271,8 +276,10 @@ fn build_targets_covers_startos_network_ports_umbrel_and_private_host_hint() {
             network,
             electrum_local: false,
             electrum_url: None,
+            offered_url: None,
             host_hint: None,
             timeout: DEFAULT_PROBE_TIMEOUT,
+            startos: None,
         });
         assert_eq!(ts[0].host, "127.0.0.1");
         assert_eq!(ts[0].port, want_port);
@@ -284,8 +291,10 @@ fn build_targets_covers_startos_network_ports_umbrel_and_private_host_hint() {
             network: Network::Bitcoin,
             electrum_local: false,
             electrum_url: None,
+            offered_url: None,
             host_hint: Some(ignored.into()),
             timeout: DEFAULT_PROBE_TIMEOUT,
+            startos: None,
         });
         assert_eq!(ts.len(), 5, "host_hint={ignored} should add zero extra targets");
         assert!(ts.iter().all(|t| t.host != "1.1.1.1" && t.host != "8.8.8.8" && !t.host.ends_with(".onion")));
@@ -412,6 +421,7 @@ async fn detect_targets_probes_mock_electrum_and_mempool_dedups_and_enforces_tim
                 url: format!("tcp://127.0.0.1:{electrum_port}"),
                 local: true,
                 note: "electrs/0.10.5".into(),
+                link_url: None,
             },
             DetectedCandidate {
                 kind: CandidateKind::Explorer,
@@ -420,6 +430,7 @@ async fn detect_targets_probes_mock_electrum_and_mempool_dedups_and_enforces_tim
                 url: format!("http://127.0.0.1:{mempool_port}"),
                 local: true,
                 note: "block 875,420".into(),
+                link_url: Some(format!("http://127.0.0.1:{mempool_port}")),
             },
         ]
     );
@@ -564,6 +575,7 @@ async fn detect_targets_formats_resolved_name_note_ipv6_address_and_other_no_ans
             url: format!("tcp://127.0.0.1:{electrum_port}"),
             local: true,
             note: "electrs 0.10.5 · localhost.".into(),
+            link_url: None,
         }]
     );
     assert_eq!(
@@ -606,4 +618,194 @@ async fn detect_targets_formats_resolved_name_note_ipv6_address_and_other_no_ans
             },
         ]
     );
+}
+
+/// On StartOS the fixed targets (`127.0.0.1`, `umbrel.local`, the page's host) can never
+/// answer: only the saved own node and the Mempool the wrapper named are tried.
+#[test]
+fn build_targets_on_startos_yields_the_saved_node_and_the_startos_mempool_only() {
+    let saved_node = DetectTarget {
+        kind: CandidateKind::Electrum,
+        preset: CandidatePreset::Startos,
+        label: "StartOS".into(),
+        host: "10.0.3.1".into(),
+        port: 49517,
+    };
+    let targets = build_targets(&DetectConfig {
+        network: Network::Bitcoin,
+        electrum_local: true,
+        electrum_url: Some("tcp://10.0.3.1:49517".into()),
+        offered_url: None,
+        host_hint: Some("192.168.1.50".into()),
+        timeout: DEFAULT_PROBE_TIMEOUT,
+        startos: Some(StartosBoot {
+            mempool: Some("http://10.0.3.1:49720".into()),
+            mempool_link: Some("https://mempool.local/".into()),
+        }),
+    });
+    assert_eq!(
+        targets,
+        vec![
+            saved_node.clone(),
+            DetectTarget {
+                kind: CandidateKind::Explorer,
+                preset: CandidatePreset::Startos,
+                label: "StartOS mempool".into(),
+                host: "10.0.3.1".into(),
+                port: 49720,
+            },
+        ]
+    );
+
+    // Newer StartOS versions name the bridge: the same two, under that name.
+    let by_name = build_targets(&DetectConfig {
+        network: Network::Bitcoin,
+        electrum_local: true,
+        electrum_url: Some("tcp://startos.internal:49517".into()),
+        offered_url: None,
+        host_hint: None,
+        timeout: DEFAULT_PROBE_TIMEOUT,
+        startos: Some(StartosBoot { mempool: Some("http://startos.internal:49720".into()), mempool_link: None }),
+    });
+    assert_eq!(
+        by_name.iter().map(|t| (t.preset, t.label.as_str(), t.host.as_str(), t.port)).collect::<Vec<_>>(),
+        vec![
+            (CandidatePreset::Startos, "StartOS", "startos.internal", 49517),
+            (CandidatePreset::Startos, "StartOS mempool", "startos.internal", 49720),
+        ]
+    );
+
+    // No Mempool flag: the saved node only.
+    let targets = build_targets(&DetectConfig {
+        network: Network::Bitcoin,
+        electrum_local: true,
+        electrum_url: Some("tcp://10.0.3.1:49517".into()),
+        offered_url: None,
+        host_hint: Some("192.168.1.50".into()),
+        timeout: DEFAULT_PROBE_TIMEOUT,
+        startos: Some(StartosBoot::default()),
+    });
+    assert_eq!(targets, vec![saved_node]);
+
+    // A custom server (no saved own node) and no Mempool: nothing to try.
+    let targets = build_targets(&DetectConfig {
+        network: Network::Bitcoin,
+        electrum_local: false,
+        electrum_url: Some("ssl://electrum.example.onion:50002".into()),
+        offered_url: None,
+        host_hint: None,
+        timeout: DEFAULT_PROBE_TIMEOUT,
+        startos: Some(StartosBoot::default()),
+    });
+    assert_eq!(targets, vec![]);
+}
+
+/// The vault saved the box's node at a port it has no more: the address the box offers now is
+/// tried too, so detection finds the node the page offers.
+#[test]
+fn build_targets_on_startos_also_tries_the_box_s_node_at_its_new_address() {
+    let at = |offered: &str| {
+        build_targets(&DetectConfig {
+            network: Network::Bitcoin,
+            electrum_local: true,
+            electrum_url: Some("tcp://10.0.3.1:50001".into()),
+            offered_url: Some(offered.into()),
+            host_hint: None,
+            timeout: DEFAULT_PROBE_TIMEOUT,
+            startos: Some(StartosBoot::default()),
+        })
+        .into_iter()
+        .map(|t| (t.kind, t.preset, t.label, t.host, t.port))
+        .collect::<Vec<_>>()
+    };
+    let node = |host: &str, port| (CandidateKind::Electrum, CandidatePreset::Startos, "StartOS".to_string(), host.to_string(), port);
+    assert_eq!(at("tcp://10.0.3.1:50011"), vec![node("10.0.3.1", 50001), node("10.0.3.1", 50011)]);
+    assert_eq!(at("tcp://startos.internal:50011"), vec![node("10.0.3.1", 50001), node("startos.internal", 50011)]);
+}
+
+/// A node that answered is reported at the address it was reached at, except the StartOS bridge
+/// by name: the vault saved the name, and only the same address reads as the one in use.
+#[test]
+fn a_found_node_keeps_the_startos_bridge_name_and_no_other() {
+    let at = |host: &str, addr: &str| electrum_candidate_url(host, addr.parse().unwrap());
+    assert_eq!(at("startos.internal", "10.0.3.1:49517"), "tcp://startos.internal:49517");
+    assert_eq!(at("10.0.3.1", "10.0.3.1:49517"), "tcp://10.0.3.1:49517");
+    assert_eq!(at("umbrel.local", "192.168.1.50:50001"), "tcp://192.168.1.50:50001");
+    assert_eq!(at("localhost", "[::1]:50001"), "tcp://[::1]:50001");
+}
+
+/// A listener standing in for Mempool: answers every request with tip height `height`.
+async fn spawn_mock_mempool(height: u64) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = height.to_string();
+                let _ = stream
+                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+/// The StartOS Mempool is probed at the bridge address the wrapper named and offered with
+/// the address a browser can open beside it; nothing else is tried.
+#[tokio::test]
+async fn detect_on_startos_finds_the_startos_mempool_with_its_browser_link() {
+    let mempool_port = spawn_mock_mempool(890_000).await;
+    let config = |mempool_link: Option<&str>| DetectConfig {
+        network: Network::Bitcoin,
+        electrum_local: false,
+        electrum_url: None,
+        offered_url: None,
+        host_hint: Some("192.168.1.50".into()),
+        timeout: Duration::from_millis(500),
+        startos: Some(StartosBoot {
+            mempool: Some(format!("http://127.0.0.1:{mempool_port}")),
+            mempool_link: mempool_link.map(str::to_string),
+        }),
+    };
+
+    let report = detect_local_nodes(&config(Some("https://mempool-abc.local/"))).await;
+    assert!(report.startos);
+    assert_eq!(
+        report.candidates,
+        vec![DetectedCandidate {
+            kind: CandidateKind::Explorer,
+            preset: CandidatePreset::Startos,
+            label: "StartOS mempool".into(),
+            url: format!("http://127.0.0.1:{mempool_port}"),
+            local: true,
+            note: "block 890,000".into(),
+            link_url: Some("https://mempool-abc.local/".into()),
+        }]
+    );
+    assert_eq!(
+        report.tried,
+        vec![TriedTarget {
+            kind: CandidateKind::Explorer,
+            preset: CandidatePreset::Startos,
+            label: "StartOS mempool".into(),
+            address: format!("127.0.0.1:{mempool_port}"),
+            answered: true,
+        }]
+    );
+
+    // No browser address from the wrapper: the candidate has no link, never the bridge address.
+    let report = detect_local_nodes(&config(None)).await;
+    assert_eq!(report.candidates.len(), 1);
+    assert_eq!(report.candidates[0].link_url, None);
+    assert_eq!(
+        serde_json::to_value(&report.candidates[0]).unwrap()["link_url"],
+        serde_json::Value::Null
+    );
+
+    // Off StartOS the report says so.
+    let report = detect_targets(vec![], Duration::from_millis(100)).await;
+    assert!(!report.startos);
 }

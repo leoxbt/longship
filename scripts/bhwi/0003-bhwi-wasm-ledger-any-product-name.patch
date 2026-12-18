@@ -1,0 +1,32 @@
+From c87ba16311dc05e44105f3764ce913575faa9d30 Mon Sep 17 00:00:00 2001
+From: leoxbt <leoxbt@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:42:27 +0300
+Subject: [PATCH] bhwi-wasm: connect a Ledger whatever its product name
+
+connect_ledger refused a device whose WebHID product name does not contain
+"Ledger". The names in Ledger's own SDK do not: "Nano X", "Nano S+", "Stax",
+"Flex", "Nano Gen5". The browser's picker already shows only devices with
+Ledger's vendor id (0x2c97), which stays as it is. Coldcard and BitBox02 keep
+their name tests.
+---
+ bhwi-wasm/src/lib.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/bhwi-wasm/src/lib.rs b/bhwi-wasm/src/lib.rs
+index 888ed1a..14f7cc7 100644
+--- a/bhwi-wasm/src/lib.rs
++++ b/bhwi-wasm/src/lib.rs
+@@ -319,8 +319,9 @@ impl Client {
+ 
+     #[wasm_bindgen]
+     pub async fn connect_ledger(&mut self, on_close_cb: JsValue) -> Result<(), JsValue> {
++        // No name test (every name contains ""): a Ledger calls itself "Nano X", "Stax", …
+         let device =
+-            WebHidDevice::get_webhid_device("Ledger", LEDGER_DEVICE_ID.vid, None, on_close_cb)
++            WebHidDevice::get_webhid_device("", LEDGER_DEVICE_ID.vid, None, on_close_cb)
+                 .await
+                 .ok_or(JsValue::from_str("Failed to connect to ledger"))?;
+         self.device = Some(Device::Ledger(Ledger::new(LedgerTransportHID::new(device))));
+-- 
+2.55.0
+

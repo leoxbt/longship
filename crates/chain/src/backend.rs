@@ -11,6 +11,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use crate::error::{Error, Result};
+use crate::startos_host::{startos_port, STARTOS_HOST};
 use crate::tor;
 
 /// How to authenticate to the Tor control port (for NEWNYM identity rotation).
@@ -85,8 +86,9 @@ pub enum ChainBackend {
     /// machine / private network, so there is no ISP hop to observe it, and the node is the
     /// user's own. The locality is **structural**, not asserted — the only constructor,
     /// [`ChainBackend::local`], refuses any URL whose host is not a loopback / RFC 1918 /
-    /// link-local / IPv6-ULA **IP literal** (a hostname cannot be verified as local), so this
-    /// variant can never carry a public server. Never routed through Tor SOCKS (stock Tor
+    /// link-local / IPv6-ULA **IP literal** (a hostname cannot be verified as local) or the one
+    /// name [`STARTOS_HOST`], which is looked up and checked at each connection instead, so this
+    /// variant can never reach a public server. Never routed through Tor SOCKS (stock Tor
     /// refuses RFC 1918 CONNECT targets anyway). Transport label: `local node`.
     Local {
         /// Electrum server URL (`tcp://` or `ssl://`) with a private-IP host.
@@ -107,15 +109,21 @@ fn electrum_url_host(url: &str) -> Option<&str> {
         .strip_prefix("tcp://")
         .or_else(|| url.strip_prefix("ssl://"))?;
     let authority = rest.split('/').next()?;
+    // The host read here must be the host the dialler gets, which is handed the whole string:
+    // nothing may follow a bracketed literal but `:port`, and a bare host holds only letters,
+    // digits, `.`, `-` and `_`. Anything else is no host at all (audit 2026-12-18).
+    let port_ok = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     if let Some(bracketed) = authority.strip_prefix('[') {
-        return bracketed.split(']').next().filter(|h| !h.is_empty());
+        let (inside, after) = bracketed.split_once(']')?;
+        let tail_ok = after.is_empty() || after.strip_prefix(':').is_some_and(port_ok);
+        return (tail_ok && !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')).then_some(inside);
     }
-    let host = authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority);
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
-    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    (host_ok && port.map_or(true, port_ok)).then_some(host)
 }
 
 /// Is the URL's host a Tor onion service? Over an onion the rendezvous is already encrypted
@@ -128,7 +136,7 @@ pub fn is_onion_url(url: &str) -> bool {
 
 /// True for an address that cannot be a public server: loopback, RFC 1918, IPv4 link-local,
 /// IPv6 loopback / unique-local (fc00::/7) / link-local (fe80::/10).
-fn is_private_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
@@ -139,15 +147,19 @@ fn is_private_ip(ip: IpAddr) -> bool {
 }
 
 /// The locality rule behind [`ChainBackend::Local`]: the URL's host must be a private-range
-/// IP literal. Shared with the CLI (`--electrum-local` is refused at parse time for a public
-/// or named host) and the `/api/chain/node` route, so every path to a `Local` backend runs
-/// the same check.
+/// IP literal, or `tcp://startos.internal:<port>` ([`STARTOS_HOST`], whose addresses are
+/// checked at each connection; nothing is looked up here). Shared with the CLI
+/// (`--electrum-local` is refused at parse time for a public host or any other name) and the
+/// `/api/chain/node` route, so every path to a `Local` backend runs the same check.
 pub fn check_local_electrum_url(url: &str) -> Result<()> {
     let host = electrum_url_host(url).ok_or_else(|| {
         Error::NetworkMismatch(format!(
             "a local node URL must look like tcp://IP:port or ssl://IP:port, got '{url}'"
         ))
     })?;
+    if host == STARTOS_HOST {
+        return startos_electrum_port(url).map(|_| ());
+    }
     let ip: IpAddr = host.parse().map_err(|_| {
         Error::NetworkMismatch(format!(
             "a local node must be given as a private IP literal (loopback, 10/8, 172.16/12, \
@@ -166,6 +178,15 @@ pub fn check_local_electrum_url(url: &str) -> Result<()> {
     }
 }
 
+/// The port of `tcp://startos.internal:<port>`, which may hold nothing more. No `ssl://`: the
+/// connection goes to the address the name led to when it was checked, and a certificate names
+/// the host, not that address.
+fn startos_electrum_port(url: &str) -> Result<u16> {
+    url.strip_prefix("tcp://").and_then(startos_port).ok_or_else(|| {
+        Error::NetworkMismatch(format!("the StartOS bridge address must be just tcp://{STARTOS_HOST}:port, got '{url}'"))
+    })
+}
+
 /// The rule behind a **broadcast server** (D60): a public Electrum server reached over Tor
 /// for `transaction.broadcast` only, so that on a box whose reads come from its own node the
 /// transactions do not leave from that node's IP. `tcp://` or `ssl://`, a non-empty host, and
@@ -178,6 +199,12 @@ pub fn check_broadcast_electrum_url(url: &str) -> Result<()> {
             "a broadcast server URL must look like tcp://host:port or ssl://host:port, got '{url}'"
         ))
     })?;
+    if host == STARTOS_HOST {
+        return Err(Error::NetworkMismatch(format!(
+            "'{host}' is this StartOS box — the broadcast server is a PUBLIC Electrum server reached \
+             over Tor (a .onion, ideally); the box's own node is the node setting"
+        )));
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_private_ip(ip) {
             return Err(Error::NetworkMismatch(format!(
@@ -271,8 +298,8 @@ impl ChainBackend {
     }
 
     /// A direct backend to a **trusted node on this host / private network** — refused unless
-    /// the URL's host is a private-range IP literal ([`check_local_electrum_url`]), so the
-    /// variant carries its own proof of locality. This is the StartOS same-box electrs path:
+    /// the URL passes [`check_local_electrum_url`], so the variant carries its own proof of
+    /// locality (`startos.internal` is proved at each connection). This is the StartOS same-box electrs path:
     /// no Tor, no clearnet acknowledgment, allowed on mainnet.
     pub fn local(electrum_url: impl Into<String>) -> Result<Self> {
         let electrum_url = electrum_url.into();
@@ -304,6 +331,19 @@ impl ChainBackend {
             ChainBackend::Local { electrum_url } => electrum_url,
             ChainBackend::Regtest { electrum_url } => electrum_url,
         }
+    }
+
+    /// The URL to hand to an Electrum client: [`Self::electrum_url`], except that a direct
+    /// connection to [`STARTOS_HOST`] gets the address it leads to right now, checked to be
+    /// private ([`crate::startos_host`]). The client looks up whatever host it is given, again
+    /// on every reconnect, so it is never given the name.
+    pub(crate) fn dial_url(&self) -> Result<String> {
+        let url = self.electrum_url();
+        if self.is_tor() || electrum_url_host(url) != Some(STARTOS_HOST) {
+            return Ok(url.to_string());
+        }
+        let addrs = crate::startos_host::addrs(startos_electrum_port(url)?).map_err(Error::Electrum)?;
+        Ok(format!("tcp://{}", addrs[0]))
     }
 
     /// Is this a Tor (SOCKS5) backend?
@@ -520,6 +560,39 @@ mod tests {
         let err = check_broadcast_electrum_url_for("tcp://10.0.3.1:50001", Network::Bitcoin).unwrap_err().to_string();
         assert!(err.contains("private"), "{err}");
         assert!(check_broadcast_electrum_url_for("http://x.onion:1", Network::Signet).is_err());
+    }
+
+    /// Audit 2026-12-18: the host the rules read must be the host the dialler gets. Text after
+    /// a bracketed literal, or characters no host name holds, made the two differ.
+    #[test]
+    fn a_host_the_dialler_would_read_differently_is_refused() {
+        for bad in [
+            "tcp://[10.0.0.1].evil.example:50001",
+            "tcp://[fd00::1]evil.example:50001",
+            "tcp://[fd00::1]:50001x",
+            "tcp://[fd00::1]:",
+            "tcp://[fd00::1",
+            "tcp://10.0.0.1\\.evil.example:50001",
+            "tcp://10.0.0.1#.evil.example:50001",
+            "tcp://10.0.0.1@evil.example:50001",
+        ] {
+            assert!(check_local_electrum_url(bad).is_err(), "{bad} must not count as local");
+        }
+        for bad in [
+            "ssl://[abc.onion]evil.example:50002",
+            "ssl://[abc.onion].evil.example:50002",
+            "tcp://evil.example#.onion:50001",
+            "tcp://evil.example\\.onion:50001",
+            "tcp://evil.example?.onion:50001",
+        ] {
+            assert!(!is_onion_url(bad), "{bad} must not count as an onion");
+            assert!(check_broadcast_electrum_url_for(bad, Network::Bitcoin).is_err(), "{bad}");
+        }
+        check_local_electrum_url("tcp://[fd00::1]:50001").unwrap();
+        check_local_electrum_url("tcp://[::1]").unwrap();
+        check_local_electrum_url("tcp://127.0.0.1:60401").unwrap();
+        assert!(is_onion_url("ssl://abc.onion:50002"));
+        assert!(is_onion_url("tcp://abc.onion"));
     }
 
     #[test]

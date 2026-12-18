@@ -364,9 +364,17 @@ const CATALOGUE = {
 const ROUTE_FAILURE_TARGETS = ['/api/engine/status', '/api/setup/status', '/api/txs', '/api/plan/journey', '/api/plan/detail', '/api/plan',
   '/api/events', '/api/events/sends', '/api/chain/status', '/api/wallets', '/api/wallets/old/utxos', '/api/plan/preview', '/api/txs/awaiting'];
 
-function defaultDetectTried(chainObj, cands) {
+// What the server lists as tried. With `--startos` (first-box-run 02) that is the saved node and
+// the StartOS Mempool the wrapper named, and none of the fixed targets.
+function defaultDetectTried(chainObj, cands, onStartos) {
   const list = [];
   const startos = chainObj.electrum_local && /^tcp:\/\/10\.0\.3\.1:\d+/.test(chainObj.electrum_url || '');
+  if (onStartos) {
+    const addr = (chainObj.electrum_url || 'tcp://10.0.3.1:50001').replace(/^tcp:\/\//i, '').replace(/\/+$/, '');
+    list.push({ kind: 'electrum', preset: 'startos', label: 'StartOS', address: addr, answered: cands.some(c => c.kind === 'electrum' && c.preset === 'startos') });
+    if (cands.some(c => c.kind === 'explorer' && c.preset === 'startos')) list.push({ kind: 'explorer', preset: 'startos', label: 'StartOS mempool', address: '10.0.3.1:49613', answered: true });
+    return list;
+  }
   const localPort = chainObj.network === 'Signet' ? 60601 : chainObj.network === 'Regtest' ? 60401 : 50001;
   const has = (kind, preset, address) => cands.some(c =>
     c.kind === kind && (
@@ -487,16 +495,19 @@ function assemble(w, name, opts) {
   // ---- the connection ----
   const pool = SERVERS.map(s => text(s, hostile, true));
   const nodeOk = w.chain !== 'node-down', tor = w.chain === 'tor-unverified', isRegtest = w.network === 'Regtest';
-  const splitBroadcast = !tor && !isRegtest;
-  const chain = { network: w.network, electrum_url: isRegtest ? 'tcp://127.0.0.1:60401' : tor ? 'tcp://' + 'r'.repeat(56) + '.onion:50001' : 'tcp://10.0.3.1:50001',
+  // `startos`: the wrapper's boot default sends through the same server (first-box-run 08).
+  const splitBroadcast = !tor && !isRegtest && !w.startos;
+  const chain = { network: w.network, startos: !!w.startos, electrum_url: isRegtest ? 'tcp://127.0.0.1:60401' : tor ? 'tcp://' + 'r'.repeat(56) + '.onion:50001' : 'tcp://10.0.3.1:50001',
     broadcast: { split: splitBroadcast, electrum_url: splitBroadcast ? pool[0] : null, pool: splitBroadcast ? pool : [], last_server: splitBroadcast ? pool[1] : null, servers: [],
       health: {}, transport: splitBroadcast ? 'tor' : isRegtest ? 'direct' : 'tor', transport_label: splitBroadcast ? 'tor (verified)' : isRegtest ? 'direct' : 'tor (unverified)', isolated: !isRegtest,
       electrum: splitBroadcast ? { ok: nodeOk, detail: nodeOk ? 'Fulcrum responding · tip 900031' : text('no server responding', hostile) } : null },
     tor_enabled: tor, electrum_local: !tor, transport: tor ? 'tor' : 'local node', transport_label: tor ? 'tor (unverified)' : 'local node',
     transport_verified: !tor && !isRegtest && nodeOk, proof_at: now - 600, ack_set: false,
     proof: isRegtest ? { state: 'green', detail: 'regtest local' } : tor ? { state: 'amber', detail: text('Tor route not proven yet', hostile) } : nodeOk ? { state: 'green', detail: 'exit 185.220.101.5', exit_ip: '185.220.101.5' } : { state: 'red', detail: text('the proxy refused the connection', hostile) },
-    electrum: { ok: nodeOk, detail: nodeOk ? 'tip 900031' : text('refused by the host', hostile) },
+    electrum: { ok: nodeOk, ...(w.startos ? { server_version: 'electrs/0.12.1' } : {}), detail: nodeOk ? 'tip 900031' : text('refused by the host', hostile) },
     rotation: { configured: false, control_addr: null, auth: null, policy: 'proceed-unrotated', held: false, last: null, socks_owned_by_control: null } };
+  // The box's node at a new port, for a vault that saved the old one (first-box-run follow-ups 08).
+  chain.offered_node = w.offeredNode ? { electrum_url: w.offeredNode, electrum_local: true } : null;
   const poolDefaults = { network: w.network, urls: pool, source_commit: 'a'.repeat(40), empty_reason: 'No bundled onion servers for this network.',
     checked_at: null, checked_by: null, usable_count: 0, bundled_count: pool.length, found: [], max: 64, servers: [] };
 
@@ -504,8 +515,8 @@ function assemble(w, name, opts) {
   const avail = w.coins.filter(c => !c.planned), availSats = avail.reduce((a, c) => a + c.amount_sats, 0);
   const preview = whole => ({ output_shape: whole ? 'whole' : 'split', min_output_sats: 50000, utxo_count: avail.length, fee_source: 'provided', fee_sat_per_vb: 2, fee_limit_pct: 10, coin_fee_limit_pct: 20,
     total_input_sats: availSats, smallest_utxo_sats: avail.length ? Math.min(...avail.map(c => c.amount_sats)) : 0, extra_output_cost_sats: 62,
-    dials: Array.from({ length: 10 }, (_, i) => ({ dial: i + 1, tx_count: avail.length, total_outputs: whole ? avail.length : avail.length * 2, total_fee_sats: avail.length * (whole ? 180 : 220),
-      fee_pct: availSats ? +((avail.length * (whole ? 180 : 220)) / availSats * 100).toFixed(3) : 0, total_input_sats: availSats, completion_offset_secs: (i + 1) * 5 * H, first_window_offset_secs: 600 + i * 300,
+    dials: Array.from({ length: 10 }, (_, i) => ({ dial: i + 1, tx_count: avail.length, total_outputs: whole ? avail.length : avail.length * 2, total_fee_sats: avail.length * (w.feePerCoin || (whole ? 180 : 220)),
+      fee_pct: availSats ? +((avail.length * (w.feePerCoin || (whole ? 180 : 220))) / availSats * 100).toFixed(3) : 0, total_input_sats: availSats, completion_offset_secs: (i + 1) * 5 * H, first_window_offset_secs: 600 + i * 300,
       completion_typical_secs: (i + 1) * 6 * H, completion_range_secs: [(i + 1) * 4 * H, (i + 1) * 9 * H], first_window_typical_secs: 900 + i * 300, first_window_range_secs: [300, 2400 + i * 600], privacy_score: +(0.3 + i * 0.06).toFixed(2),
       skipped_coins: { count: 0, sats: 0, uneconomical: { count: 0, sats: 0 }, unconfirmed: { count: avail.filter(c => c.confirmations < 1).length, sats: avail.filter(c => c.confirmations < 1).reduce((a, c) => a + c.amount_sats, 0) } } })) });
 
@@ -518,6 +529,8 @@ function assemble(w, name, opts) {
   let onboardingCompleted = w.onboardingCompleted !== undefined ? !!w.onboardingCompleted : true;
   let landfallShownPlanId = w.landfallShownPlanId !== undefined ? w.landfallShownPlanId : null;
   let priceSetting = { mode: 'off', manual_usd: null, manual_at: null, source: 'kraken', source_label: 'Kraken', mainnet: w.network === 'Bitcoin' };
+  if (w.priceUsd) priceSetting = { ...priceSetting, mode: 'manual', manual_usd: w.priceUsd, manual_at: now };
+  if (w.priceSource) priceSetting = { ...priceSetting, mode: 'fetch', source: w.priceSource, source_label: w.priceSource === 'startos-mempool' ? 'StartOS mempool' : w.priceSource };
   const json = v => v, routes = {
     '/health': { network: w.network },
     '/api/vault/status': { unlocked: false, network: w.network, boot_network: w.bootNetwork || w.network || 'Signet', create_networks: w.createNetworks || ['Bitcoin', 'Signet', 'Testnet', ...(w.network === 'Regtest' ? ['Regtest'] : [])], vault_path: `vaults/${vaultName}.db` },
@@ -660,6 +673,8 @@ function assemble(w, name, opts) {
     '/api/events/client': {},
     '/api/plan/review': {},
     '/api/chain/status': () => chain,
+    // No connection test on record; a job that shows one in flight answers its own.
+    '/api/chain/status/progress': { running: false, read: null, tor: null, servers: [] },
     '/api/chain/node': (_url, body) => {
       calls.nodePosts.push(body || {});
       if (body && typeof body.electrum_url === 'string') {
@@ -675,6 +690,7 @@ function assemble(w, name, opts) {
           }
         }
         chain.electrum_url = body.electrum_url;
+        if (body.electrum_url === w.offeredNode) chain.offered_node = null;
         chain.electrum_local = !!body.local;
         chain.tor_enabled = !!body.tor_enabled;
         chain.transport = body.local ? 'local node' : body.tor_enabled ? 'tor' : 'clearnet';
@@ -697,15 +713,19 @@ function assemble(w, name, opts) {
     },
     '/api/chain/detect': (_url, body) => {
       calls.detectPosts.push(body || {});
-      const candidates = w.detectCandidates || [];
-      const tried = w.detectTried || defaultDetectTried(chain, candidates);
-      return { candidates, tried, probed_ms: 42 };
+      // As the server answers: an explorer carries `link_url`, equal to `url` except for the
+      // StartOS Mempool (its `url` is the bridge; the fixture names the link, or null).
+      const candidates = (w.detectCandidates || []).map(c => ({ ...c, link_url: c.kind !== 'explorer' ? null : 'link_url' in c ? c.link_url : c.url }));
+      const tried = w.detectTried || defaultDetectTried(chain, candidates, !!w.startos);
+      return { candidates, tried, probed_ms: 42, startos: !!w.startos };
     },
     '/api/chain/fee': { fee_sat_per_vb: 2, fee_source: 'live' },
     '/api/chain/pool-defaults': poolDefaults,
     '/api/chain/pool-discover': { running: null, last: null },
     '/api/wallets': wallets,
     '/api/wallets/old/utxos': coins,
+    // first-box-run 04: no scan running. A state that holds a scan open overrides it.
+    '/api/wallets/old/sync/progress': { running: false, checked: 0, started_at: null },
     '/api/wallets/new/addresses': { script_type: 'wpkh', start: 0, addresses: [text('tb1qfirst' + 'r'.repeat(32), hostile, true)] },
     '/api/plan/preview': (url, body) => preview(!!(body && body.whole_coins)),
     '/api/txs/:id/psbt': { id: 1, psbt: 'cHNidP8BAA-fixture-1', inputs: [], outputs: [], fee_sats: 149, input_sats: 100000,
@@ -760,6 +780,13 @@ function scenario(name, opts = {}) {
   const build = CATALOGUE[name]; if (!build) throw new Error(`unknown scenario ${name}; have ${Object.keys(CATALOGUE).join(', ')}`);
   const now = opts.now ?? Math.floor(Date.now() / 60000) * 60;
   const w = build(baseWorld(now));
+  if (opts.coins) w.coins = coinsFor(opts.coins, 0, now);
+  if (opts.largestCoinSats) w.coins[0].amount_sats = opts.largestCoinSats;
+  // Coins of given sizes: plain confirmed receive coins, each on its own address; `planned` lists the
+  // positions (from 0) of the ones already in the plan.
+  if (opts.coinSats) w.coins = opts.coinSats.map((sats, i) => ({ outpoint: 'c'.repeat(62) + String(i + 1).padStart(2, '0') + ':0', amount_sats: sats, address: oldAddr(i),
+    confirmations: 20 + i, confirmed_at_ts: now - (i + 1) * D, is_change: false, coins_on_address: 1, address_history_count: 1, wallet_id: 1, account: 0, script_type: 'wpkh', planned: (opts.planned || []).includes(i) }));
+  if (opts.feePerCoin) w.feePerCoin = opts.feePerCoin;
   if (opts.paceDraw) w.paceDraw = opts.paceDraw;
   if (opts.paceRedraw) w.paceRedraw = opts.paceRedraw;
   if (opts.pacePosition) w.pacePosition = opts.pacePosition;
@@ -772,9 +799,33 @@ function scenario(name, opts = {}) {
   if (opts.detectCandidates) w.detectCandidates = opts.detectCandidates;
   if (opts.detectTried) w.detectTried = opts.detectTried;
   if (opts.recoverOnSave) w.recoverOnSave = true;
+  if (opts.startos) w.startos = true;
+  if (opts.priceSource) w.priceSource = opts.priceSource;
+  if (opts.priceUsd) w.priceUsd = opts.priceUsd; // a price the user typed; mainnet only, as the server answers it
+  if (opts.offeredNode) w.offeredNode = opts.offeredNode;
+  // first-box-run 20: a signing queue of N transactions before Start. The first fifth is signed
+  // and held, the last fifth is still to prepare, the rest are prepared.
+  if (opts.queueOf) {
+    const n = opts.queueOf, fifth = Math.floor(n / 5);
+    // first-box-run 21: with `prepared`, every transaction is prepared, and the ones listed in
+    // `held` are signed and held. Their PSBTs are real base64 that begins with the PSBT magic
+    // bytes, because the page turns them into files.
+    const held = new Set(opts.held || []);
+    // Follow-ups 09: with `toPrepare`, nothing is prepared yet.
+    const stateOf = i => opts.toPrepare ? 'queued' : opts.prepared ? (held.has(i) ? 'signed' : 'awaiting_signature') : i <= fifth ? 'signed' : i > n - fifth ? 'queued' : 'awaiting_signature';
+    w.coins = coinsFor(n + 2, n, now);
+    w.txs = schedule(Array.from({ length: n }, (_, k) => {
+      const i = k + 1, s = stateOf(i);
+      // `seq` counts from 0 as the server's does, so transaction id 30 reads "30" on the page.
+      return { ...makeTx(i, s, { updated_at: now - H + i * 60, lifecycle: s === 'signed' ? { built_at: now - 2 * H, signed_at: now - H + i * 60 } : s === 'awaiting_signature' ? { built_at: now - 2 * H } : {} }), seq: k };
+    }), w.plan.created_at + 30 * 60, 3 * H);
+    w.awaiting = w.txs.filter(t => t.state === 'awaiting_signature').map(t => ({ id: t.id, psbt: opts.prepared ? Buffer.concat([Buffer.from('70736274ff', 'hex'), Buffer.from('unsigned fixture transaction ' + t.id)]).toString('base64') : 'cHNidP8BAA-fixture-' + t.id }));
+  }
   // D125: Start pressed this long before the first window (a high pace's first gap): the
   // plan's created_at and started_at move back, its windows stay.
   if (opts.startedBefore && w.plan && w.plan.started_at) { w.plan.started_at -= opts.startedBefore; w.plan.created_at -= opts.startedBefore; }
+  // Follow-ups 10: the last send is in a block and not yet confirmed; its window closed before it was sent.
+  if (opts.lastStillConfirming) { const last = w.txs.length - 1; w.txs[last] = { ...w.txs[last], state: 'confirming', confirmed_at: null, confirmations: 1 }; }
   if (opts.settling && w.txs.length) {
     let left = opts.settling;
     for (let i = w.txs.length - 1; i >= 0 && left > 0; i--) {

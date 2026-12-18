@@ -67,6 +67,8 @@ pub struct NewPlan {
     pub plan: MigrationPlan,
     /// The destination addresses it pays (`None` records none).
     pub handout: Option<Handout>,
+    /// What making it had to say, kept with the plan (`None` keeps none).
+    pub notes: Option<store::PlanNotes>,
 }
 
 /// One transaction released with proof that it is dead (reset's acknowledged release): its
@@ -147,7 +149,8 @@ impl Engine<'_> {
     }
 
     /// The fee source a plan was made with (`live`, `live-clamped`, `fallback`, `override`
-    /// = a manual range), from its `plan.generated` event — the plan row does not keep it.
+    /// = a manual range), from its `plan.generated` event: plans made before v17 have it
+    /// nowhere else.
     /// A discarded plan's id can be handed out again, so the newest event wins.
     fn plan_fee_source(&self, plan_id: i64) -> Result<Option<String>> {
         let detail: Option<String> = self
@@ -276,7 +279,7 @@ impl Engine<'_> {
             Some(h) => (Some(h.wallet_id), h.addresses.as_slice()),
             None => (None, &[][..]),
         };
-        let new_id = self.insert_plan(&new.plan, basis.pace, wallet_id, addresses)?;
+        let new_id = self.insert_plan(&new.plan, basis.pace, wallet_id, addresses, new.notes.as_ref())?;
         self.store()
             .conn()
             .execute(

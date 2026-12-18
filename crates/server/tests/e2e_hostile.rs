@@ -948,6 +948,9 @@ async fn whole_wallet_discovery_stops_at_the_first_unused_account_and_specific_m
         out
     };
     assert_eq!(active_accounts(), vec![0], "nothing imported for the hidden account");
+    let ws = api_get(&rig, "wallets").await;
+    let source = ws.as_array().unwrap().iter().find(|w| w["role"] == "old").unwrap();
+    assert_eq!(source["device"], "trezor", "the server's own USB drives a Trezor only: {source}");
     let ev = event_details(&rig.state, "wallet.imported_trezor");
     assert!(ev.last().unwrap().contains("discovery=wpkh:0/stop@1"), "{ev:?}");
 
@@ -1303,8 +1306,7 @@ async fn live_fee_spike_is_refused_by_the_plan_guard_unless_the_range_is_manual(
     let fee = v["total_fee_sats"].as_u64().unwrap();
     assert!(fee * 100 > 1_050_000 * 10 && fee * 100 <= 1_050_000 * 20, "fee {fee}: over the guard, within every coin's share");
     let notes = v["privacy_notes"].as_str().unwrap();
-    assert!(notes.contains("1 coin(s) (50000 sats) skipped as uneconomical at 235 sat/vB"), "{notes}");
-    assert!(notes.contains(&format!("Fee warning: {w}.")), "{notes}");
+    assert!(!notes.contains("skipped") && !notes.contains("Fee warning"), "said once, as the plan's notes: {notes}");
     assert_eq!(events_of(&rig.state, "plan.fee_warning"), 1);
     assert_eq!(events_of(&rig.state, "plan.dust_skipped"), 1);
     assert!(event_details(&rig.state, "plan.dust_skipped")[0].contains("1 coin(s) (50000 sats) uneconomical at 235 sat/vB (override)"));
@@ -1333,7 +1335,6 @@ async fn live_fee_spike_is_refused_by_the_plan_guard_unless_the_range_is_manual(
     assert_eq!((v["skipped_coins"]["count"].as_u64(), v["skipped_coins"]["sats"].as_u64()), (Some(0), Some(0)), "{v}");
     assert!(v["fee_warning"].is_null(), "{v}");
     assert!(v["total_fee_sats"].as_u64().unwrap() * 100 < 1_100_000, "under 1%: {v}");
-    assert!(!v["privacy_notes"].as_str().unwrap().contains("skipped"), "{v}");
 }
 
 // =======================================================================================
@@ -3677,4 +3678,253 @@ async fn vault_switch_during_connection_setup_sends_nothing_through_the_old_conn
     assert_eq!(st, 200, "{v}");
     assert_eq!(chain_b.lock().unwrap().sent, vec![b_txid]);
     assert!(chain_a.lock().unwrap().sent.is_empty());
+}
+
+// =======================================================================================
+// 13. first-box-run 05 — the connection test reports each check as it finishes
+// =======================================================================================
+
+/// A gate a mock waits behind until the test opens it.
+type Gate = Arc<(Mutex<bool>, Condvar)>;
+fn gate() -> Gate {
+    Arc::new((Mutex::new(false), Condvar::new()))
+}
+fn open_gate(g: &Gate) {
+    *g.0.lock().unwrap() = true;
+    g.1.notify_all();
+}
+fn wait_gate(g: &Gate) {
+    let mut open = g.0.lock().unwrap();
+    while !*open {
+        open = g.1.wait(open).unwrap();
+    }
+}
+
+/// A regtest Electrum server that answers a probe (ping, genesis header, tip) with the tip
+/// height given; with a gate, it answers nothing until the test opens it.
+fn spawn_probe_electrum(tip: u64, hold: Option<Gate>) -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let genesis = bdk_wallet::bitcoin::consensus::encode::serialize_hex(
+        &bdk_wallet::bitcoin::constants::genesis_block(Network::Regtest).header);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { break };
+            let (genesis, hold) = (genesis.clone(), hold.clone());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut conn = conn;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    if let Some(g) = &hold { wait_gate(g); }
+                    let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                    let result = match req["method"].as_str().unwrap_or("") {
+                        "server.version" => serde_json::json!(["probe-mock 1.0", "1.4"]),
+                        "blockchain.block.header" => serde_json::json!(genesis),
+                        "blockchain.headers.subscribe" => serde_json::json!({"height": tip, "hex": genesis}),
+                        _ => serde_json::Value::Null,
+                    };
+                    let resp = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                    if conn.write_all(format!("{resp}\n").as_bytes()).is_err() { break; }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A listener that accepts a connection and never answers it.
+fn spawn_tarpit() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { break };
+            held.push(conn);
+        }
+    });
+    port
+}
+
+/// A fake SOCKS5 proxy that never leaves this machine: a loopback target is forwarded; any
+/// other host (the Tor proof's check.torproject.org) waits for the gate and is then refused.
+fn spawn_local_only_socks5(outside: Gate) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut c) = conn else { break };
+            let outside = outside.clone();
+            std::thread::spawn(move || {
+                let mut g = [0u8; 2];
+                if c.read_exact(&mut g).is_err() { return; }
+                let mut methods = vec![0u8; g[1] as usize];
+                if c.read_exact(&mut methods).is_err() { return; }
+                if methods.contains(&0x02) {
+                    if c.write_all(&[0x05, 0x02]).is_err() { return; }
+                    let mut v = [0u8; 2];
+                    if c.read_exact(&mut v).is_err() { return; }
+                    let mut user = vec![0u8; v[1] as usize];
+                    if c.read_exact(&mut user).is_err() { return; }
+                    let mut pl = [0u8; 1];
+                    if c.read_exact(&mut pl).is_err() { return; }
+                    let mut pass = vec![0u8; pl[0] as usize];
+                    if c.read_exact(&mut pass).is_err() { return; }
+                    if c.write_all(&[0x01, 0x00]).is_err() { return; }
+                } else if c.write_all(&[0x05, 0x00]).is_err() {
+                    return;
+                }
+                let mut head = [0u8; 4];
+                if c.read_exact(&mut head).is_err() { return; }
+                let host = match head[3] {
+                    0x01 => { let mut b = [0u8; 4]; if c.read_exact(&mut b).is_err() { return; } std::net::Ipv4Addr::from(b).to_string() }
+                    0x03 => {
+                        let mut l = [0u8; 1];
+                        if c.read_exact(&mut l).is_err() { return; }
+                        let mut b = vec![0u8; l[0] as usize];
+                        if c.read_exact(&mut b).is_err() { return; }
+                        String::from_utf8_lossy(&b).to_string()
+                    }
+                    _ => return,
+                };
+                let mut pb = [0u8; 2];
+                if c.read_exact(&mut pb).is_err() { return; }
+                let port = u16::from_be_bytes(pb);
+                let refuse = [0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+                if host != "127.0.0.1" {
+                    wait_gate(&outside);
+                    let _ = c.write_all(&refuse);
+                    return;
+                }
+                let Ok(upstream) = std::net::TcpStream::connect((host.as_str(), port)) else {
+                    let _ = c.write_all(&refuse);
+                    return;
+                };
+                if c.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).is_err() { return; }
+                let mut a = c.try_clone().unwrap();
+                let mut b = upstream.try_clone().unwrap();
+                std::thread::spawn(move || { let _ = std::io::copy(&mut a, &mut b); });
+                let mut c2 = c;
+                let mut up2 = upstream;
+                let _ = std::io::copy(&mut up2, &mut c2);
+            });
+        }
+    });
+    addr
+}
+
+/// Poll the progress of a connection test until `ready` holds (30 s at most).
+async fn progress_when(rig: &Rig, test: &str, what: &str, ready: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+    let mut last = serde_json::Value::Null;
+    for _ in 0..600 {
+        last = api_get(rig, &format!("chain/status/progress?test={test}")).await;
+        if ready(&last) { return last; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("progress never showed {what}: {last}");
+}
+
+fn server_of<'a>(progress: &'a serde_json::Value, url: &str) -> &'a serde_json::Value {
+    progress["servers"].as_array().unwrap().iter().find(|s| s["url"] == url)
+        .unwrap_or_else(|| panic!("{url} is not in {progress}"))
+}
+
+/// A pool of three — one answering at once, one that never answers, one refusing — with the
+/// read server and the Tor proof held back: the progress shows each check as it finishes,
+/// ends agreeing with the status response, and is not touched by a request without an id.
+#[tokio::test]
+async fn connection_test_progress_shows_each_check_as_it_finishes() {
+    let (read_gate, tor_gate) = (gate(), gate());
+    let read_port = spawn_probe_electrum(811, Some(read_gate.clone()));
+    let fast = format!("tcp://127.0.0.1:{}", spawn_probe_electrum(812, None));
+    let tarpit = format!("tcp://127.0.0.1:{}", spawn_tarpit());
+    // Port 1: nothing listens there.
+    let refusing = "tcp://127.0.0.1:1".to_string();
+    let socks = spawn_local_only_socks5(tor_gate.clone());
+    let pool = format!("{fast},{tarpit},{refusing}");
+    let rig = start_rig(Network::Regtest, read_port, Transport { socks: Some(&socks), control: None, auth_kind: "none", broadcast: Some(&pool) }).await;
+
+    // Nothing tested yet.
+    let none = api_get(&rig, "chain/status/progress?test=pagetest7f3a").await;
+    assert_eq!(none, serde_json::json!({"running": false, "read": null, "tor": null, "servers": []}));
+
+    let (base, tok) = (rig.base.clone(), rig.tok.clone());
+    let status = tokio::spawn(async move {
+        client().get(format!("{base}/api/chain/status?pool=true&test=pagetest7f3a")).header("x-longship-token", &tok)
+            .send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+    });
+
+    // Mid-test: the fast server has answered while the tarpit is still being asked, and
+    // the read server and the Tor proof are still out.
+    let mid = progress_when(&rig, "pagetest7f3a", "the fast server answered and the tarpit asked", |p| {
+        p["servers"].as_array().is_some_and(|s| s.len() == 3)
+            && server_of(p, &fast)["state"] == "answered" && server_of(p, &tarpit)["state"] == "asking"
+            && server_of(p, &refusing)["state"] == "failed"
+    }).await;
+    assert_eq!(mid["running"], true, "{mid}");
+    assert_eq!(mid["read"], "pending", "{mid}");
+    assert_eq!(mid["tor"], "pending", "{mid}");
+    assert_eq!(server_of(&mid, &fast)["tip_height"], 812, "{mid}");
+    assert!(server_of(&mid, &fast)["ms"].is_u64(), "{mid}");
+    assert!(server_of(&mid, &tarpit)["tip_height"].is_null() && server_of(&mid, &tarpit)["ms"].is_null(), "{mid}");
+
+    // The read server answers; the Tor proof is still out.
+    open_gate(&read_gate);
+    let read_done = progress_when(&rig, "pagetest7f3a", "the read server's result", |p| p["read"].is_object()).await;
+    assert_eq!(read_done["read"]["ok"], true, "{read_done}");
+    assert_eq!(read_done["read"]["detail"], "server responding · tip 811 · network check ok", "{read_done}");
+    assert!(read_done["read"]["ms"].is_u64(), "{read_done}");
+    assert_eq!(read_done["tor"], "pending", "{read_done}");
+
+    // The Tor proof ends (refused: this proxy never leaves the machine).
+    open_gate(&tor_gate);
+    let tor_done = progress_when(&rig, "pagetest7f3a", "the Tor proof's result", |p| p["tor"].is_object()).await;
+    assert_eq!(tor_done["tor"]["ok"], false, "{tor_done}");
+    assert_eq!(tor_done["tor"]["verified"], false, "{tor_done}");
+    assert!(tor_done["tor"]["detail"].as_str().unwrap().starts_with(&format!("Tor probe failed via {socks}: ")), "{tor_done}");
+    assert!(tor_done["tor"]["ms"].is_u64(), "{tor_done}");
+    assert_eq!(tor_done["running"], true, "the tarpit is still out: {tor_done}");
+
+    // A request without an id (the StartOS health check's) and one with another test's id
+    // leave this test's progress as it was.
+    let before = api_get(&rig, "chain/status/progress?test=pagetest7f3a").await;
+    let hc = api_get(&rig, "chain/status?probe=true&tor_proof=false&send_probe=false").await;
+    assert_eq!(hc["electrum"]["ok"], true, "{hc}");
+    assert_eq!(api_get(&rig, "chain/status/progress?test=pagetest7f3a").await, before);
+    assert_eq!(api_get(&rig, "chain/status/progress?test=someone-else").await,
+        serde_json::json!({"running": false, "read": null, "tor": null, "servers": []}));
+
+    // The test ends when the tarpit's probe times out; the final progress is the status
+    // response's server list, server by server.
+    let status = status.await.unwrap();
+    let done = api_get(&rig, "chain/status/progress?test=pagetest7f3a").await;
+    assert_eq!(done["running"], false, "{done}");
+    assert_eq!(server_of(&done, &fast)["state"], "answered", "{done}");
+    assert_eq!(server_of(&done, &tarpit)["state"], "failed", "{done}");
+    assert_eq!(server_of(&done, &refusing)["state"], "failed", "{done}");
+    let listed = status["broadcast"]["servers"].as_array().unwrap();
+    assert_eq!(listed.len(), 3, "{status}");
+    for (asked, shown) in listed.iter().zip(done["servers"].as_array().unwrap()) {
+        assert_eq!(shown["url"], asked["url"], "the same order: {done} {status}");
+        assert_eq!(shown["state"] == "answered", asked["ok"] == true && asked["genesis_ok"] == true, "{shown} {asked}");
+        assert_eq!(shown["tip_height"], asked["tip_height"], "{shown} {asked}");
+        assert_eq!(shown["detail"], asked["detail"], "{shown} {asked}");
+    }
+    assert_eq!(status["broadcast"]["electrum"]["detail"], "1 of 3 pool servers responding", "{status}");
+    assert_eq!(done["read"]["detail"], status["electrum"]["detail"], "{done} {status}");
+    // Nothing about the progress, its polls or its id is in the journal or the diagnostic log.
+    for export in ["events/export", "events/export/diagnostic"] {
+        let text = client().get(format!("{}/api/{export}", rig.base)).header("x-longship-token", &rig.tok)
+            .send().await.unwrap().text().await.unwrap();
+        assert!(text.contains("chain.probe"), "{export} holds the trail: {text}");
+        assert!(!text.contains("status/progress") && !text.contains("pagetest7f3a"), "{export}: {text}");
+    }
 }

@@ -1228,6 +1228,67 @@ async fn annotated_events_count_what_the_run_report_counts() {
     assert!(v["error"].as_str().unwrap().contains("level must be"), "{v}");
 }
 
+/// On StartOS the dollar-value source can be the box's Mempool by name. The vault saves the
+/// name, never the bridge address: StartOS assigns the port at run time, so the address is
+/// taken from the boot flag at each fetch.
+#[tokio::test]
+async fn dollar_values_from_the_startos_mempool_are_saved_by_name_and_resolved_at_fetch_time() {
+    let _ledger = CONTACTS.write().await;
+    let (base, tok, state, _dir) = start_offline_on(Network::Bitcoin).await;
+    let by_name = serde_json::json!({"mode": "fetch", "source": "startos-mempool"});
+
+    // Refused when the app was not told where the StartOS Mempool is.
+    let (st, v) = api_post_unlocked(&base, &tok, "settings/price", by_name.clone()).await;
+    assert_eq!(st, 400, "{v}");
+    assert_eq!(v["error"], "the StartOS Mempool is not available: this app was not started with --startos-mempool");
+    state.set_startos(Some(server::StartosBoot::default()));
+    let (st, v) = api_post_unlocked(&base, &tok, "settings/price", by_name.clone()).await;
+    assert_eq!(st, 400, "--startos alone names no Mempool: {v}");
+    let (_, set) = api_get_unlocked(&base, &tok, "settings/price").await;
+    assert_eq!((set["mode"].as_str(), set["source"].as_str()), (Some("off"), Some("kraken")), "a refusal saves nothing: {set}");
+
+    // With the flag: fetched from the flag's address, directly.
+    let (port, hits) = spawn_fake_price_server(82522.0);
+    state.set_startos(Some(server::StartosBoot { mempool: Some(format!("http://127.0.0.1:{port}")), mempool_link: None }));
+    let (st, v) = api_post_unlocked(&base, &tok, "settings/price", by_name).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["source"].as_str(), v["source_label"].as_str()), (Some("startos-mempool"), Some("StartOS mempool")), "{v}");
+    let (_, p) = api_get_unlocked(&base, &tok, "price").await;
+    assert_eq!(p["usd"].as_f64(), Some(82522.0), "{p}");
+    assert_eq!((p["source"].as_str(), p["over_tor"].as_bool()), (Some("StartOS mempool"), Some(false)), "{p}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let (_, sends) = api_get_unlocked(&base, &tok, "events/sends").await;
+    let row = sends["network_contacts"].as_array().unwrap().iter()
+        .find(|c| c["server"] == format!("127.0.0.1:{port}")).cloned().unwrap_or_else(|| panic!("{sends}"));
+    assert_eq!((row["role"].as_str(), row["transport"].as_str()), (Some("price"), Some("direct")), "{row}");
+
+    // Mempool was reinstalled and StartOS gave it another port: the same saved setting
+    // fetches from the new address after a restart with the new flag.
+    let (new_port, new_hits) = spawn_fake_price_server(82600.0);
+    state.set_startos(Some(server::StartosBoot { mempool: Some(format!("http://127.0.0.1:{new_port}")), mempool_link: None }));
+    let (_, p) = api_get_unlocked(&base, &tok, "price").await;
+    assert_eq!(p["usd"].as_f64(), Some(82600.0), "{p}");
+    assert_eq!((hits.load(std::sync::atomic::Ordering::SeqCst), new_hits.load(std::sync::atomic::Ordering::SeqCst)), (1, 1));
+    let (_, set) = api_get_unlocked(&base, &tok, "settings/price").await;
+    assert_eq!(set["source"], "startos-mempool", "the name is what is saved: {set}");
+
+    // Newer StartOS versions name the bridge: that is this box too, asked directly and not over
+    // Tor. The price is put in the cache first, so the test looks the name up nowhere.
+    state.set_startos(Some(server::StartosBoot { mempool: Some("http://startos.internal:49720".into()), mempool_link: None }));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    state.set_cached_price(Some(("http://startos.internal:49720/".into(), 82700.0, now)));
+    let (_, p) = api_get_unlocked(&base, &tok, "price").await;
+    assert_eq!((p["usd"].as_f64(), p["over_tor"].as_bool()), (Some(82700.0), Some(false)), "{p}");
+
+    // The vault is later opened by an app without the flag: no number, and the reason.
+    state.set_startos(None);
+    let (st, p) = api_get_unlocked(&base, &tok, "price").await;
+    assert_eq!(st, 200);
+    assert!(p["usd"].is_null(), "{p}");
+    assert_eq!(p["error"], "the StartOS Mempool is not available: this app was not started with --startos-mempool");
+    let _ = chain::take_contacts();
+}
+
 /// A fake mempool price endpoint on loopback: answers `GET …/api/v1/prices` with `usd` and
 /// counts the requests it served.
 fn spawn_fake_price_server(usd: f64) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
