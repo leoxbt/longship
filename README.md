@@ -68,7 +68,7 @@ Browser connections run locally through the checked-in `bhwi-wasm` module in a C
 
 ## run it with Docker
 
-You need [Docker](https://docs.docker.com/get-started/get-docker/) and one file. longship starts with a Tor of its own, and the page opens only on your computer. Part of release 0.2.0: before that release, the download finds nothing.
+You need [Docker](https://docs.docker.com/get-started/get-docker/) and one file. longship starts with a Tor of its own, and the page opens only on your computer.
 
 ```sh
 mkdir longship

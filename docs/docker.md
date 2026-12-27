@@ -6,8 +6,6 @@ You need no node box and no build tools. Docker starts two programs for you: lon
 
 **Before you use real bitcoin:** read [privacy model and honest limits](privacy.md), and practise once with test coins (a **Signet** vault). longship is under active development.
 
-> The Docker version comes with release 0.2.0. If the [releases page](https://github.com/leoxbt/longship/releases) does not list a `compose.yaml` yet, the download in step 2 finds nothing.
-
 **On this page:** [start](#start) · [the private link](#get-a-new-link) · [your own node](#connect-your-own-node) · [Linux](#linux-let-longship-reach-your-node) · [no node](#no-node-use-a-public-server-over-tor) · [sleep and restarts](#while-a-plan-sends) · [Automatic continue](#turn-on-automatic-continue) · [backup](#back-up-a-vault) · [restore](#restore-a-backup) · [update](#update) · [stop](#stop-and-start-again) · [what deletes your vaults](#which-commands-delete-your-vaults) · [port](#change-the-port) · [SSH tunnel](#use-it-from-another-computer) · [problems](#when-something-goes-wrong) · [what was tested](#what-was-tested)
 
 ## start
@@ -411,8 +409,9 @@ Docker may add advice of its own below an error, such as a `docker ai` command. 
 
 ## what was tested
 
-Every command on this page was run on one Mac (Apple chip, Docker 29.10.2, Compose 5.8.1) before the release. The images were built on that Mac, because the released ones did not exist yet. So the download itself, and starting from the released file, were not tested.
+Every command on this page was run on one Mac (Apple chip, Docker 29.10.2, Compose 5.8.1) before the release, with images built on that Mac. After the release, the file was downloaded as in step 2 and started once on the same Mac.
 
-- **Linux:** tried with Docker Engine 29.10.2 running inside Docker on the same Mac, not on a separate Linux computer. That covers the `docker0` advice, `chmod a+r`, the restart of the computer and the SSH tunnel. No firewall, no Intel or AMD processor.
-- **Nodes and Mempool:** found and reached with small stand-ins, not with a real Electrum server or a real Mempool.
-- **Not tested:** the second port in the SSH tunnel, for a Mempool, Docker versions older than 29, Windows, Safari, a hardware wallet in the Docker version, a computer that really sleeps, a real reboot of a Mac, and the buttons in Docker Desktop that delete data (what they do is from Docker's own documentation).
+- **Linux:** the released images passed their automatic checks on Linux, on Intel/AMD and on ARM processors. The `docker0` advice, `chmod a+r`, the restart of the computer and the SSH tunnel were tried with Docker Engine 29.10.2 running inside Docker on the Mac, not on a separate Linux computer. No firewall.
+- **Hardware wallet:** one Trezor Safe 7, on Signet. It signed one send of three coins, which confirmed.
+- **Nodes and Mempool:** that send used a real Electrum server (electrs) on the same Mac. Mempool was found and reached with a small stand-in only, not a real one.
+- **Not tested:** any other hardware wallet in the Docker version, the second port in the SSH tunnel, for a Mempool, Docker versions older than 29, Windows, Safari, a computer that really sleeps, a real reboot of a Mac, and the buttons in Docker Desktop that delete data (what they do is from Docker's own documentation).
