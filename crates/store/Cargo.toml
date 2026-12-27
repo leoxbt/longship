@@ -18,6 +18,10 @@ serde_json.workspace = true
 # D56: per-tx amounts are derived from the PSBT blob (witness_utxo / non_witness_utxo)
 # both at build time and by the v12 backfill, so the parser lives here.
 bitcoin.workspace = true
+# D181: the backup file.
+zip.workspace = true
+# D187: a backup that was packed again.
+flate2.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

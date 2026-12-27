@@ -12,3 +12,7 @@ scripts/
 *.psbt
 *.log
 .claude/
+.github/
+.scratch/
+docker/
+start9/

@@ -12,6 +12,13 @@ use crate::error::{ApiError, ApiResult};
 /// The network the tool is operating on (from config).
 pub use wallet::Network;
 
+/// The read server without `--electrum` and without one saved: a developer's own electrs. Never in
+/// the Docker version ([`AppState::electrum_url`]).
+pub const DEFAULT_ELECTRUM_URL: &str = "tcp://127.0.0.1:60401";
+
+/// What a read, a scan or a send answers in a vault that has no server yet.
+const NO_SERVER_CHOSEN: &str = "No server chosen yet. Choose the server to read from under Connection, then try again.";
+
 /// Chain/electrum settings as persisted in the vault (the source of truth at runtime).
 ///
 /// Lives in the encrypted `settings` table because the node URL can identify the user's own
@@ -192,6 +199,12 @@ pub struct AppState {
     /// value — not the `scheduler_live` flag — is what `/setup/status` reports, so a
     /// dead/stuck loop becomes visible instead of silently claiming liveness.
     last_beat: Mutex<Option<u64>>,
+    /// When the heartbeat's beat that is running now began (unix secs); `None` between beats.
+    /// The process's own, for liveness; the trail counts the beat for its vault session.
+    beat_running_since: Mutex<Option<u64>>,
+    /// What this vault session's scans of the source wallet have read that cannot change
+    /// (D176). Replaced by an empty one when a vault is installed or closed.
+    scan_memory: Mutex<Arc<chain::ScanMemory>>,
     /// Consecutive beats whose network phases failed on the chain backend (Electrum
     /// unreachable, Tor down): `(since_unix, failed_beats)`. Cleared by the first beat whose
     /// network phases ran clean. The catch-up event reads it to say WHY a window lapsed —
@@ -238,6 +251,10 @@ pub struct AppState {
     /// D127: how far ahead of the real clock the Change pace card's clock runs (0 outside
     /// tests; see [`AppState::move_pace_card_clock_ahead`]).
     pace_card_clock_ahead: std::sync::atomic::AtomicU64,
+    /// How long a source scan waits for one answer from the read server, in seconds:
+    /// [`chain::REQUEST_TIMEOUT_SECS`], shortened only by a test
+    /// ([`AppState::set_scan_request_timeout_secs`]).
+    scan_request_timeout_secs: std::sync::atomic::AtomicU64,
     /// D127: a seeded generator for the Change pace card's draws, set only by a test (see
     /// [`AppState::seed_pace_card_generator`]); `None` = the OS generator.
     pace_card_seeded: Mutex<Option<rand::rngs::StdRng>>,
@@ -273,10 +290,13 @@ pub struct AppState {
     /// The page's connection test in flight, or the last one that finished (first-box-run
     /// 05). Cleared when the vault is locked or switched.
     pub(crate) connection_test: Arc<crate::connection_test::Progress>,
-    /// The source scans in flight, oldest first (first-box-run 04): each `POST
-    /// /wallets/old/sync` adds one and removes it when it answers. A count per scan and
-    /// nothing else: no address, script or index is kept here.
-    scans: Mutex<Vec<RunningScan>>,
+    /// The source scans in flight and how the last one ended (first-box-run 04,
+    /// vault-and-scan-follow-ups 02): see [`Self::join_or_begin_scan`]. A count per scan
+    /// and the outcome's words, nothing else: no address, script or index is kept here.
+    scans: Mutex<SourceScans>,
+    /// The order of writes to each vault's source coin list (D155): every scan's result
+    /// is written through it and nowhere else.
+    pub(crate) coin_list: crate::source_coins::CoinList,
     /// Servers contacted by the directory check or a discovery (`host:port`), so the
     /// audit trail's contact table can name their role: neither reads nor sends.
     pub(crate) directory_contacts: Mutex<std::collections::BTreeSet<String>>,
@@ -317,6 +337,8 @@ pub struct AppState {
     keep_sending_after_restart: AtomicBool,
     /// `--startos` and what the wrapper named with it; `None` off StartOS. Set once at boot.
     startos: Mutex<Option<StartosBoot>>,
+    /// `--docker`: this process runs as the Docker version. Set once at boot.
+    docker: AtomicBool,
     /// D122: since when (unix) the server a send would go to has been found catching up
     /// (its tip far behind the clock) — the audit trail gets one line when it starts and
     /// one when it ends, never one per held beat.
@@ -346,22 +368,99 @@ pub struct BackgroundNote {
     pub at: u64,
 }
 
+/// What a source scan answers: the sync route's answer, or its refusal as status and words.
+/// Every request that waited for the scan gets a copy.
+pub type ScanAnswer = Result<crate::routes::SyncResp, (axum::http::StatusCode, String)>;
+
+/// The source scans in flight, oldest first, and the outcome kept for the open vault.
+#[derive(Default)]
+struct SourceScans {
+    running: Vec<RunningScan>,
+    /// Scans begun so far in this process: each scan's number, so a later one is known.
+    begun: u64,
+    last: Option<KeptScan>,
+}
+
 /// One source scan in flight: whose it is, when it began, how far it is.
 struct RunningScan {
     vault_uuid: String,
+    /// The vault session it began in ([`AppState::generation`]).
+    generation: u64,
+    /// The active source wallet rows it scans.
+    source: Vec<i64>,
+    number: u64,
     started_at: u64,
     checked: Arc<std::sync::atomic::AtomicUsize>,
+    second_try: Arc<AtomicBool>,
+    answer: tokio::sync::watch::Receiver<Option<ScanAnswer>>,
+    /// Requests that found it running and wait for its answer.
+    waiting: usize,
 }
 
-/// A source scan's place among the scans in flight, held by the request that runs it and
-/// by the scan. The scan counts through [`Self::counter`]; dropping the ticket ends the
-/// scan's progress, however the request ends.
+/// How the last source scan of a vault session ended.
+struct KeptScan {
+    vault_uuid: String,
+    generation: u64,
+    number: u64,
+    outcome: ScanOutcome,
+}
+
+/// How a source scan ended, as the progress route gives it once no scan runs. Kept in
+/// memory for the open vault's session only; never written to disk.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ScanOutcome {
+    pub ok: bool,
+    pub ended_at: u64,
+    /// The coins the scan found, when it succeeded.
+    pub utxos: Option<usize>,
+    /// When it failed: the words the request that started it got.
+    pub error: Option<String>,
+}
+
+/// A request's place at a source scan: it runs the scan, or one runs already.
+pub enum ScanSeat {
+    Runs(ScanTicket),
+    Waits(ScanWait),
+}
+
+/// The wait for a running source scan's answer.
+pub struct ScanWait(tokio::sync::watch::Receiver<Option<ScanAnswer>>);
+
+impl ScanWait {
+    /// The scan's answer, once it has ended. The same for every request that waits.
+    pub async fn answer(mut self) -> ScanAnswer {
+        match self.0.wait_for(|a| a.is_some()).await {
+            Ok(a) => a.clone().expect("checked by wait_for"),
+            // Cannot happen: a ticket answers before it goes. Fail closed all the same.
+            Err(_) => Err(scan_stopped()),
+        }
+    }
+}
+
+fn scan_stopped() -> (axum::http::StatusCode, String) {
+    (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "the source scan stopped before it could answer — nothing more is known about it; scan again".to_string())
+}
+
+/// A running source scan's place among the scans in flight, held by the scan itself (not
+/// by a request: a request the browser dropped leaves the scan running). The scan counts
+/// through [`Self::counter`] and ends with [`Self::finish`]; a ticket dropped without it
+/// ends the scan as failed, so nothing waits for ever.
 pub struct ScanTicket {
     state: Arc<AppState>,
+    number: u64,
     checked: Arc<std::sync::atomic::AtomicUsize>,
+    second_try: Arc<AtomicBool>,
+    answer: tokio::sync::watch::Sender<Option<ScanAnswer>>,
 }
 
 impl ScanTicket {
+    /// Say whether the scan is on the second try of a descriptor whose first try got no
+    /// answer or lost its connection (paste-key-account 06).
+    pub fn set_second_try(&self, running: bool) {
+        self.second_try.store(running, Ordering::Relaxed);
+    }
+
     /// The scan's own count of addresses asked about; the scan adds to it.
     pub fn counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         self.checked.clone()
@@ -371,13 +470,41 @@ impl ScanTicket {
     pub fn checked(&self) -> usize {
         self.checked.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    /// The wait for this scan's answer, for the request that started it.
+    pub fn wait(&self) -> ScanWait {
+        ScanWait(self.answer.subscribe())
+    }
+
+    /// End the scan with its answer. In one step: the scan is no longer in flight, its
+    /// outcome is the kept one, and every waiting request is answered. The outcome is not
+    /// kept when the vault session the scan began in is over (the vault was closed since),
+    /// or when a later scan of the vault runs or has ended (this one scanned a source that
+    /// was replaced meanwhile).
+    pub fn finish(&self, answer: ScanAnswer) {
+        // A poisoned list is still a list: the entry must go either way.
+        let mut scans = self.state.scans.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = scans.running.iter().position(|s| s.number == self.number) else { return };
+        let run = scans.running.remove(at);
+        let later_scan = scans.running.iter().any(|s| s.vault_uuid == run.vault_uuid && s.number > run.number)
+            || scans.last.as_ref().is_some_and(|k| k.vault_uuid == run.vault_uuid && k.number > run.number);
+        if run.generation == self.state.generation() && !later_scan {
+            let outcome = ScanOutcome {
+                ok: answer.is_ok(),
+                ended_at: unix_now(),
+                utxos: answer.as_ref().ok().map(|r| r.utxos),
+                error: answer.as_ref().err().map(|(_, words)| words.clone()),
+            };
+            scans.last = Some(KeptScan { vault_uuid: run.vault_uuid, generation: run.generation, number: run.number, outcome });
+        }
+        self.answer.send_replace(Some(answer));
+    }
 }
 
 impl Drop for ScanTicket {
     fn drop(&mut self) {
-        // A poisoned list is still a list: the entry must go either way.
-        let mut scans = self.state.scans.lock().unwrap_or_else(|e| e.into_inner());
-        scans.retain(|s| !Arc::ptr_eq(&s.checked, &self.checked));
+        // Nothing to do after `finish`; without it (the scan's task died) it failed.
+        self.finish(Err(scan_stopped()));
     }
 }
 
@@ -388,6 +515,11 @@ pub struct ScanProgress {
     /// Addresses asked about so far, across every active source descriptor.
     pub checked: usize,
     pub started_at: Option<u64>,
+    /// The scan is trying a descriptor once more, on a new connection, after its first try
+    /// got no answer or lost its connection.
+    pub second_try: bool,
+    /// While none runs: how the last scan of this vault session ended, if one has.
+    pub last: Option<ScanOutcome>,
 }
 
 /// A server discovery (D99) as the status surface reports it.
@@ -546,6 +678,8 @@ impl AppState {
             paused: AtomicBool::new(false),
             scheduler_live: AtomicBool::new(false),
             last_beat: Mutex::new(None),
+            beat_running_since: Mutex::new(None),
+            scan_memory: Default::default(),
             backend_outage: Mutex::new(None),
             scheduler_interval: Mutex::new(None),
             rotation: Mutex::new(None),
@@ -557,6 +691,7 @@ impl AppState {
             relay_floor_skips: Mutex::new(std::collections::HashMap::new()),
             pace_cards: Mutex::new(crate::pace_card::PaceCards::new()),
             pace_card_clock_ahead: std::sync::atomic::AtomicU64::new(0),
+            scan_request_timeout_secs: std::sync::atomic::AtomicU64::new(chain::REQUEST_TIMEOUT_SECS),
             pace_card_seeded: Mutex::new(None),
             price_cache: Mutex::new(None),
             broadcast_pass_active: AtomicBool::new(false),
@@ -565,7 +700,8 @@ impl AppState {
             failed_opens: std::sync::atomic::AtomicU64::new(0),
             discovery: Mutex::new(DiscoveryState::default()),
             connection_test: Arc::default(),
-            scans: Mutex::new(Vec::new()),
+            scans: Mutex::default(),
+            coin_list: Default::default(),
             directory_contacts: Mutex::new(std::collections::BTreeSet::new()),
             pool_memory_dirty: AtomicBool::new(false),
             build_batch: Mutex::new(None),
@@ -576,6 +712,7 @@ impl AppState {
             vault_key: Mutex::new(None),
             keep_sending_after_restart: AtomicBool::new(false),
             startos: Mutex::new(None),
+            docker: AtomicBool::new(false),
             send_server_catching_up: Mutex::new(None),
             address_check_unavailable: Mutex::new(None),
             address_used_stops: std::sync::atomic::AtomicUsize::new(0),
@@ -634,6 +771,8 @@ impl AppState {
             paused: AtomicBool::new(false),
             scheduler_live: AtomicBool::new(false),
             last_beat: Mutex::new(None),
+            beat_running_since: Mutex::new(None),
+            scan_memory: Default::default(),
             backend_outage: Mutex::new(None),
             scheduler_interval: Mutex::new(None),
             rotation: Mutex::new(None),
@@ -645,6 +784,7 @@ impl AppState {
             relay_floor_skips: Mutex::new(std::collections::HashMap::new()),
             pace_cards: Mutex::new(crate::pace_card::PaceCards::new()),
             pace_card_clock_ahead: std::sync::atomic::AtomicU64::new(0),
+            scan_request_timeout_secs: std::sync::atomic::AtomicU64::new(chain::REQUEST_TIMEOUT_SECS),
             pace_card_seeded: Mutex::new(None),
             price_cache: Mutex::new(None),
             broadcast_pass_active: AtomicBool::new(false),
@@ -653,7 +793,8 @@ impl AppState {
             failed_opens: std::sync::atomic::AtomicU64::new(0),
             discovery: Mutex::new(DiscoveryState::default()),
             connection_test: Arc::default(),
-            scans: Mutex::new(Vec::new()),
+            scans: Mutex::default(),
+            coin_list: Default::default(),
             directory_contacts: Mutex::new(std::collections::BTreeSet::new()),
             pool_memory_dirty: AtomicBool::new(false),
             build_batch: Mutex::new(None),
@@ -664,6 +805,7 @@ impl AppState {
             vault_key: Mutex::new(None),
             keep_sending_after_restart: AtomicBool::new(false),
             startos: Mutex::new(None),
+            docker: AtomicBool::new(false),
             send_server_catching_up: Mutex::new(None),
             address_check_unavailable: Mutex::new(None),
             address_used_stops: std::sync::atomic::AtomicUsize::new(0),
@@ -685,6 +827,10 @@ impl AppState {
         self.lifecycle.fetch_add(1, Ordering::SeqCst);
         // A connection test's progress (server addresses, results) ends with the session.
         self.connection_test.clear();
+        // So does how the last source scan ended (its words can name the read server). A
+        // scan still running keeps its place and, ending later, leaves no outcome.
+        // Lock order: store → scans.
+        self.scans.lock().unwrap_or_else(|e| e.into_inner()).last = None;
         // D121: a finished Prepare batch's record (coin names, reasons) belongs to the
         // session that just ended. A running one keeps its slot — only one batch may run —
         // and drops its record itself when it ends. Lock order: store → build_batch.
@@ -906,6 +1052,19 @@ impl AppState {
         self.pace_card_clock_ahead.fetch_add(secs, Ordering::SeqCst);
     }
 
+    /// How long a source scan waits for one answer from the read server, in seconds.
+    pub(crate) fn scan_request_timeout_secs(&self) -> u64 {
+        self.scan_request_timeout_secs.load(Ordering::SeqCst)
+    }
+
+    /// For tests: make this state's source scans give up on an unanswered request after
+    /// `secs` instead of [`chain::REQUEST_TIMEOUT_SECS`], so a test of a server that never
+    /// answers does not wait minutes. Nothing else reads it.
+    #[doc(hidden)]
+    pub fn set_scan_request_timeout_secs(&self, secs: u64) {
+        self.scan_request_timeout_secs.store(secs, Ordering::SeqCst);
+    }
+
     /// D127: run `f` with the generator the Change pace card's ids and draws come from: the
     /// OS generator, or the seeded one a test set.
     pub(crate) fn with_pace_card_generator<T>(&self, f: impl FnOnce(&mut dyn rand::RngCore) -> T) -> T {
@@ -1066,7 +1225,9 @@ impl AppState {
     /// proxy from `--tor-socks5` / auto-detect, the node's control config) — whatever the
     /// read backend is; a local node stays local for reads, and a send never falls back to
     /// it. Without a pool: exactly `[chain_backend()]`, so nothing changes for old setups.
+    /// Refused while no read server is chosen, pool or not: a send is watched and confirmed there.
     pub fn broadcast_backends(&self) -> ApiResult<Vec<ChainBackend>> {
+        self.chosen_server()?;
         let cs = self.chain_settings();
         if cs.broadcast_pool.is_empty() {
             return Ok(vec![self.chain_backend()?]);
@@ -1207,11 +1368,31 @@ impl AppState {
         }
     }
 
-    /// The electrum URL in effect right now (persisted override, else the boot default).
-    pub fn electrum_url(&self) -> String {
+    /// The read server in effect right now: the vault's own, else the boot one, else the
+    /// developer default. `None` = no server is chosen yet, which only the Docker version knows
+    /// (there the default would be an address inside the container). Every backend is built from
+    /// this answer, so without a server nothing can be dialled.
+    pub fn electrum_url(&self) -> Option<String> {
         self.chain_settings()
             .electrum_url
-            .unwrap_or_else(|| "tcp://127.0.0.1:60401".to_string())
+            .or_else(|| (!self.is_docker()).then(|| DEFAULT_ELECTRUM_URL.to_string()))
+    }
+
+    /// [`Self::electrum_url`], or the refusal every read and send gives without one.
+    fn chosen_server(&self) -> ApiResult<String> {
+        self.electrum_url().ok_or_else(|| ApiError::conflict(NO_SERVER_CHOSEN))
+    }
+
+    /// How a server would be reached before one is chosen, for the chain status: its transport,
+    /// and the Tor route a proof can test. It names no server and is never dialled for Electrum.
+    pub fn route_without_server(&self) -> ChainBackend {
+        if self.use_tor() && !matches!(self.network(), Network::Regtest) {
+            ChainBackend::tor_default("")
+                .with_socks5(self.tor_socks5())
+                .with_control(self.tor_control_config(&self.chain_settings()))
+        } else {
+            ChainBackend::direct_non_mainnet("")
+        }
     }
 
     /// The box's own node at the boot address, when this vault reads from another port of the
@@ -1239,7 +1420,7 @@ impl AppState {
             chain::own_node_addr(url.strip_prefix("tcp://").or_else(|| url.strip_prefix("ssl://"))?.trim_end_matches('/'))
         };
         let boot_url = boot.electrum_url.as_deref()?;
-        let (offered, saved) = (addr(boot_url)?, addr(&self.electrum_url())?);
+        let (offered, saved) = (addr(boot_url)?, addr(&self.electrum_url()?)?);
         (offered.ip() == saved.ip() && offered.port() != saved.port())
             .then(|| OfferedNode { electrum_url: boot_url.to_string(), electrum_local: true })
     }
@@ -1268,13 +1449,13 @@ impl AppState {
     ///   (mainnet: requires the stored ack; enforced again here so a stale/partial write can't
     ///   bypass it).
     pub fn chain_backend(&self) -> ApiResult<ChainBackend> {
-        let url = self.electrum_url();
+        let url = self.chosen_server()?;
         if matches!(self.network(), Network::Regtest) {
             return Ok(ChainBackend::regtest(url));
         }
         let cs = self.chain_settings();
         if !self.use_tor() && cs.electrum_local {
-            return ChainBackend::local(url).map_err(|e| ApiError::conflict(e.to_string()));
+            return ChainBackend::local(url, self.place()).map_err(|e| ApiError::conflict(e.to_string()));
         }
         if self.use_tor() {
             let control = self.tor_control_config(&cs);
@@ -1311,7 +1492,7 @@ impl AppState {
                 let p = e.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("db") {
                     if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        if is_safe_vault_name(stem) {
+                        if store::is_safe_vault_name(stem) {
                             out.push(stem.to_string());
                         } else {
                             tracing::warn!(name = %stem, "skipping vault file with unsafe name");
@@ -1327,7 +1508,7 @@ impl AppState {
     /// Resolve a vault NAME to its path inside the vault directory. Rejects anything that
     /// isn't a plain safe name (blocks path traversal like `../` or absolute paths).
     pub fn resolve_vault(&self, name: &str) -> ApiResult<std::path::PathBuf> {
-        if !is_safe_vault_name(name) {
+        if !store::is_safe_vault_name(name) {
             return Err(ApiError::bad_request(
                 "vault name may only contain letters, numbers, spaces, and - _ . (max 64 chars), \
                  and may not start with a dot or contain a path separator",
@@ -1355,26 +1536,72 @@ impl AppState {
         Ok(StoreGuard { guard })
     }
 
-    /// Register a source scan of the vault `vault_uuid` as in flight, from now.
-    pub fn begin_scan(self: &Arc<Self>, vault_uuid: &str) -> ScanTicket {
-        let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    /// One source scan at a time per vault (vault-and-scan-follow-ups 02). When a scan of
+    /// the vault `vault_uuid` over the same active source rows `source` runs, the caller
+    /// is seated at it and gets its answer; otherwise a scan is registered as in flight
+    /// from now and the caller runs it. Finding and registering are one step, so two
+    /// requests at the same moment cannot both start one. A scan that began before the
+    /// vault was closed and opened again is joined too: it still writes into that vault.
+    ///
+    /// Call it under the store guard the vault and the source rows were read with: the
+    /// session the scan is registered in is then the one they belong to. A scan of other
+    /// source rows (the source was replaced while it ran) is not joined: it can only be
+    /// refused when it ends.
+    pub fn join_or_begin_scan(self: &Arc<Self>, vault_uuid: &str, source: &[i64]) -> ScanSeat {
+        let generation = self.generation();
         let mut scans = self.scans.lock().unwrap_or_else(|e| e.into_inner());
-        scans.push(RunningScan { vault_uuid: vault_uuid.to_string(), started_at: unix_now(), checked: checked.clone() });
-        ScanTicket { state: self.clone(), checked }
+        if let Some(run) = scans.running.iter_mut().rev()
+            .find(|s| s.vault_uuid == vault_uuid && s.source == source)
+        {
+            run.waiting += 1;
+            return ScanSeat::Waits(ScanWait(run.answer.clone()));
+        }
+        scans.begun += 1;
+        let number = scans.begun;
+        let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_try = Arc::new(AtomicBool::new(false));
+        let (answer, waiters) = tokio::sync::watch::channel(None);
+        scans.running.push(RunningScan {
+            vault_uuid: vault_uuid.to_string(),
+            generation,
+            source: source.to_vec(),
+            number,
+            started_at: unix_now(),
+            checked: checked.clone(),
+            second_try: second_try.clone(),
+            answer: waiters,
+            waiting: 0,
+        });
+        ScanSeat::Runs(ScanTicket { state: self.clone(), number, checked, second_try, answer })
     }
 
     /// The progress of the vault's source scan: the one started last when several run;
-    /// the idle answer when none does. A scan of another vault is never reported.
+    /// when none does, the idle answer with how the last one of this vault session ended.
+    /// A scan or an outcome of another vault is never reported, nor is an outcome of this
+    /// vault from before it was last closed.
     pub fn scan_progress(&self, vault_uuid: &str) -> ScanProgress {
+        let generation = self.generation();
         let scans = self.scans.lock().unwrap_or_else(|e| e.into_inner());
-        match scans.iter().rev().find(|s| s.vault_uuid == vault_uuid) {
+        match scans.running.iter().rev().find(|s| s.vault_uuid == vault_uuid) {
             Some(s) => ScanProgress {
                 running: true,
                 checked: s.checked.load(std::sync::atomic::Ordering::Relaxed),
                 started_at: Some(s.started_at),
+                second_try: s.second_try.load(Ordering::Relaxed),
+                last: None,
             },
-            None => ScanProgress::default(),
+            None => ScanProgress {
+                last: scans.last.as_ref()
+                    .filter(|k| k.vault_uuid == vault_uuid && k.generation == generation)
+                    .map(|k| k.outcome.clone()),
+                ..ScanProgress::default()
+            },
         }
+    }
+
+    /// For tests: how many requests wait for a source scan another request started.
+    pub fn scan_requests_waiting(&self) -> usize {
+        self.scans.lock().unwrap_or_else(|e| e.into_inner()).running.iter().map(|s| s.waiting).sum()
     }
 
     /// Whether a vault is currently open.
@@ -1469,6 +1696,17 @@ impl AppState {
         }
     }
 
+    /// The open vault session's scan memory. Take it under the store guard the source
+    /// wallet's rows are read with, so both belong to one vault; a scan that outlives the
+    /// session writes into the memory it took, which is gone with it.
+    pub(crate) fn scan_memory(&self) -> Arc<chain::ScanMemory> {
+        self.scan_memory.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn forget_scans(&self) {
+        *self.scan_memory.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+
     /// `(since_unix, failed_beats)` while the chain backend has been unreachable across
     /// consecutive beats; `None` once a beat reached it.
     pub fn backend_outage(&self) -> Option<(u64, u32)> {
@@ -1487,6 +1725,19 @@ impl AppState {
         self.scheduler_interval.lock().ok().and_then(|g| *g).map(|d| d.as_secs())
     }
 
+    /// The scheduler loop starts a beat, or its beat ended (however it ended).
+    pub(crate) fn set_beat_running(&self, running: bool) {
+        if let Ok(mut g) = self.beat_running_since.lock() {
+            *g = running.then(unix_now);
+        }
+    }
+
+    /// How long the beat that is running now has been running, in seconds. `None` between beats.
+    pub fn scheduler_beat_running_secs(&self) -> Option<u64> {
+        let since = *self.beat_running_since.lock().ok()?;
+        Some(unix_now().saturating_sub(since?))
+    }
+
     /// How stale the last heartbeat is, in seconds. `None` when no beat ever fired.
     pub fn scheduler_last_beat_age(&self) -> Option<u64> {
         let last = *self.last_beat.lock().ok()?;
@@ -1501,12 +1752,18 @@ impl AppState {
     /// (2.5 intervals — the gap the loop may legitimately be sleeping, plus a whole beat's
     /// worth of Tor I/O). A loop that died (or was never started) reports false even though
     /// the first-beat flag may be set — this is the honest signal `/setup/status` surfaces.
+    ///
+    /// D176: a beat that is running now is the scheduler at work, however slowly the node
+    /// answers it, up to [`crate::scheduler::BEAT_STUCK_SECS`]; past that it counts as stuck.
     pub fn scheduler_fresh(&self) -> bool {
         if !self.is_scheduler_live() {
             return false;
         }
         let interval = self.scheduler_interval.lock().ok().and_then(|g| *g);
         let Some(interval) = interval else { return true };
+        if self.scheduler_beat_running_secs().is_some_and(|secs| secs <= crate::scheduler::BEAT_STUCK_SECS) {
+            return true;
+        }
         let margin = (crate::scheduler::max_beat_gap(interval) + interval).as_secs().max(2);
         match self.scheduler_last_beat_age() {
             None => false, // flag set but no beat timestamp yet — the first beat records it
@@ -1700,6 +1957,7 @@ impl AppState {
             // vault's in-memory flag (the N4 leak, in either direction).
             self.adopt_persisted_pause(&store);
             *guard = Some(store);
+            self.forget_scans();
             // D122: a freshly installed vault is shown, never screen-locked — except the one
             // the boot path opened by itself with its saved key (D123): locked from the
             // first instant, in this same hold.
@@ -1780,7 +2038,12 @@ impl AppState {
     /// every beat, and doing it here too covers vaults that never see another beat.
     fn prune_confirmed_inputs(&self) {
         let Ok(store) = self.store_guard() else { return };
-        crate::scheduler::prune_confirmed_inputs(&store);
+        if crate::scheduler::prune_confirmed_inputs(&store) > 0 {
+            // A scan from before the vault was closed can still be reading (D155).
+            if let Ok(vault_uuid) = store.vault_uuid() {
+                self.coin_list.changed_outside_a_scan(&vault_uuid);
+            }
+        }
     }
 
     /// Crash recovery, run every time a store becomes live (vault open/create AND the `--db`
@@ -1868,6 +2131,7 @@ impl AppState {
                 );
             }
             *guard = None;
+            self.forget_scans();
             if let Ok(mut k) = self.vault_key.lock() {
                 *k = None;
             }
@@ -1967,9 +2231,12 @@ impl AppState {
 
     /// The source a price fetch contacts for the saved `source`: itself, except the StartOS
     /// Mempool, which is saved by name and becomes the `--startos-mempool` address here (an
-    /// error when the app was started without one).
+    /// error when the app was started without one). Refused where that address cannot be the
+    /// user's own computer ([`chain::price::PriceSource::check_place`]).
     pub fn price_fetch_source(&self, source: &chain::price::PriceSource) -> Result<chain::price::PriceSource, String> {
-        source.resolve(self.startos_mempool().as_deref())
+        let resolved = source.resolve(self.startos_mempool().as_deref())?;
+        resolved.check_place(self.place())?;
+        Ok(resolved)
     }
 
     /// Boot only (`--startos`, `--startos-mempool`, `--startos-mempool-link`).
@@ -1977,6 +2244,21 @@ impl AppState {
         if let Ok(mut s) = self.startos.lock() {
             *s = startos;
         }
+    }
+
+    /// Whether this is the Docker version (`--docker`).
+    pub fn is_docker(&self) -> bool {
+        self.docker.load(Ordering::SeqCst)
+    }
+
+    /// Where longship runs, for the rules on own-node addresses.
+    pub fn place(&self) -> chain::Place {
+        if self.is_docker() { chain::Place::DockerVersion } else { chain::Place::Elsewhere }
+    }
+
+    /// Boot only (`--docker`).
+    pub fn set_docker(&self, on: bool) {
+        self.docker.store(on, Ordering::SeqCst);
     }
 
     /// D123: make the saved key beside the open vault match what its plan needs. While the
@@ -2172,28 +2454,6 @@ pub fn parse_network(name: &str) -> Option<Network> {
     }
 }
 
-/// The single charset/shape gate for vault names (used by BOTH `resolve_vault` and
-/// `list_vaults`): letters, numbers, spaces, `- _ .`, max 64 chars, no leading dot, no
-/// separators, no dot-only names. Also keeps HTML/JS metacharacters (`<>"'` `` ` ``) out of
-/// any name the UI renders.
-fn is_safe_vault_name(name: &str) -> bool {
-    let charset_ok = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '));
-    // Belt-and-braces: forbid path separators, dot-only names (`.`, `..`), and any name
-    // containing a path component boundary. The resolved file must live directly in the
-    // vault dir.
-    let traversal = name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.starts_with('.');
-    charset_ok && !traversal
-}
-
 fn no_vault_error() -> ApiError {
     ApiError::conflict("no vault open — open or create a vault first")
 }
@@ -2239,6 +2499,30 @@ mod tests {
         assert!(other.lock_screen());
         assert!(other.unlock_screen());
         assert!(other.is_unlocked() && !other.is_screen_locked());
+    }
+
+    /// D176: a beat that waits for a slow node is the scheduler at work, not a scheduler that
+    /// is off; one that runs past the limit is stuck. Between beats nothing changed.
+    #[test]
+    fn a_slow_beat_is_a_live_scheduler_and_a_stuck_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(store::Store::open(&dir.path().join("a.db"), "pw").unwrap(),
+            Network::Regtest, "tok".into(), ChainSettings::default());
+        state.set_scheduler_interval(std::time::Duration::from_secs(60));
+        state.set_beat_running(true);
+        assert!(!state.scheduler_fresh(), "a loop that was never started");
+        state.set_beat_running(false);
+        state.set_scheduler_live();
+        *state.last_beat.lock().unwrap() = Some(unix_now() - 600);
+        assert!(!state.scheduler_fresh(), "ten minutes with no beat and none running");
+        *state.beat_running_since.lock().unwrap() = Some(unix_now() - 540);
+        assert!(state.scheduler_fresh());
+        assert!(state.scheduler_beat_running_secs().unwrap() >= 540);
+        *state.beat_running_since.lock().unwrap() = Some(unix_now() - crate::scheduler::BEAT_STUCK_SECS - 60);
+        assert!(!state.scheduler_fresh());
+        state.set_beat_running(false);
+        state.record_beat();
+        assert!(state.scheduler_fresh() && state.scheduler_beat_running_secs().is_none());
     }
 
     /// D116: an open that loses the generation race is refused WITHOUT wiping the trail the
@@ -2962,18 +3246,18 @@ mod tests {
             store.set_setting(setting_keys::CLEARNET_ACK, "true").unwrap();
         }
         s.load_chain_settings();
-        assert_eq!(s.electrum_url(), "tcp://vault-a-node:50001");
+        assert_eq!(s.electrum_url().as_deref(), Some("tcp://vault-a-node:50001"));
         assert!(s.chain_settings().clearnet_ack, "vault A's ack is live");
 
         // Lock: live settings return to the boot defaults, not vault A's.
         s.lock();
-        assert_eq!(s.electrum_url(), boot_url, "URL reset to boot default");
+        assert_eq!(s.electrum_url().as_deref(), Some(boot_url), "URL reset to boot default");
         assert!(!s.chain_settings().clearnet_ack, "ack does not survive the lock");
         assert_eq!(s.chain_settings().tor_enabled, Some(true));
 
         // Vault B (no persisted settings): starts from the boot defaults, not vault A's.
         s.unlock(&dir.path().join("b.db"), "pw").unwrap();
-        assert_eq!(s.electrum_url(), boot_url, "vault B sees boot defaults");
+        assert_eq!(s.electrum_url().as_deref(), Some(boot_url), "vault B sees boot defaults");
         assert!(!s.chain_settings().clearnet_ack, "vault B never inherits vault A's ack");
 
         // A vault for ANOTHER network: its node setting is live while it is open, and the
@@ -2988,9 +3272,9 @@ mod tests {
             store.set_setting(setting_keys::ELECTRUM_URL, "tcp://vault-c-node:50001").unwrap();
         }
         s.load_chain_settings();
-        assert_eq!(s.electrum_url(), "tcp://vault-c-node:50001");
+        assert_eq!(s.electrum_url().as_deref(), Some("tcp://vault-c-node:50001"));
         s.lock();
-        assert_eq!(s.electrum_url(), boot_url, "lock resets to boot default");
+        assert_eq!(s.electrum_url().as_deref(), Some(boot_url), "lock resets to boot default");
         assert_eq!(s.network(), Network::Testnet, "and to the boot network");
     }
 

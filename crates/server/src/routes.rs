@@ -20,6 +20,8 @@ use crate::state::AppState;
 pub struct Health {
     pub status: &'static str,
     pub network: String,
+    /// `--docker`: a page whose token no longer works then names the command for a new link.
+    pub docker: bool,
 }
 
 #[derive(Deserialize)]
@@ -90,10 +92,24 @@ pub struct ImportResp {
     /// verify what was imported. Empty for the pasted-xpub path.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub captured: Vec<CapturedDescriptor>,
-    /// Set when source and destination share a master fingerprint (same seed, different
-    /// account) — allowed, but it does NOT escape a compromised seed, so the UI must warn.
+    /// The pasted key's own account (pasted-xpub path only), read from the key, never from
+    /// the request: the page shows it back instead of asking for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<u32>,
+    /// The derivation path of that account (pasted-xpub path only). With `script_type: "all"`
+    /// it is the first type's path; each stored row keeps its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Set when source and destination share a master fingerprint (another account of one
+    /// seed, or a shared cosigner's seed) — allowed, but it does NOT escape a compromised
+    /// seed, so the UI must warn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// Set when the imported DESTINATION is Taproot (key exposure, decision 19): accepted,
+    /// with what Taproot shows. Apart from `warning` because the page asks with these words
+    /// before it imports and does not say them twice; another caller reads them here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taproot_warning: Option<&'static str>,
     /// Decision #14: per script type, what the server-side whole-wallet account discovery
     /// found and where it stopped (server-USB `discover_accounts` only; the browser path
     /// composes the same line from its own rounds).
@@ -188,8 +204,11 @@ pub struct UtxoJson {
     /// unknown (query failed or never ran) — the UI degrades to the live-coin count.
     pub address_history_count: Option<i64>,
     /// How many currently-live synced UTXOs sit on this same address (this one included).
-    /// > 1 means the planner will emit separate txs that stay linkable by the shared address.
+    /// The coins of one address that a plan moves leave together in one send (ADR 0001).
     pub coins_on_address: i64,
+    /// Key exposure: `true` = Key visible, `false` = Key hidden, `None` = Not known (no scan
+    /// has checked this coin; the next one does).
+    pub key_visible: Option<bool>,
     /// Decision #14: the source wallet ROW this coin belongs to — its id (what
     /// `plan/generate`'s `source_wallet_ids` scopes on), script type and account index.
     pub wallet_id: i64,
@@ -205,7 +224,8 @@ pub struct PlanReq {
     #[allow(dead_code)]
     pub fee_budget_sats: Option<u64>,
     /// Optional: plan over ONLY these source-wallet outpoints. When absent, all unspent UTXOs
-    /// are planned. Privacy note: hand-picking inputs can re-link clusters — the UI shows a
+    /// are planned. A selection that splits an address is planned as given: no coin is added,
+    /// and the plan's notes name the ones left on it (key-exposure decision 12). Privacy note: hand-picking inputs can re-link clusters — the UI shows a
     /// warning when a selection is active.
     pub selected_outpoints: Option<Vec<String>>,
     /// Optional manual fee-rate range (sat/vB); overrides the live market estimate center.
@@ -216,7 +236,7 @@ pub struct PlanReq {
     /// single account, completed before the next account's plan. A superseded or
     /// destination id is a 400. Combines with `selected_outpoints` (intersection).
     pub source_wallet_ids: Option<Vec<i64>>,
-    /// Decision #13: move every coin WHOLE — one output per coin to one fresh address
+    /// Decision #13: move coins WHOLE — one output per transaction to one fresh address
     /// (minus its fee), no amount splitting. Default false (the 1–4 output split).
     #[serde(default)]
     pub whole_coins: bool,
@@ -224,6 +244,10 @@ pub struct PlanReq {
     /// twice it moves whole. Absent = `FeeContext::DEFAULT_MIN_OUTPUT_SATS` (0.0005 BTC);
     /// 546 (the dust limit) to 10 000 000 (0.1 BTC).
     pub min_output_sats: Option<u64>,
+    /// "Send key-visible coins first" (key-exposure decisions 13 and 14): the sends that hold a
+    /// Key visible or Not known coin leave before the rest. Default false: one full shuffle.
+    #[serde(default)]
+    pub key_visible_first: bool,
 }
 
 /// D109: the smallest output a request asked for, or the default; outside 546 sats–0.1 BTC
@@ -243,13 +267,18 @@ fn resolve_min_output(asked: Option<u64>) -> ApiResult<u64> {
 /// stayed behind.
 #[derive(Serialize)]
 pub struct SkippedCoinsResp {
-    /// Every skipped coin, whatever the reason.
+    /// Every coin the planner skipped, for either reason below. `not_selected` is apart: those
+    /// coins were never asked for.
     pub count: usize,
     pub sats: u64,
     /// D65: too small to keep 80% of themselves at this fee rate.
     pub uneconomical: SkippedReasonResp,
     /// D68: zero confirmations — set aside, plannable once mined.
     pub unconfirmed: SkippedReasonResp,
+    /// Coins outside the request that sit on an address this plan spends from. Absent when
+    /// there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_selected: Option<SkippedReasonResp>,
 }
 
 /// One reason's share of the skipped coins.
@@ -258,30 +287,57 @@ pub struct SkippedReasonResp {
     pub count: usize,
     pub sats: u64,
     pub outpoints: Vec<String>,
+    /// Those that sit on an address this plan spends from.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub on_planned_address: Vec<String>,
 }
 
 impl From<store::SkippedCoins> for SkippedCoinsResp {
     fn from(skipped: store::SkippedCoins) -> Self {
-        let reason = |g: store::SkippedGroup| SkippedReasonResp { count: g.outpoints.len(), sats: g.sats, outpoints: g.outpoints };
+        let reason = |g: store::SkippedGroup| SkippedReasonResp {
+            count: g.outpoints.len(), sats: g.sats, outpoints: g.outpoints, on_planned_address: g.on_planned_address,
+        };
         let (uneconomical, unconfirmed) = (reason(skipped.uneconomical), reason(skipped.unconfirmed));
         SkippedCoinsResp {
             count: uneconomical.count + unconfirmed.count,
             sats: uneconomical.sats + unconfirmed.sats,
             uneconomical,
             unconfirmed,
+            not_selected: Some(reason(skipped.not_selected)).filter(|g| g.count > 0),
         }
     }
 }
 
-/// The planner's skipped coins, by reason.
-fn skipped_by_reason(skipped: &planner::SkippedCoins) -> store::SkippedCoins {
+/// The coins a plan leaves behind, by reason, and which of them sit on an address it spends
+/// from. `utxos` are the coins the planner was given, `others` the unspent ones it was not.
+fn coins_left_behind(
+    plan: &planner::MigrationPlan,
+    skipped: &planner::SkippedCoins,
+    utxos: &[planner::InputUtxo],
+    others: &[planner::InputUtxo],
+) -> store::SkippedCoins {
+    let address_of: std::collections::HashMap<&str, &str> = utxos.iter().chain(others)
+        .filter_map(|u| Some((u.outpoint.as_str(), u.address.as_deref()?))).collect();
+    let spent_from: std::collections::HashSet<&str> = plan.txs.iter().flat_map(|t| &t.inputs)
+        .filter_map(|o| address_of.get(o.as_str()).copied()).collect();
+    let on_planned = |o: &str| address_of.get(o).is_some_and(|a| spent_from.contains(a));
     let group = |r: planner::SkipReason| {
         let s = skipped.with_reason(r);
-        store::SkippedGroup { sats: s.sats(), outpoints: s.outpoints() }
+        store::SkippedGroup {
+            sats: s.sats(),
+            on_planned_address: s.outpoints().into_iter().filter(|o| on_planned(o)).collect(),
+            outpoints: s.outpoints(),
+        }
     };
+    let not_selected: Vec<&planner::InputUtxo> = others.iter().filter(|u| on_planned(&u.outpoint)).collect();
     store::SkippedCoins {
         uneconomical: group(planner::SkipReason::Uneconomical),
         unconfirmed: group(planner::SkipReason::Unconfirmed),
+        not_selected: store::SkippedGroup {
+            sats: not_selected.iter().map(|u| u.amount_sats).sum(),
+            outpoints: not_selected.iter().map(|u| u.outpoint.clone()).collect(),
+            on_planned_address: Vec::new(),
+        },
     }
 }
 
@@ -382,11 +438,14 @@ pub struct PlanResp {
     /// the plan and on every later `GET /plan`.
     #[serde(flatten)]
     pub notes: PlanNotesResp,
-    /// Decision #13: `"split"` (the 1–4 output default) or `"whole"` (one output per coin).
+    /// Decision #13: `"split"` (the 1–4 output default) or `"whole"` (one output per
+    /// transaction).
     pub output_shape: String,
     /// D109: the plan's smallest output in sats; `None` for a plan made before it existed
     /// (no floor beyond the dust limit).
     pub min_output_sats: Option<u64>,
+    /// The plan was made with "Send key-visible coins first".
+    pub key_visible_first: bool,
 }
 
 #[derive(Serialize)]
@@ -507,17 +566,20 @@ pub struct EngineStatus {
     pub scheduler_live: bool,
     /// Seconds since the last completed beat; null when none ever ran.
     pub scheduler_last_beat_age_secs: Option<u64>,
+    /// How long the beat that is running now has been running; null between beats (D176).
+    pub scheduler_beat_running_secs: Option<u64>,
     /// The plan's status (`approved` / `completed` / …), empty when no plan.
     pub plan_status: String,
 }
 
 // ---------- health ----------
 
-/// GET /health — unauthenticated liveness + network.
+/// GET /health — unauthenticated liveness, network, and whether this is the Docker version.
 pub async fn health(State(state): State<Arc<AppState>>) -> Json<Health> {
     Json(Health {
         status: "ok",
         network: format!("{:?}", state.network()),
+        docker: state.is_docker(),
     })
 }
 
@@ -600,10 +662,13 @@ pub async fn import_wallet(
 
     Ok(Json(ImportResp {
         wallet_id: outcome.first_id,
+        taproot_warning: taproot_destination_warning(&role, &types),
         role,
         descriptors: set.entries.len(),
         replaced: outcome.replaced,
         captured: Vec::new(),
+        account: Some(account),
+        path: Some(types[0].derivation_path_for_account(network, account)),
         warning,
         discovery: None,
         multisig: None,
@@ -624,7 +689,7 @@ fn describe_entries(entries: &[ImportEntry<'_>], network: wallet::Network) -> St
 /// both roles would "migrate" a wallet to itself — every fee burned, every output linked, no
 /// key rotation. Hard 400. A shared master fingerprint with a DIFFERENT xpub is a same-seed
 /// different-account setup: allowed (the regtest/e2e fixtures rely on it), but returned as a
-/// warning + logged, because it does not escape a compromised seed.
+/// warning + logged: it gets coins off visible keys and does not escape a compromised seed.
 fn check_cross_role_identity(
     store: &store::Store,
     role: &str,
@@ -699,20 +764,39 @@ fn check_cross_role_identity(
             )));
         }
     }
-    let existing_fps: std::collections::HashSet<String> =
-        existing.iter().flat_map(|d| origin_fingerprints(d)).collect();
-    if shared_key || fingerprints.iter().any(|fp| existing_fps.contains(&fp.to_ascii_lowercase())) {
+    let shares_seed_with = |d: &String| {
+        let theirs = origin_fingerprints(d);
+        fingerprints.iter().any(|fp| theirs.contains(&fp.to_ascii_lowercase()))
+    };
+    if shared_key || existing.iter().any(shares_seed_with) {
         // Said as a saved-with-a-caveat, not as a refusal: on the mainnet canary the old
         // wording ("… this does NOT escape a compromised seed") read as the import having
         // been rejected (D97).
         // An identical key (a cosigner on both sides, or a single-sig key that is a cosigner
         // of the other side's multisig) is said as such — "a different account" would be
         // wrong for it (review 2026-11-01).
+        // Two single-sig accounts of one seed (key exposure, decision 20) are said as what
+        // they are: a way off visible keys, not a way out of a compromised seed. A Taproot
+        // destination shows its keys on arrival, so nothing is said to get off them (D162).
+        let another_account = !incoming_multisig
+            && existing.iter().any(|d| !is_multisig_descriptor(d) && shares_seed_with(d));
+        let to_taproot = if role == "new" {
+            descriptors.iter().any(|d| d.starts_with("tr("))
+        } else {
+            existing.iter().any(|d| d.starts_with("tr("))
+        };
         let warning = if shared_key {
             "Saved — but note: this wallet and the other one share an IDENTICAL cosigner key, \
              so the SAME seed signs for both. Moving coins this way does not escape that seed \
              if it is compromised — only the other cosigners protect the new wallet. Fine for \
              a test, or when you keep a cosigner on purpose."
+        } else if another_account && to_taproot {
+            "Saved. This wallet is another account of the same seed. It does not help if the \
+             seed itself was seen or stolen: use a new seed for that."
+        } else if another_account {
+            "Saved. This wallet is another account of the same seed. It gets your coins off \
+             visible keys. It does not help if the seed itself was seen or stolen: use a new \
+             seed for that."
         } else {
             "Saved — but note: this wallet comes from the SAME seed as the other one \
              (same master fingerprint, a different account). Moving coins between \
@@ -778,6 +862,16 @@ struct ImportOutcome {
     /// specific-mode import of account 1 after a whole-wallet import: `wpkh·0`, `tr·0`.
     /// Their coins leave the scanned/planned set silently unless someone says so.
     dropped: Vec<String>,
+}
+
+/// What a Taproot destination does to the new coins' keys (key exposure, decision 19). The
+/// page asks with this sentence before it imports: [`crate::ui::index`] writes it in.
+pub(crate) const TAPROOT_DESTINATION_WARNING: &str =
+    "Taproot shows the public key as soon as coins arrive. Native SegWit keeps it hidden until you spend.";
+
+/// [`TAPROOT_DESTINATION_WARNING`] for an import that makes a Taproot destination.
+fn taproot_destination_warning(role: &str, types: &[ScriptType]) -> Option<&'static str> {
+    (role == "new" && types.contains(&ScriptType::Tr)).then_some(TAPROOT_DESTINATION_WARNING)
 }
 
 /// `wpkh·0` — the (type, account) label the import warnings and events use.
@@ -1439,7 +1533,10 @@ fn finish_device_import(
         descriptors: set.entries.len(),
         replaced: outcome.replaced,
         captured,
+        account: None,
+        path: None,
         warning,
+        taproot_warning: taproot_destination_warning(role, &types),
         discovery,
         multisig: None,
     }))
@@ -1794,7 +1891,7 @@ pub async fn sign_tx_trezor(
     // Fix B: the device-serialized tx must match the planned PSBT exactly (inputs, outputs,
     // locktime). A faulty/compromised device returning a different tx is rejected here —
     // never recorded, never broadcast — and logged like the browser path's rejection.
-    if let Err(e) = wallet::verify_signed_blob(&psbt, &signed.raw_hex) {
+    if let Err(e) = check_signed_result(&psbt, &signed.raw_hex) {
         if let Ok(store) = state.store_guard() {
             log_event(&store, "tx.sign_verification_failed", &format!("id={id} {e}"));
         }
@@ -1823,6 +1920,17 @@ pub async fn sign_tx_trezor(
     Ok(Json(serde_json::json!({ "id": id, "txid": signed.txid, "raw_hex": signed.raw_hex, "state": "signed" })))
 }
 
+/// Every signed single-sig result, before it is recorded: it is the transaction that was
+/// built, signed with SIGHASH_ALL ([`wallet::verify_signed_blob`]). For a send with several
+/// coins every signature is proven too ([`wallet::prove_signed_tx`]): one bad signature
+/// among them would hold all the coins until the send window and only then fail. A one-coin
+/// send leaves that to the network, as before. (A multisig result is proven by the merge.)
+fn check_signed_result(unsigned_psbt_b64: &str, signed_tx_hex: &str) -> wallet::Result<()> {
+    wallet::verify_signed_blob(unsigned_psbt_b64, signed_tx_hex)?;
+    let several = trezor::parse_psbt_base64(unsigned_psbt_b64).map_or(true, |p| p.inputs.len() > 1);
+    if several { wallet::prove_signed_tx(unsigned_psbt_b64, signed_tx_hex) } else { Ok(()) }
+}
+
 /// GET /wallets/old/utxos — list the old wallet's UTXOs, with plan-claim status.
 /// Shows ALL on-chain UTXOs (spent_in_plan just marks whether the active plan claimed them);
 /// the UI displays the status so the user sees what's available vs. already planned.
@@ -1834,7 +1942,7 @@ pub async fn list_old_utxos(State(state): State<Arc<AppState>>) -> ApiResult<Jso
         "SELECT u.outpoint, u.amount_sats, u.address, u.confirmations, u.spent_in_plan,
                 u.is_change, u.confirmed_height, u.confirmed_at_ts, u.address_history_count,
                 (SELECT COUNT(*) FROM utxos u2 WHERE u2.address = u.address) AS coins_on_address,
-                u.wallet_id, u.script_type, w.account
+                u.wallet_id, u.script_type, w.account, u.key_visible
          FROM utxos u JOIN wallets w ON w.id = u.wallet_id AND w.active = 1
          ORDER BY u.amount_sats DESC",
     )?;
@@ -1856,6 +1964,7 @@ pub async fn list_old_utxos(State(state): State<Arc<AppState>>) -> ApiResult<Jso
                 wallet_id: r.get(10)?,
                 script_type: r.get(11)?,
                 account: r.get(12)?,
+                key_visible: r.get(13)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1990,6 +2099,7 @@ pub async fn generate_plan(
     let dial = Dial::new(req.dial)?;
     let shape = if req.whole_coins { planner::OutputShape::Whole } else { planner::OutputShape::Split };
     let min_output = resolve_min_output(req.min_output_sats)?;
+    let order = planner::SendOrder::from_switch(req.key_visible_first);
 
     // Manual fee range: both ends bounded — an unbounded `hi` let a fat-fingered
     // 100000 sat/vB range burn the whole balance as fees (the midpoint is what's used).
@@ -2006,7 +2116,7 @@ pub async fn generate_plan(
     }
 
     // Phase 1 (short lock): gather UTXOs + the destination wallet and its handout cursor.
-    let (utxos, (new_wallet_id, new_desc), high_water, vault_uuid, scope_line) = {
+    let (utxos, others, (new_wallet_id, new_desc), high_water, vault_uuid, scope_line) = {
         let store = state.store_guard()?;
 
         // A latest plan with ANY non-confirmed tx is still active: the scheduler drives only
@@ -2021,14 +2131,13 @@ pub async fn generate_plan(
         let scope = resolve_source_scope(&store, req.source_wallet_ids.as_deref())?;
         let scope_ids: Option<Vec<i64>> = scope.as_ref().map(|s| s.iter().map(|(id, ..)| *id).collect());
         let scope_line = describe_scope(&store, scope.as_deref())?;
-        let mut utxos = load_planner_utxos(&store, scope_ids.as_deref())?;
+        let (utxos, others) = select_coins(load_planner_utxos(&store, scope_ids.as_deref())?, req.selected_outpoints.as_deref());
         if let Some(sel) = &req.selected_outpoints {
-            let sel: std::collections::HashSet<&str> = sel.iter().map(String::as_str).collect();
-            utxos.retain(|u| sel.contains(u.outpoint.as_str()));
             if utxos.is_empty() {
                 return Err(ApiError::bad_request("selection matched no unspent UTXOs"));
             }
-            log_event(&store, "plan.selection", &format!("selected={}", sel.len()));
+            let asked: std::collections::HashSet<&String> = sel.iter().collect();
+            log_event(&store, "plan.selection", &format!("selected={}", asked.len()));
         }
         if utxos.is_empty() {
             return Err(ApiError::bad_request(match &scope_line {
@@ -2044,12 +2153,12 @@ pub async fn generate_plan(
             "SELECT COALESCE(MAX(derivation_index), -1) FROM addresses WHERE wallet_id = ?1",
             [dest.0], |r| r.get(0),
         ).unwrap_or(-1); // empty table on old vaults = start at 0
-        (utxos, dest, high_water, store.vault_uuid()?, scope_line)
+        (utxos, others, dest, high_water, store.vault_uuid()?, scope_line)
     };
 
     // Phases 1.5 and 2 (NO store lock): the destination address pool and the fee.
     let inputs = draw_plan_inputs(&state, &new_desc, high_water, utxos.len(), req.fee_range_sat_per_vb).await?;
-    let made = make_plan(&utxos, &inputs, dial, shape, min_output, req.fee_range_sat_per_vb.is_some(), scope_line.as_deref())?;
+    let made = make_plan(&utxos, &others, &inputs, dial, shape, min_output, order, req.fee_range_sat_per_vb.is_some(), scope_line.as_deref())?;
 
     // Phase 3 (short lock): re-validate everything phase 1 read, THEN persist + claim inputs
     // (double-spend guard) + record the address handout (no-reuse cursor) via the engine —
@@ -2069,13 +2178,13 @@ pub async fn generate_plan(
         let plan_id = engine.commit_plan(&made.plan, dial, Some(new_wallet_id), &made.handed_out, Some(&made.notes))?;
         // Decision #13: the shape is a property of the plan, shown on every later visit.
         store.conn().execute(
-            "UPDATE plans SET output_shape = ?1, min_output_sats = ?3 WHERE id = ?2",
-            rusqlite::params![shape.as_str(), plan_id, min_output as i64],
+            "UPDATE plans SET output_shape = ?1, min_output_sats = ?3, key_visible_first = ?4 WHERE id = ?2",
+            rusqlite::params![shape.as_str(), plan_id, min_output as i64, order.is_key_visible_first()],
         )?;
-        log_plan_made(&store, plan_id, dial, shape, min_output, scope_line.as_deref(), &inputs, &made);
+        log_plan_made(&store, plan_id, dial, shape, min_output, order, scope_line.as_deref(), &inputs, &made);
         plan_id
     };
-    plan_resp(&state, plan_id, made, shape, min_output)
+    plan_resp(&state, plan_id, made, shape, min_output, order)
 }
 
 /// The destination a plan pays: descriptor AND wallet id from the SAME (single active)
@@ -2196,12 +2305,17 @@ struct MadePlan {
     notes: store::PlanNotes,
 }
 
+/// `others`: the unspent source coins that are not asked for, only to name the ones that stay
+/// on an address the plan spends from.
+#[allow(clippy::too_many_arguments)]
 fn make_plan(
     utxos: &[planner::InputUtxo],
+    others: &[planner::InputUtxo],
     inputs: &PlanInputs,
     dial: Dial,
     shape: planner::OutputShape,
     min_output: u64,
+    order: planner::SendOrder,
     manual_fee: bool,
     scope_line: Option<&str>,
 ) -> ApiResult<MadePlan> {
@@ -2217,7 +2331,7 @@ fn make_plan(
     // must not block the whole plan: skipped and reported (see `plan_skipping_uneconomical`).
     let mut rng = rand::rngs::OsRng;
     let planner::PlanOutcome { mut plan, addresses_consumed: consumed, skipped } =
-        plan_skipping_uneconomical(utxos, &inputs.addrs, dial, &fee, inputs.fee.band_cap, shape, min_output, fee_source, &mut rng)?;
+        plan_skipping_uneconomical(utxos, &inputs.addrs, dial, &fee, inputs.fee.band_cap, shape, min_output, order, fee_source, &mut rng)?;
     // D65 plan-level fee guard: a plan that would burn more than 10% of what it moves is
     // refused unless the user set the fee range by hand (then planned with a warning that
     // is kept with the plan and logged). Nothing has been written yet — a refusal
@@ -2243,7 +2357,7 @@ fn make_plan(
         fee_note: inputs.fee.note.clone(),
         fee_warning,
         // Two reasons, reported separately everywhere (D65 uneconomical, D68 unconfirmed).
-        skipped_coins: skipped_by_reason(&skipped),
+        skipped_coins: coins_left_behind(&plan, &skipped, utxos, others),
         address_freshness: if inputs.freshness_checked { "checked" } else { "unchecked" }.into(),
         stale_addresses_skipped: inputs.stale_skipped.iter().map(|(a, _)| a.clone()).collect(),
     };
@@ -2259,6 +2373,7 @@ fn log_plan_made(
     dial: Dial,
     shape: planner::OutputShape,
     min_output: u64,
+    order: planner::SendOrder,
     scope_line: Option<&str>,
     inputs: &PlanInputs,
     made: &MadePlan,
@@ -2266,12 +2381,12 @@ fn log_plan_made(
     let fee_source = inputs.fee.source;
     let market_sat_per_vb = inputs.fee.market_sat_per_vb;
     log_event(store, "plan.generated", &format!(
-        "plan_id={plan_id} dial={} txs={} fee_source={fee_source} fee_sat_per_vb={market_sat_per_vb} shape={} min_output_sats={min_output} scope={}",
-        dial.value(), made.plan.tx_count, shape.as_str(), scope_line.unwrap_or("all")));
+        "plan_id={plan_id} dial={} txs={} fee_source={fee_source} fee_sat_per_vb={market_sat_per_vb} shape={} min_output_sats={min_output} key_visible_first={} scope={}",
+        dial.value(), made.plan.tx_count, shape.as_str(), order.is_key_visible_first(), scope_line.unwrap_or("all")));
     if shape == planner::OutputShape::Whole {
         log_event(store, "plan.whole_coins", &format!(
             "plan_id={plan_id} — planned as WHOLE COINS by request (decision #13): one output per \
-             coin, no amount splitting; each old coin is pairable with its new one by amount"));
+             transaction, no amount splitting; old coins are pairable with new ones by amount"));
     }
     if fee_source == "fallback" {
         log_event(store, "plan.fee_fallback", &format!(
@@ -2286,7 +2401,7 @@ fn log_plan_made(
              deliberately.",
             FeeContext::MAX_AUTO_SAT_PER_VB, FeeContext::MAX_SAT_PER_VB));
     }
-    let store::SkippedCoins { uneconomical, unconfirmed } = &made.notes.skipped_coins;
+    let store::SkippedCoins { uneconomical, unconfirmed, not_selected } = &made.notes.skipped_coins;
     if !uneconomical.outpoints.is_empty() {
         log_event(store, "plan.dust_skipped", &format!(
             "excluded {} coin(s) ({} sats) uneconomical at {} sat/vB ({fee_source}) — \
@@ -2299,6 +2414,13 @@ fn log_plan_made(
             "set aside {} coin(s) ({} sats) with zero confirmations (D68) — never planned \
              until mined; they enter the next plan once a block includes them: {}",
             unconfirmed.outpoints.len(), unconfirmed.sats, unconfirmed.outpoints.join(",")));
+    }
+    let stay_on_planned: Vec<&str> = [&uneconomical.on_planned_address, &unconfirmed.on_planned_address, &not_selected.outpoints]
+        .into_iter().flatten().map(String::as_str).collect();
+    if !stay_on_planned.is_empty() {
+        log_event(store, "plan.address_split", &format!(
+            "{} coin(s) stay on an address this plan spends from: {}",
+            stay_on_planned.len(), stay_on_planned.join(",")));
     }
     if let Some(w) = &made.notes.fee_warning {
         log_event(store, "plan.fee_warning", w);
@@ -2325,6 +2447,7 @@ fn plan_resp(
     made: MadePlan,
     shape: planner::OutputShape,
     min_output: u64,
+    order: planner::SendOrder,
 ) -> ApiResult<Json<PlanResp>> {
     let status: String = {
         let store = state.store_guard()?;
@@ -2346,6 +2469,7 @@ fn plan_resp(
         notes: Some(made.notes).into(),
         output_shape: shape.as_str().into(),
         min_output_sats: Some(min_output),
+        key_visible_first: order.is_key_visible_first(),
     }))
 }
 
@@ -2441,7 +2565,7 @@ const FEE_REMEDIES: &str =
 /// plan and its side-effect-free preview (D55), so the two can never disagree on what gets
 /// planned. When NOTHING is plannable the planner's own error becomes a 400 that names the
 /// fee source and the remedies.
-// Eight explicit inputs on purpose: the real plan and its preview must call the planner
+// Nine explicit inputs on purpose: the real plan and its preview must call the planner
 // the same way, and a struct here would hide exactly which knobs the two share.
 #[allow(clippy::too_many_arguments)]
 fn plan_skipping_uneconomical<R: rand::Rng>(
@@ -2452,10 +2576,11 @@ fn plan_skipping_uneconomical<R: rand::Rng>(
     band_cap: f64,
     shape: planner::OutputShape,
     min_output_sats: u64,
+    order: planner::SendOrder,
     fee_source: &str,
     rng: &mut R,
 ) -> ApiResult<planner::PlanOutcome> {
-    planner::Planner::plan_skipping_uneconomical_shaped_min(utxos, addrs, dial, fee, band_cap, shape, min_output_sats, rng).map_err(|e| match e {
+    planner::Planner::plan_skipping_uneconomical_ordered(utxos, addrs, dial, fee, band_cap, shape, min_output_sats, order, rng).map_err(|e| match e {
         planner::Error::NothingEconomical { .. } => {
             ApiError::bad_request(format!("{e} (fee source: {fee_source}). {FEE_REMEDIES}"))
         }
@@ -2549,6 +2674,9 @@ pub struct PreviewReq {
     pub source_wallet_ids: Option<Vec<i64>>,
     /// Same semantics as `PlanReq`: the smallest output (D109); absent = the default.
     pub min_output_sats: Option<u64>,
+    /// Same semantics as `PlanReq`: key-visible coins first.
+    #[serde(default)]
+    pub key_visible_first: bool,
 }
 
 /// POST /plan/preview — the pure planner as a DRY RUN for one dial (or all ten), against
@@ -2572,6 +2700,7 @@ pub async fn plan_preview(
     let network = state.network();
     let shape = if req.whole_coins { planner::OutputShape::Whole } else { planner::OutputShape::Split };
     let min_output = resolve_min_output(req.min_output_sats)?;
+    let order = planner::SendOrder::from_switch(req.key_visible_first);
     let dials: Vec<Dial> = if req.dials.as_deref() == Some("all") {
         (Dial::MIN..=Dial::MAX).map(|d| Dial::new(d).expect("in range")).collect()
     } else {
@@ -2588,17 +2717,13 @@ pub async fn plan_preview(
         }
     }
     // Short lock: the coins and the destination descriptor. Nothing is written.
-    let (utxos, new_desc) = {
+    let (utxos, others, new_desc) = {
         let store = state.store_guard()?;
         let scope = resolve_source_scope(&store, req.source_wallet_ids.as_deref())?;
         let scope_ids: Option<Vec<i64>> = scope.as_ref().map(|s| s.iter().map(|(id, ..)| *id).collect());
-        let mut utxos = load_planner_utxos(&store, scope_ids.as_deref())?;
-        if let Some(sel) = &req.selected_outpoints {
-            let sel: std::collections::HashSet<&str> = sel.iter().map(String::as_str).collect();
-            utxos.retain(|u| sel.contains(u.outpoint.as_str()));
-            if utxos.is_empty() {
-                return Err(ApiError::bad_request("selection matched no unspent UTXOs"));
-            }
+        let (utxos, others) = select_coins(load_planner_utxos(&store, scope_ids.as_deref())?, req.selected_outpoints.as_deref());
+        if req.selected_outpoints.is_some() && utxos.is_empty() {
+            return Err(ApiError::bad_request("selection matched no unspent UTXOs"));
         }
         if utxos.is_empty() {
             return Err(ApiError::bad_request("no unspent UTXOs in the source wallet"));
@@ -2607,7 +2732,7 @@ pub async fn plan_preview(
             "SELECT descriptor FROM wallets WHERE role='new' AND active=1 ORDER BY id DESC LIMIT 1",
             [], |r| r.get(0),
         ).map_err(|_| ApiError::bad_request("import the destination wallet first"))?;
-        (utxos, new_desc)
+        (utxos, others, new_desc)
     };
     let (market, fee_source, band_cap) = match (req.fee_range_sat_per_vb, req.fee_sat_per_vb) {
         (Some((lo, hi)), _) => ((lo + hi) / 2.0, "override", hi),
@@ -2632,13 +2757,14 @@ pub async fn plan_preview(
         let total_input: u64 = utxos.iter().map(|u| u.amount_sats).sum();
         let smallest = utxos.iter().map(|u| u.amount_sats).min().unwrap_or(0);
         let largest = utxos.iter().map(|u| u.amount_sats).max().unwrap_or(0);
+        let amount_of: std::collections::HashMap<&str, u64> = utxos.iter().map(|u| (u.outpoint.as_str(), u.amount_sats)).collect();
         let mut per_dial = Vec::with_capacity(dials.len());
         for dial in dials {
             // The usual ranges' fixed seed: the same coins at the same pace always preview
             // the same (the real plan is drawn from the OS generator).
             let mut rng = planner::draw::preview_rng();
             let planner::PlanOutcome { plan, skipped, .. } =
-                plan_skipping_uneconomical(&utxos, &addrs, dial, &fee, band_cap, shape, min_output, fee_source, &mut rng)?;
+                plan_skipping_uneconomical(&utxos, &addrs, dial, &fee, band_cap, shape, min_output, order, fee_source, &mut rng)?;
             let planned_input: u64 = plan.total_input_sats;
             let mut opens: Vec<u64> = plan.txs.iter().map(|t| t.not_before).collect();
             opens.sort_unstable();
@@ -2646,10 +2772,13 @@ pub async fn plan_preview(
             let last = opens.last().copied().unwrap_or(now);
             let n = plan.txs.len();
             let spread = planner::draw::usual_range(n, dial);
+            let exposures: Vec<_> = plan.txs.iter().map(|t| t.key_exposure).collect();
             let mean_gap = if n > 1 { (last - first) / (n as u64 - 1) } else { 0 };
             let total_outputs: usize = plan.txs.iter().map(|t| t.outputs.len()).sum();
-            let (lo, hi) = utxos.iter().fold((usize::MAX, 0usize), |(lo, hi), u| {
-                let (a, b) = planner::output_count_range_min(u.amount_sats, shape, min_output);
+            // Per send: the coins of one address are one amount to lay out (ADR 0001).
+            let sends: Vec<u64> = plan.txs.iter().map(|t| t.inputs.iter().filter_map(|o| amount_of.get(o.as_str())).sum()).collect();
+            let (lo, hi) = sends.iter().fold((usize::MAX, 0usize), |(lo, hi), &sats| {
+                let (a, b) = planner::output_count_range_min(sats, shape, min_output);
                 (lo.min(a), hi.max(b))
             });
             let fee_pct = if planned_input > 0 { plan.total_fee_sats as f64 * 100.0 / planned_input as f64 } else { 0.0 };
@@ -2657,6 +2786,7 @@ pub async fn plan_preview(
                 "dial": dial.value(),
                 "tx_count": n,
                 "total_outputs": total_outputs,
+                "smallest_send_sats": sends.iter().min(),
                 "outputs_per_tx_range": [if lo == usize::MAX { 1 } else { lo }, hi],
                 "total_input_sats": planned_input,
                 "total_fee_sats": plan.total_fee_sats,
@@ -2670,13 +2800,15 @@ pub async fn plan_preview(
                 // range: typical (median) and the middle 80% of plans this size and pace.
                 "completion_typical_secs": spread.completion[1],
                 "completion_range_secs": [spread.completion[0], spread.completion[2]],
+                // When the last Key visible coin usually leaves, from Start; null without one.
+                "last_key_visible_secs": planner::draw::usual_last_key_visible(&exposures, order, dial),
                 "first_window_typical_secs": spread.first_window[1],
                 "first_window_range_secs": [spread.first_window[0], spread.first_window[2]],
                 "mean_gap_secs": mean_gap,
                 "expected_gap_secs": planner::expected_gap_secs(dial),
                 "privacy_score": plan.privacy_score,
                 "skipped_dust": skipped.with_reason(planner::SkipReason::Uneconomical).count(),
-                "skipped_coins": SkippedCoinsResp::from(skipped_by_reason(&skipped)),
+                "skipped_coins": SkippedCoinsResp::from(coins_left_behind(&plan, &skipped, &utxos, &others)),
                 "fee_over_limit": plan.fee_exceeds_plan_limit(),
             }));
         }
@@ -2695,6 +2827,7 @@ pub async fn plan_preview(
             "now_unix": now,
             "output_shape": shape.as_str(),
             "min_output_sats": min_output,
+            "key_visible_first": order.is_key_visible_first(),
             "dials": per_dial,
         }))
     })
@@ -2815,12 +2948,12 @@ fn start_gate(store: &store::Store, plan_id: i64) -> (Option<i64>, bool, i64) {
 pub async fn get_plan(State(state): State<Arc<AppState>>) -> ApiResult<Json<PlanResp>> {
     let store = state.store_guard()?;
     let row = store.conn().query_row(
-        "SELECT id, dial, privacy_score, notes, status, output_shape, min_output_sats FROM plans ORDER BY id DESC LIMIT 1",
+        "SELECT id, dial, privacy_score, notes, status, output_shape, min_output_sats, key_visible_first FROM plans ORDER BY id DESC LIMIT 1",
         [],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u8>(1)?, r.get::<_, f64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
-                r.get::<_, Option<i64>>(6)?)),
+                r.get::<_, Option<i64>>(6)?, r.get::<_, bool>(7)?)),
     ).map_err(|_| ApiError::not_found("no plan yet"));
-    let (plan_id, _dial, score, notes, status, output_shape, min_output_sats) = match row {
+    let (plan_id, _dial, score, notes, status, output_shape, min_output_sats, key_visible_first) = match row {
         Ok(v) => v,
         Err(e) => return Err(e),
     };
@@ -2841,6 +2974,7 @@ pub async fn get_plan(State(state): State<Arc<AppState>>) -> ApiResult<Json<Plan
         notes: store.plan_notes(plan_id)?.into(),
         output_shape,
         min_output_sats: min_output_sats.map(|v| v as u64),
+        key_visible_first,
     }))
 }
 
@@ -2881,12 +3015,12 @@ pub async fn plan_detail(State(state): State<Arc<AppState>>) -> ApiResult<Json<s
 fn plan_detail_value(state: &AppState, store: &store::Store) -> ApiResult<serde_json::Value> {
     let plan_id = latest_plan_id(store).ok_or_else(|| ApiError::not_found("no plan"))?;
 
-    // (id, seq, state, txid, spec, not_before, not_after)
-    type TxRow = (i64, i64, String, Option<String>, String, i64, i64);
+    // (id, seq, state, txid, spec, not_before, not_after, key_exposure)
+    type TxRow = (i64, i64, String, Option<String>, String, i64, i64, Option<String>);
     let mut stmt = store.conn().prepare(
-        "SELECT id, seq, state, txid, spec, not_before, not_after FROM planned_txs WHERE plan_id=?1 ORDER BY seq")?;
+        "SELECT id, seq, state, txid, spec, not_before, not_after, key_exposure FROM planned_txs WHERE plan_id=?1 ORDER BY seq")?;
     let rows: Vec<TxRow> = stmt
-        .query_map([plan_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+        .query_map([plan_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
         .collect::<Result<_, _>>()?;
 
     let mut txs = Vec::new();
@@ -2898,7 +3032,7 @@ fn plan_detail_value(state: &AppState, store: &store::Store) -> ApiResult<serde_
     let mut total_input = 0u64;
     let mut unknown = 0usize;
     let network = state.network();
-    for (id, seq, state, txid, spec, not_before, not_after) in rows {
+    for (id, seq, state, txid, spec, not_before, not_after, key_exposure) in rows {
         let v: serde_json::Value = serde_json::from_str(&spec).unwrap_or(serde_json::json!({}));
         // D56: amounts from the row / its PSBT — never 0 because a utxo row was pruned.
         let amounts = tx_amounts(store, network, id, &v);
@@ -2925,6 +3059,9 @@ fn plan_detail_value(state: &AppState, store: &store::Store) -> ApiResult<serde_
             "amounts_known": amounts.known(), "amounts_source": amounts.source,
             "fee_band_sat_per_vb": v["fee_band_sat_per_vb"],
             "not_before": not_before, "not_after": not_after,
+            // "visible", "hidden" or "not_known" when the plan was made; null: made before
+            // the vault kept it (v19).
+            "key_exposure": key_exposure,
         }));
     }
 
@@ -2933,17 +3070,19 @@ fn plan_detail_value(state: &AppState, store: &store::Store) -> ApiResult<serde_
     let start = if min_start == i64::MAX { now } else { min_start };
     // D55: before Start the windows are placeholders laid against the plan's creation
     // time; the UI shows them as offsets from Start, not as wall-clock dates.
-    let (created_at, started_at, plan_status, output_shape, min_output_sats): (i64, Option<i64>, String, String, Option<i64>) = store.conn().query_row(
-        "SELECT created_at, started_at, status, output_shape, min_output_sats FROM plans WHERE id = ?1", [plan_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap_or((now, None, "approved".into(), "split".into(), None));
+    let (created_at, started_at, plan_status, output_shape, min_output_sats, key_visible_first): (i64, Option<i64>, String, String, Option<i64>, bool) = store.conn().query_row(
+        "SELECT created_at, started_at, status, output_shape, min_output_sats, key_visible_first FROM plans WHERE id = ?1", [plan_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap_or((now, None, "approved".into(), "split".into(), None, false));
     Ok(serde_json::json!({
         "plan_id": plan_id,
         // D57: a completed plan is the previous migration — history, not current.
         "plan_status": plan_status,
-        // Decision #13: "split" (1–4 outputs per coin) or "whole" (one output per coin).
+        // Decision #13: "split" (1–4 outputs per transaction) or "whole" (one).
         "output_shape": output_shape,
         // D109: the plan's smallest output in sats (null: a plan made before it existed).
         "min_output_sats": min_output_sats,
+        // "Send key-visible coins first" (false also for a plan made before the switch).
+        "key_visible_first": key_visible_first,
         "is_current": plan_is_current(&plan_status),
         "tx_count": txs.len(),
         // D56: totals over the txs whose amounts are known; the flags say when that is
@@ -2968,6 +3107,8 @@ fn plan_detail_value(state: &AppState, store: &store::Store) -> ApiResult<serde_
         "pace_spread": if started_at.is_none() && plan_is_current(&plan_status) && !txs.is_empty() {
             let dial: u8 = store.conn().query_row("SELECT dial FROM plans WHERE id = ?1", [plan_id], |r| r.get(0))?;
             let spread = planner::draw::usual_range(txs.len(), Dial::new(dial)?);
+            let exposures: Vec<_> = txs.iter()
+                .map(|t| t["key_exposure"].as_str().and_then(planner::KeyExposure::from_record)).collect();
             serde_json::json!({
                 "dial": dial,
                 "tx_count": txs.len(),
@@ -2975,6 +3116,9 @@ fn plan_detail_value(state: &AppState, store: &store::Store) -> ApiResult<serde_
                 // shifts by now − created_at), the same measure as the range.
                 "from_start_secs": (max_end - created_at).max(0),
                 "completion_secs": spread.completion,
+                // The estimate's own number for these sends (null without a Key visible one).
+                "last_key_visible_secs": planner::draw::usual_last_key_visible(
+                    &exposures, planner::SendOrder::from_switch(key_visible_first), Dial::new(dial)?),
                 "first_window_secs": spread.first_window,
                 // The plan gate's redraw answer. A manual fee range is not saved with the
                 // plan: a new draw would plan at the live estimate instead, so those plans
@@ -2988,12 +3132,29 @@ fn plan_detail_value(state: &AppState, store: &store::Store) -> ApiResult<serde_
         } else {
             serde_json::Value::Null
         },
+        // ADR 0001: before Start, whether this plan (one an older version made) sends the coins
+        // of one address apart, so the page can suggest a Redraw. Never for a started plan:
+        // nothing about it can or should change.
+        "address_apart": started_at.is_none() && plan_is_current(&plan_status) && sends_an_address_apart(store, &txs)?,
         "txs": txs,
     }))
 }
 
+/// Whether the plan whose `/plan/detail` rows are `txs` sends one address's coins in more
+/// transactions than they need. A coin no longer in the coin list is not counted.
+fn sends_an_address_apart(store: &store::Store, txs: &[serde_json::Value]) -> ApiResult<bool> {
+    let coins: std::collections::HashMap<String, planner::InputUtxo> =
+        load_source_coins(store, "1 = 1")?.into_iter().map(|c| (c.outpoint.clone(), c)).collect();
+    let sends: Vec<Vec<planner::InputUtxo>> = txs.iter()
+        .map(|t| t["inputs"].as_array().into_iter().flatten()
+            .filter_map(|i| coins.get(i["outpoint"].as_str()?).cloned())
+            .collect())
+        .collect();
+    Ok(planner::sends_an_address_apart(&sends))
+}
+
 /// POST /plan/regenerate — Redraw (D125, D130): a new plan for the saved plan's coins (its
-/// inputs, not the page's selection), pace, output shape and smallest output, at the
+/// inputs, not the page's selection), pace, output shape, smallest output and order, at the
 /// current fee estimate, in place of the current plan before Start. Built from the saved
 /// plan, never from the page's form, so a reload or another tab cannot change which coins
 /// move. The engine's plan gate answers first (409, nothing changed: finished, started,
@@ -3007,20 +3168,20 @@ fn plan_detail_value(state: &AppState, store: &store::Store) -> ApiResult<serde_
 pub async fn regenerate_plan(State(state): State<Arc<AppState>>) -> ApiResult<Json<PlanResp>> {
     // Read (short lock): the plan gate and the saved plan, its coins, the destination and
     // the cursor the discard will leave.
-    let (basis, utxos, (new_wallet_id, new_desc), cursor, vault_uuid) = {
+    let (basis, utxos, others, (new_wallet_id, new_desc), cursor, vault_uuid) = {
         let store = state.store_guard()?;
         let plan_id = latest_plan_id(&store).ok_or_else(|| ApiError::not_found("no plan"))?;
         let engine = Engine::new(&store);
         let basis = engine.redraw_basis(plan_id)?;
         let wanted: std::collections::HashSet<&str> = basis.coins.iter().map(String::as_str).collect();
-        let mut utxos = load_source_coins(&store, "1 = 1")?;
-        utxos.retain(|u| wanted.contains(u.outpoint.as_str()));
+        let (utxos, others): (Vec<_>, Vec<_>) = load_source_coins(&store, "1 = 1")?.into_iter()
+            .partition(|u| wanted.contains(u.outpoint.as_str()));
         if utxos.is_empty() {
             return Err(ApiError::bad_request("selection matched no unspent UTXOs"));
         }
         let dest = active_destination(&store)?;
         let cursor = engine.address_cursor_after_discard(plan_id, dest.0)?;
-        (basis, utxos, dest, cursor, store.vault_uuid()?)
+        (basis, utxos, others, dest, cursor, store.vault_uuid()?)
     };
     let shape = basis.shape;
     let min_output = resolve_min_output(basis.min_output_sats)?;
@@ -3038,7 +3199,7 @@ pub async fn regenerate_plan(State(state): State<Arc<AppState>>) -> ApiResult<Js
     }
     let mut made_plan = None;
     let redrawn = Engine::new(&store).redraw_plan(&basis, || -> ApiResult<engine::NewPlan> {
-        let made = make_plan(&utxos, &inputs, basis.pace, shape, min_output, false, None)?;
+        let made = make_plan(&utxos, &others, &inputs, basis.pace, shape, min_output, basis.order, false, None)?;
         let new = engine::NewPlan {
             plan: made.plan.clone(),
             handout: Some(engine::Handout { wallet_id: new_wallet_id, drawn_above: cursor, addresses: made.handed_out.clone() }),
@@ -3057,9 +3218,9 @@ pub async fn regenerate_plan(State(state): State<Arc<AppState>>) -> ApiResult<Js
          pace and outputs, in one step (D130)",
         basis.plan_id, basis.pace.value(), basis.coins.len(), redrawn.plan_id));
     log_event(&store, "plan.selection", &format!("selected={}", basis.coins.len()));
-    log_plan_made(&store, redrawn.plan_id, basis.pace, shape, min_output, None, &inputs, &made);
+    log_plan_made(&store, redrawn.plan_id, basis.pace, shape, min_output, basis.order, None, &inputs, &made);
     drop(store);
-    plan_resp(&state, redrawn.plan_id, made, shape, min_output)
+    plan_resp(&state, redrawn.plan_id, made, shape, min_output, basis.order)
 }
 
 /// GET /plan/journey — everything the Timeline page shows, in one call (D104): the plan
@@ -3346,7 +3507,7 @@ pub async fn plan_labels(
 /// very generic name"): `longship-<kind>-<vault>-<network>-<UTC stamp>.<ext>` — which vault,
 /// which network and when, so two migrations' files can be told apart on disk. The vault
 /// is the open vault file's stem, kept to the characters a vault name may hold.
-fn export_filename(state: &AppState, kind: &str, ext: &str) -> String {
+pub(crate) fn export_filename(state: &AppState, kind: &str, ext: &str) -> String {
     let vault: String = state
         .vault_path()
         .and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()))
@@ -3504,6 +3665,7 @@ pub async fn engine_status(State(state): State<Arc<AppState>>) -> ApiResult<Json
         last_window_closes_at,
         scheduler_live: state.scheduler_fresh(),
         scheduler_last_beat_age_secs: state.scheduler_last_beat_age(),
+        scheduler_beat_running_secs: state.scheduler_beat_running_secs(),
         plan_status,
     }))
 }
@@ -3572,6 +3734,10 @@ pub async fn setup_status(State(state): State<Arc<AppState>>) -> ApiResult<Json<
             "start_preview": start_preview,
             // D126: the pace it runs at now, the one it was created at, when it changed.
             "pace": pace_json(&store, pid),
+            // D153: the gap limit the destination wallet's software needs to find every
+            // coin of this plan (its highest destination address index, plus one); null
+            // when the usual 20 covers it or an index is not known. The page prints it.
+            "destination_gap_limit": Engine::new(&store).destination_gap_limit(pid).ok().flatten(),
         }))
     });
     let (next_window_opens_at, last_window_closes_at) = match latest_plan_id(&store) {
@@ -3645,6 +3811,7 @@ pub async fn setup_status(State(state): State<Arc<AppState>>) -> ApiResult<Json<
         },
         "scheduler_live": state.scheduler_fresh(),
         "scheduler_last_beat_age_secs": state.scheduler_last_beat_age(),
+        "scheduler_beat_running_secs": state.scheduler_beat_running_secs(),
         "network": format!("{:?}", state.network()),
         // D55: mirrored at the top level so the chip and the wizard read one shape.
         "started_at": plan.as_ref().and_then(|p| p["started_at"].as_i64()),
@@ -4069,6 +4236,8 @@ const ATTENTION: &[(&str, &str, &str)] = &[
     ("engine.recovered_building", "note", "transactions stuck mid-build were recovered after a restart"),
     ("engine.pause_restored", "note", "the vault opened in the paused state it was locked in"),
     ("wallet.sync_failed", "note", "a wallet sync failed"),
+    ("wallet.sync_second_try", "note", "a source scan got no answer or lost its connection and was tried once more"),
+    ("wallet.scan_not_recorded", "note", "a scan ended after the coin list had changed and was not recorded"),
     ("plan.fee_fallback", "note", "no usable fee estimate — the plan used the default rate"),
     ("plan.fee_warning", "note", "the plan carries a fee warning"),
     ("plan.fee_clamped", "note", "the fee estimate was capped"),
@@ -4089,6 +4258,7 @@ const WARNINGS_WITH_THEIR_OWN_EVENT: &[&str] = &[
     "planned fee is below market",                                     // tx.fee_below_market
     "re-broadcast an evicted tx",                                      // tx.rebroadcast
     "re-broadcast attempt failed",                                     // tx.rebroadcast_failed
+    "old-wallet descriptor scan was interrupted",                      // wallet.sync_second_try
 ];
 
 /// What the report needs to know about the running app that the events do not say: where
@@ -4143,9 +4313,88 @@ impl ReportContext {
     }
 }
 
+/// Why a digest period of `span` seconds had far fewer beats than the longest gap between two
+/// beats (1.5 × `mean`) allows for, as `(level, why)`; `None` when it had enough (D176).
+/// `in_beats` is the time the beats themselves took; a digest of a version before D176 has
+/// none. When the rest of the period had room for no more than the beats that ran, the
+/// scheduler ran and its beats were slow.
+fn few_beats(mean: u64, span: u64, ran: u64, in_beats: Option<u64>, slowest: u64) -> Option<(&'static str, String)> {
+    use crate::scheduler::{human_duration, BEAT_STUCK_SECS};
+    let due_in = |secs: u64| secs / (mean * 3 / 2).max(1);
+    let least = due_in(span);
+    if mean == 0 || span < 4 * mean || ran * 2 >= least {
+        return None;
+    }
+    let period = human_duration(span);
+    Some(match in_beats {
+        Some(busy) if ran * 2 >= due_in(span.saturating_sub(busy)) => (
+            if slowest > BEAT_STUCK_SECS { "problem" } else { "note" },
+            // No duration: this text is in the diagnostic file too, where the beats' times are
+            // removed. The digest beside it has them in the full log.
+            format!("the scheduler ran slowly: {ran} beat(s) in {period}, because each beat took long. Most likely \
+                     the server balances are read from answered slowly or not at all"),
+        ),
+        Some(_) => ("problem", format!("the scheduler stood still for part of the time: {ran} beat(s) in {period} \
+            where at least {least} were due")),
+        None => ("problem", format!("few scheduler beats: {ran} in {period} where at least {least} were due. Either \
+            the server balances are read from answered slowly or the scheduler stood still; this version did not \
+            record which")),
+    })
+}
+
+/// The times the read server stopped answering connection tests, gathered over the events
+/// into one item (D176): a node that is indexing does so dozens of times in a run, and one
+/// item for each hid everything else. The events stay in the log.
+#[derive(Default)]
+struct ReadOutages {
+    count: u64,
+    /// The longest outage whose end was seen, in seconds.
+    longest: Option<i64>,
+    /// When the outage that has not ended yet began.
+    open: Option<i64>,
+    /// The event the newest outage began with: `(id, at, at_utc, detail)`.
+    newest: Option<(i64, i64, String, String)>,
+}
+
+impl ReadOutages {
+    fn began(&mut self, id: i64, at: i64, at_utc: &str, detail: &str) {
+        if self.open.is_none() {
+            self.count += 1;
+            self.open = Some(at);
+            self.newest = Some((id, at, at_utc.to_string(), detail.to_string()));
+        }
+    }
+
+    fn ended(&mut self, at: i64) {
+        if let Some(began) = self.open.take() {
+            self.longest = self.longest.max(Some(at - began));
+        }
+    }
+
+    /// The vault closed or opened: nobody was testing meanwhile, so the end is not known.
+    fn cut(&mut self) {
+        self.open = None;
+    }
+
+    fn why(&self) -> String {
+        let mut why = "the server balances are read from stopped answering".to_string();
+        let longest = self.longest.map(|secs| crate::scheduler::human_duration(secs.max(0) as u64));
+        match (self.count, longest) {
+            (0 | 1, None) => {}
+            (0 | 1, Some(took)) => why += &format!(" for {took}"),
+            (n, None) => why += &format!(" {n} times"),
+            (n, Some(took)) => why += &format!(" {n} times, the longest for {took}"),
+        }
+        if self.open.is_some() {
+            why += " and has not answered a test since";
+        }
+        why
+    }
+}
+
 /// The two things a reader wants before any detail (D93): **what needs a look** — every
 /// event of a kind in [`ATTENTION`], every send that failed one of its checks, every
-/// session that ended without a lock, every digest that shows a stalled heartbeat or a
+/// session that ended without a lock, every hour with too few beats or a
 /// contact that was not over Tor — and **every server the app connected to**, summed over
 /// the hourly digests (plus `ctx.live_contacts`, not yet in one), with how.
 ///
@@ -4179,6 +4428,7 @@ pub(crate) fn attention_report(
     let mut contacts: std::collections::BTreeMap<(String, String), (u64, u64)> = std::collections::BTreeMap::new();
     let mut session_open = false;
     let mut mean_gap: Option<u64> = None;
+    let mut outages = ReadOutages::default();
     for (id, kind, detail, at, at_utc) in &rows {
         let twice = kind == "log.warn" && WARNINGS_WITH_THEIR_OWN_EVENT.iter().any(|w| detail.contains(w));
         if let Some((_, level, why)) = ATTENTION.iter().find(|(k, _, _)| k == kind).filter(|_| !twice) {
@@ -4188,12 +4438,11 @@ pub(crate) fn attention_report(
             // The read server stopped answering a connection test (the StartOS health
             // check runs one a minute; the row is written when the outcome changes) — the
             // mainnet canary's electrs did this three times without any other trace while
-            // nothing was being watched.
-            "chain.probe" if detail.starts_with("reads=failed") => {
-                item("note", *id, *at, at_utc, kind, "the server balances are read from stopped answering".into(), detail);
-            }
-            "chain.probe" => {}
+            // nothing was being watched. All of them are one item (D176), added below.
+            "chain.probe" if detail.starts_with("reads=failed") => outages.began(*id, *at, at_utc, detail),
+            "chain.probe" => outages.ended(*at),
             "vault.opened" => {
+                outages.cut();
                 let f = event_fields(detail);
                 if session_open {
                     item("note", *id, *at, at_utc, kind,
@@ -4209,7 +4458,10 @@ pub(crate) fn attention_report(
                         format!("{n} refused attempt(s) to open a vault came before this one"), detail);
                 }
             }
-            "vault.locked" => session_open = false,
+            "vault.locked" => {
+                session_open = false;
+                outages.cut();
+            }
             "app.digest" => {
                 let f = event_fields(detail);
                 let num = |key: &str| f.get(key).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
@@ -4225,14 +4477,10 @@ pub(crate) fn attention_report(
                     item("note", *id, *at, at_utc, kind,
                         format!("{} warning(s) were counted instead of written (the hourly budget was used up)", num("log_rows_suppressed")), detail);
                 }
-                // A heartbeat that stalled: far fewer beats than the longest gap between
-                // two beats (1.5 × the mean) allows for the period.
-                if let Some(mean) = mean_gap.filter(|m| *m > 0) {
-                    let least = span / (mean * 3 / 2).max(1);
-                    if span >= 4 * mean && (beats + failed) * 2 < least {
-                        item("problem", *id, *at, at_utc, kind,
-                            format!("only {} beat(s) in {} s where at least {least} were due — the heartbeat stalled", beats + failed, span), detail);
-                    }
+                if let Some((level, why)) = mean_gap.and_then(|mean| few_beats(
+                    mean, span, beats + failed, f.get("beat_secs").and_then(|v| v.parse().ok()), num("slowest_beat_secs")))
+                {
+                    item(level, *id, *at, at_utc, kind, why, detail);
                 }
                 for (server, transport, ok, bad) in crate::trail::digest_contacts(detail) {
                     let entry = contacts.entry((server, transport)).or_insert((0, 0));
@@ -4242,6 +4490,9 @@ pub(crate) fn attention_report(
             }
             _ => {}
         }
+    }
+    if let Some((id, at, at_utc, detail)) = outages.newest.clone() {
+        item("note", id, at, &at_utc, "chain.probe", outages.why(), &detail);
     }
     for c in &ctx.live_contacts {
         let entry = contacts.entry((c.server.clone(), c.transport.to_string())).or_insert((0, 0));
@@ -4364,11 +4615,11 @@ pub async fn client_event(
 /// What an exported log can and cannot show — carried in the file itself so it is read
 /// with the right expectations wherever it ends up (never overstate privacy).
 const EXPORT_READING_GUIDE: [&str; 12] = [
-    "Start with 'attention': every event of a kind worth a look, every send that failed a check, every session that ended without a lock, every sign of a stalled heartbeat, every connection that was not over Tor. 'problem' = something went wrong or was not what the design promises; 'note' = something unusual the app handled. An empty list means the app saw nothing unusual — not that nothing unusual can have happened outside it.",
+    "Start with 'attention': every event of a kind worth a look, every send that failed a check, every session that ended without a lock, every hour with too few scheduler beats, every connection that was not over Tor. 'problem' = something went wrong or was not what the design promises; 'note' = something unusual the app handled. An empty list means the app saw nothing unusual — not that nothing unusual can have happened outside it.",
     "network_contacts: every server this app connected to while the vault was open, summed from the hourly app.digest events — reads, sends, probes, mempool checks — with the transport ('tor+own_circuit' = fresh credentials, a circuit of its own; 'tor' = Tor on a shared circuit, used by probes that carry no wallet data; 'direct' = no Tor, expected only for the server balances are read from when that is your own node). Role 'price' (D110): the BTC/USD price source, contacted only when dollar values are set to fetch — a public ticker over Tor, or your own mempool directly; it carries no wallet data.",
     "log.warn / log.error: every warning and error the app's own code raised, as the service log shows it (addresses and raw transactions are already blanked there). A warning that repeats is one row with a count and the last time it was seen.",
     "api.done / api.refused / api.failed: what the app answered to every request that changes something — method, path, status, the refusal text; never a request body. ui.error / ui.error_shown: a script error on the page, or an error message the page showed (this is where a hardware-wallet failure in the browser appears).",
-    "What this file cannot contain: what the hardware wallet displayed or what was confirmed on it; which Tor relays carried a connection; what a broadcast server did with a transaction or what it logs; anything that happened while the app was not running. app.digest shows the heartbeat was alive each hour; a missing hour is a gap in the record, not proof of calm.",
+    "What this file cannot contain: what the hardware wallet displayed or what was confirmed on it; which Tor relays carried a connection; what a broadcast server did with a transaction or what it logs; anything that happened while the app was not running. app.digest shows the scheduler ran each hour (beats = its checks, about one a minute; beat_secs = the seconds they took together; slowest_beat_secs = the longest one); a missing hour is a gap in the record, not proof of calm.",
     "server (via): the server this app connected to and handed the signed transaction to. Observed by the app.",
     "own_circuit / circuit_tag: the connection used fresh one-time SOCKS credentials, which is how Tor is asked for a circuit no other connection shares. The tag is a one-way fingerprint of those credentials: two different tags are two separate requests. The app sees that it asked; it cannot see which relays Tor then chose — that needs a Tor control port, and StartOS offers none.",
     "Two different .onion servers are always reached over two different rendezvous circuits. Tor keeps the entry side (your guard) the same on purpose.",
@@ -4711,7 +4962,7 @@ pub async fn engine_resume(State(state): State<Arc<AppState>>) -> ApiResult<Json
 
 // ---------- sync ----------
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SyncResp {
     pub utxos: usize,
     pub total_sats: u64,
@@ -4724,7 +4975,20 @@ pub struct SyncResp {
     /// How many addresses the scan asked the server about, across every active source
     /// descriptor. The count only: which addresses is never reported.
     pub checked: usize,
+    /// Set when what this scan found was NOT written, because the coin list was brought
+    /// up to date while the scan was reading (D155): the reason, in words for the user.
+    /// `utxos` and `total_sats` are then the recorded list's, not this scan's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_recorded: Option<String>,
 }
+
+/// The trail line of a scan the user started whose list was not recorded (D155).
+const USER_SCAN_NOT_RECORDED: &str =
+    "a scan the user started ended after the coin list had changed — its list was not recorded";
+
+/// How long a source scan waits after a try that was interrupted before it opens a new
+/// connection for the second one.
+const SCAN_SECOND_TRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// POST /wallets/old/sync — sync the old wallet from the chain and populate `store.utxos`.
 ///
@@ -4735,22 +4999,72 @@ pub struct SyncResp {
 ///
 /// Fails CLOSED (audit F5): if ANY descriptor scan fails the route returns 502 naming the
 /// failed script types and records NOTHING — a partial coin list returned as "success" is
-/// how a migration silently leaves funds behind. On success it upserts the found coins and
+/// how a migration silently leaves funds behind. A descriptor whose scan got no answer in
+/// time or lost its connection ([`chain::Error::ScanInterrupted`]) is tried once more
+/// first, on a new connection, after [`SCAN_SECOND_TRY_PAUSE`]: two tries, never a loop,
+/// inside this one request (paste-key-account 06). Once one descriptor has failed for good
+/// (twice, or on an error that gets no second try) the request can only fail, so the
+/// descriptors after it are still scanned once, and counted in the failure, but get no
+/// second try. On success it upserts the found coins and
 /// prunes unclaimed rows that left the live set under the same rules as the scheduler's
-/// sync ([`crate::scheduler::prune_spent_utxos`] — notes 12/30/57 unified).
+/// sync ([`crate::source_coins::CoinList::record`] — notes 12/30/57 unified).
+///
+/// One scan at a time per vault (vault-and-scan-follow-ups 02): a request that arrives
+/// while a scan of the same source runs starts none. It waits for the running one and
+/// answers what that one answers, success or the same refusal. Two scans side by side
+/// were twice the load on the read server, and when the chain moved between them the one
+/// that read first and wrote last put its older view back. The scan is not tied to the
+/// request that started it: it runs to its end, records what it found and leaves its
+/// outcome for the progress route, also when the browser has stopped waiting.
+///
+/// The beat's own scan is not one of those and can overlap this one. The write is ordered
+/// (D155): when the coin list was brought up to date while this scan read (a beat's scan was
+/// recorded, or a confirmed transaction's coins were removed), this scan's list is not
+/// written. That is no failure: the answer is 200 with the recorded list's numbers and
+/// `not_recorded` set to the reason.
 pub async fn sync_old_wallet(State(state): State<Arc<AppState>>) -> ApiResult<Json<SyncResp>> {
-    let network = state.network();
-    let (descriptors, vault_uuid): (Vec<(String, String, i64)>, String) = {
+    let wait = {
         let store = state.store_guard()?;
         let vault_uuid = store.vault_uuid()?;
         // (descriptor, script_type, wallet row id) for every ACTIVE old-wallet descriptor
         // (superseded imports are history, not scan targets — F1).
         let mut stmt = store.conn().prepare(
             "SELECT descriptor, script_type, id FROM wallets WHERE role='old' AND active=1 ORDER BY id")?;
-        let rows: Vec<(String, String, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let descriptors: Vec<(String, String, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .filter_map(|r| r.ok()).collect();
-        (rows, vault_uuid)
+        let source: Vec<i64> = descriptors.iter().map(|(_, _, id)| *id).collect();
+        // Seated under the store guard the rows were read with: the vault session the
+        // scan is registered in is the one they belong to.
+        let memory = state.scan_memory();
+        match state.join_or_begin_scan(&vault_uuid, &source) {
+            crate::state::ScanSeat::Waits(wait) => wait,
+            crate::state::ScanSeat::Runs(ticket) => {
+                let wait = ticket.wait();
+                let scan_state = state.clone();
+                tokio::spawn(async move {
+                    let ticket = Arc::new(ticket);
+                    let answer = run_source_scan(&scan_state, &ticket, descriptors, vault_uuid, memory).await;
+                    ticket.finish(answer.map_err(|e| (e.status, e.message)));
+                });
+                wait
+            }
+        }
     };
+    wait.answer().await.map(Json).map_err(|(status, words)| ApiError::new(status, words))
+}
+
+/// One source scan, from its first connection to its last write: what `POST
+/// /wallets/old/sync` answers. `descriptors` are the active source rows as read when the
+/// scan was registered, `memory` what this vault session's scans have read before (D176): a
+/// second try, or the next sync after a failed one, goes on where the last one stopped.
+async fn run_source_scan(
+    state: &Arc<AppState>,
+    ticket: &Arc<crate::state::ScanTicket>,
+    descriptors: Vec<(String, String, i64)>,
+    vault_uuid: String,
+    memory: Arc<chain::ScanMemory>,
+) -> ApiResult<SyncResp> {
+    let network = state.network();
     // The scan takes seconds with no lock held; every write below re-checks the vault
     // UUID (audit F2 / §7 note 8): coins found for one vault must never be upserted into
     // whichever vault happens to be open afterwards.
@@ -4764,49 +5078,88 @@ pub async fn sync_old_wallet(State(state): State<Arc<AppState>>) -> ApiResult<Js
     // the planner would plan and every build would fail on. Same-key re-imports change the
     // id set too (rows re-anchor to the new id), so they are refused the same way: the
     // remedy is identical and cheap — sync again.
+    // Both checks, and the order of writes (D155), are made where the result is written:
+    // `CoinList::record`.
     let active_ids: Vec<i64> = descriptors.iter().map(|(_, _, id)| *id).collect();
-    let source_changed = |store: &store::Store| -> ApiResult<bool> {
-        let mut stmt = store.conn().prepare(
-            "SELECT id FROM wallets WHERE role='old' AND active=1 ORDER BY id")?;
-        let now: Vec<i64> = stmt.query_map([], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
-        Ok(now != active_ids)
-    };
 
-    // Network phase: one connection, every descriptor; failures are COLLECTED, never
-    // hidden behind the successes.
+    // Network phase: one connection, every descriptor (a new one from a descriptor's
+    // second try on); failures are COLLECTED, never hidden behind the successes.
     let backend = state.chain_backend()?;
     let descriptor_count = descriptors.len();
     type Found = Vec<(i64, String, wallet::LocalUtxo)>; // (wallet_id, script_type, utxo)
-    type Scanned = (Found, Vec<String>, Vec<WatchWallet>);
+    type Scanned = (Found, Vec<String>, Vec<WatchWallet>, crate::source_coins::ScanReading);
     let scan_backend = backend.clone();
-    // In flight from here until this request answers AND the scan itself has ended: the
-    // scan holds the ticket too, because a request the browser dropped leaves the scan
-    // contacting the server. The last holder's drop takes it off the progress route.
-    let ticket = Arc::new(state.begin_scan(&vault_uuid));
+    // In flight since it was registered, until `finish`. The blocking scan holds the
+    // ticket too: should this task die, the scan stays on the progress route for as long
+    // as it is still contacting the server.
     let scan_checked = ticket.counter();
     let scan_ticket = ticket.clone();
-    let (found, failed, wallets): Scanned = tokio::task::spawn_blocking(move || -> ApiResult<Scanned> {
-        let _in_flight = scan_ticket;
-        let svc = chain::ChainService::new(scan_backend, network)?;
+    let request_timeout_secs = state.scan_request_timeout_secs();
+    let (scan_state, scan_vault) = (state.clone(), vault_uuid.clone());
+    let (found, failed, wallets, reading): Scanned = tokio::task::spawn_blocking(move || -> ApiResult<Scanned> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let connect = || chain::ChainService::with_request_timeout(scan_backend.clone(), network, request_timeout_secs);
+        let mut svc = connect()?;
+        // The scan's place in the order of writes (D155), taken as it begins to read.
+        let mut reading = scan_state.coin_list.begin_reading(&scan_vault, &active_ids);
         let mut found: Found = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         let mut wallets: Vec<WatchWallet> = Vec::new();
         for (desc, script_type, wallet_id) in descriptors {
             let mut w = WatchWallet::from_descriptor(&desc, network)?;
+            let before = scan_checked.load(Relaxed);
             let count = scan_checked.clone();
-            let counted = svc.full_scan_wallet_counted(&mut w, move || {
-                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut counted = svc.full_scan_wallet_remembering(&mut w, &memory, move || {
+                count.fetch_add(1, Relaxed);
             });
+            let mut tries = "";
+            // A second try only while the sync can still succeed: after any descriptor has
+            // failed for good it would add minutes of waiting to a failure already certain.
+            let can_still_succeed = failed.is_empty();
+            if let (true, Err(first @ chain::Error::ScanInterrupted(_))) = (can_still_succeed, &counted) {
+                tries = ", tried twice";
+                tracing::warn!(script_type = %script_type, error = %first, "old-wallet descriptor scan was interrupted — trying once more on a new connection");
+                if let Ok(store) = scan_state.store_guard() {
+                    if store.vault_uuid().ok().as_deref() == Some(scan_vault.as_str()) {
+                        log_event(&store, "wallet.sync_second_try",
+                            &format!("{script_type}: {first} — trying once more on a new connection"));
+                    }
+                }
+                scan_ticket.set_second_try(true);
+                std::thread::sleep(SCAN_SECOND_TRY_PAUSE);
+                // The second try asks about the same addresses again: the count stands
+                // still until it is past what the first try asked about, so it never goes
+                // down and never counts an address twice.
+                let asked = scan_checked.load(Relaxed) - before;
+                w = WatchWallet::from_descriptor(&desc, network)?;
+                // Nothing read so far is kept when this is the first descriptor: the scan
+                // begins to read again, and is as new as this second try.
+                let reads_again = wallets.is_empty();
+                counted = connect().and_then(|fresh| {
+                    svc = fresh; // the descriptors after this one use the new connection too
+                    if reads_again {
+                        reading = scan_state.coin_list.begin_reading(&scan_vault, &active_ids);
+                    }
+                    let (count, mut again) = (scan_checked.clone(), 0usize);
+                    svc.full_scan_wallet_remembering(&mut w, &memory, move || {
+                        again += 1;
+                        if again > asked {
+                            count.fetch_add(1, Relaxed);
+                        }
+                    })
+                });
+                scan_ticket.set_second_try(false);
+            }
             match counted {
                 Ok(utxos) => found.extend(utxos.into_iter().map(|u| (wallet_id, script_type.clone(), u))),
                 Err(e) => {
-                    tracing::warn!(script_type = %script_type, error = %e, "old-wallet descriptor scan failed");
-                    failed.push(format!("{script_type}: {e}"));
+                    tracing::warn!(script_type = %script_type, error = %e, "old-wallet descriptor scan failed{tries}");
+                    failed.push(format!("{script_type}: {e}{tries}"));
                 }
             }
             wallets.push(w); // the synced view: which outpoints the scan SAW being spent
         }
-        Ok((found, failed, wallets))
+        Ok((found, failed, wallets, reading))
     })
     .await
     .map_err(|e| ApiError::internal(format!("sync task: {e}")))??;
@@ -4837,28 +5190,45 @@ pub async fn sync_old_wallet(State(state): State<Arc<AppState>>) -> ApiResult<Js
     // (subject to the note-57 suspicion rule; claimed rows are never touched, note 12).
     let total: u64 = found.iter().map(|(_, _, u)| u.amount_sats).sum();
     let n = found.len();
+    let spent = crate::source_coins::spent_coins(&wallets);
     let prune = {
+        use crate::source_coins::NotRecorded;
         let store = state.store_guard()?;
-        if store.vault_uuid()? != vault_uuid {
-            return Err(vault_changed());
-        }
-        if source_changed(&store)? {
-            log_event(&store, "wallet.sync_failed",
-                "the source wallet was replaced while its scan was in flight — nothing recorded \
-                 (the scan's results belong to the superseded wallet); re-run the sync");
-            return Err(ApiError::conflict(
-                "the source wallet changed during the scan — nothing was recorded, because the \
-                 results belong to the wallet that was just replaced; re-run the sync"));
-        }
         // §7 note 21: each row hangs off the wallet row whose descriptor actually FOUND
-        // the coin (same helper as the scheduler's sync) — not the first old row.
-        crate::scheduler::upsert_utxos(&store, &found);
-        let live: std::collections::HashSet<String> = found.iter().map(|(_, _, u)| u.outpoint.clone()).collect();
-        let spender_seen = |op: &str| wallets.iter().any(|w| !w.spending_txs_of(op).is_empty());
-        let prune = crate::scheduler::prune_spent_utxos(&store, &live, &spender_seen);
-        log_event(&store, "wallet.synced", &format!(
-            "utxos={n} total_sats={total} pruned={} suspicious={}", prune.deleted, prune.suspicious));
-        prune
+        // the coin (the same write as the scheduler's scan) — not the first old row.
+        match state.coin_list.record(&store, &reading, &found, Some(&spent)) {
+            Ok(prune) => {
+                let prune = prune.unwrap_or_default();
+                log_event(&store, "wallet.synced", &format!(
+                    "utxos={n} total_sats={total} pruned={} suspicious={}", prune.deleted, prune.suspicious));
+                prune
+            }
+            Err(NotRecorded::VaultChanged) => return Err(vault_changed()),
+            Err(NotRecorded::SourceChanged) => {
+                log_event(&store, "wallet.sync_failed",
+                    "the source wallet was replaced while its scan was in flight — nothing recorded \
+                     (the scan's results belong to the superseded wallet); re-run the sync");
+                return Err(ApiError::conflict(
+                    "the source wallet changed during the scan — nothing was recorded, because the \
+                     results belong to the wallet that was just replaced; re-run the sync"));
+            }
+            Err(why @ NotRecorded::ListChanged) => {
+                // Not a failed scan: the list changed while this scan read, and neither is
+                // known to be the newer. The answer gives the recorded list's numbers, says
+                // so, and says what to do.
+                log_event(&store, "wallet.scan_not_recorded", USER_SCAN_NOT_RECORDED);
+                let (utxos, total_sats): (usize, u64) = store.conn().query_row(
+                    "SELECT count(*), COALESCE(sum(u.amount_sats), 0)
+                     FROM utxos u JOIN wallets w ON w.id = u.wallet_id AND w.active = 1",
+                    [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                return Ok(SyncResp {
+                    utxos, total_sats, pruned: 0, suspicious: false,
+                    checked: ticket.checked(),
+                    not_recorded: Some(why.to_string()),
+                });
+            }
+            Err(NotRecorded::Unreadable(e)) => return Err(ApiError::internal(e)),
+        }
     }; // store lock dropped before the history network phase
 
     // History phase (address-usage indicator): full on-chain history via electrum
@@ -4901,19 +5271,22 @@ pub async fn sync_old_wallet(State(state): State<Arc<AppState>>) -> ApiResult<Js
             }
         }
     }
-    Ok(Json(SyncResp {
+    Ok(SyncResp {
         utxos: n,
         total_sats: total,
         pruned: prune.deleted,
         suspicious: prune.suspicious,
         checked: ticket.checked(),
-    }))
+        not_recorded: None,
+    })
 }
 
 /// GET /wallets/old/sync/progress — how far the open vault's source scan is: whether one
-/// runs, how many addresses it has asked about, when it began. No network I/O: the page
-/// polls this while `POST /wallets/old/sync` is in flight. The count only; which addresses
-/// were asked about is never reported.
+/// runs, how many addresses it has asked about, when it began; and when none runs, how the
+/// last one of this vault session ended (`last`: ok with the coin count, or failed with the
+/// words its request got), so a page that only watched a scan can say what happened. No
+/// network I/O: the page polls this while `POST /wallets/old/sync` is in flight. The count
+/// only; which addresses were asked about is never reported.
 pub async fn sync_old_wallet_progress(State(state): State<Arc<AppState>>) -> ApiResult<Json<crate::state::ScanProgress>> {
     let vault_uuid = state.store_guard()?.vault_uuid()?;
     Ok(Json(state.scan_progress(&vault_uuid)))
@@ -5042,8 +5415,17 @@ fn build_claim(state: &AppState, id: i64, scope: Option<&BatchScope>) -> ApiResu
             input_total += amt as u64;
         }
         let output_total: u64 = recipients.iter().map(|(_, a)| a).sum();
-        // Spend with the descriptor that OWNS the first input coin (legacy → pkh, etc.).
+        // Spend with the descriptor that OWNS the coins (legacy → pkh, etc.). A send's coins
+        // share one address (ADR 0001), so one source wallet owns them all; anything else is
+        // not a send this tool makes.
         let descriptor = descriptor_for_outpoint(&store, &inputs[0])?;
+        for op in &inputs[1..] {
+            if descriptor_for_outpoint(&store, op)? != descriptor {
+                return Err(ApiError::conflict(
+                    "the coins of this transaction belong to different source wallets — nothing was \
+                     built. Reset the plan and plan again"));
+            }
+        }
         Ok(BuildClaim {
             id,
             spec: BuildSpec { inputs, recipients, fee_sats: input_total.saturating_sub(output_total) },
@@ -5080,11 +5462,67 @@ fn scan_source(backend: chain::ChainBackend, network: wallet::Network, descripto
 /// a later build reads (no transaction is inserted; BDK only marks an unused change index,
 /// and a plan's spend has no change output), so a batch builds every transaction of one
 /// descriptor from one scan (D121).
-fn build_psbt_on(wallet: &mut WatchWallet, id: i64, spec: &BuildSpec) -> ApiResult<String> {
+fn build_psbt_on(wallet: &mut WatchWallet, id: i64, spec: &BuildSpec) -> Result<String, BuildFail> {
     // The source outpoints are `trace`-only: the persistent journal must not carry them
     // (audit note 42 / post-remediation M7).
     tracing::trace!(tx_id = id, needed = ?spec.inputs, "build_tx: input outpoints");
-    Ok(wallet.build_spend_psbt(&spec.inputs, &spec.recipients, spec.fee_sats)?)
+    wallet.build_spend_psbt(&spec.inputs, &spec.recipients, spec.fee_sats).map_err(|e| {
+        let library = e.to_string();
+        match e {
+            wallet::Error::InputSpent { outpoint, spent_by, .. } => BuildFail::CoinSpent { outpoint, spent_by, library },
+            other => BuildFail::Other(other.into()),
+        }
+    })
+}
+
+/// Why phases 1 and 2 of a build gave no PSBT.
+enum BuildFail {
+    /// A coin the plan claims is spent (D157): the scan this build ran, moments before,
+    /// holds a transaction spending it. Carried as a type from the wallet crate
+    /// (`wallet::Error::InputSpent`), never read out of the library's sentence. `library`
+    /// is that error's own words, as every other caller prints them.
+    CoinSpent { outpoint: String, spent_by: Vec<String>, library: String },
+    /// Anything else, with its own status and words: a scan that failed, a refused claim,
+    /// a coin the wallet does not know and saw no spender of.
+    Other(ApiError),
+}
+
+impl From<ApiError> for BuildFail {
+    fn from(e: ApiError) -> Self {
+        BuildFail::Other(e)
+    }
+}
+
+/// A build's refusal as its caller gets it: the answer, and the cause when it is one the
+/// page acts on. The single route answers `api`; the batch puts `cause` on the line too.
+struct BuildError {
+    api: ApiError,
+    cause: Option<&'static str>,
+}
+
+impl From<ApiError> for BuildError {
+    fn from(api: ApiError) -> Self {
+        BuildError { api, cause: None }
+    }
+}
+
+/// [`BuildError::cause`] and the batch line's `cause` for a plan over a spent coin (D157).
+const CAUSE_COIN_SPENT: &str = "coin_spent";
+
+/// The answer for a build over a coin that was spent after the last scan (D157). One line,
+/// the answer first, the coin last: `tx.build_failed` carries it after ` err=`, and the
+/// journey reads that up to the first " — " and 240 characters, so it has neither.
+fn coin_spent_words(outpoint: &str) -> String {
+    format!("This coin was spent outside this migration after the last scan: reset the plan \
+             (Edit plan…), scan the source, plan again. Coin {outpoint}")
+}
+
+/// Is one of these transactions the vault's own (a planned transaction of any plan that was
+/// sent)? Then the coin was not spent outside the migration, and the hint would be wrong.
+fn spent_by_this_vault(store: &store::Store, spent_by: &[String]) -> bool {
+    spent_by.iter().any(|txid| {
+        store.conn().query_row("SELECT count(*) FROM planned_txs WHERE txid = ?1", [txid], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0
+    })
 }
 
 /// Phase 3, under a short lock: record the PSBT, or revert building → queued (retryable,
@@ -5093,17 +5531,17 @@ fn build_psbt_on(wallet: &mut WatchWallet, id: i64, spec: &BuildSpec) -> ApiResu
 /// must never receive this build's stale PSBT as its newest blob. A batch also refuses a
 /// vault that was locked and reopened meanwhile (F03: nothing is written into a session
 /// the build did not start in; the reopen already re-queued the row).
-fn build_record(state: &AppState, claim: &BuildClaim, result: ApiResult<String>, scope: Option<&BatchScope>) -> ApiResult<String> {
+fn build_record(state: &AppState, claim: &BuildClaim, result: Result<String, BuildFail>, scope: Option<&BatchScope>) -> Result<String, BuildError> {
     let id = claim.id;
     let store = state.store_guard()?;
-    if store.vault_uuid()? != claim.vault_uuid {
+    if store.vault_uuid().map_err(ApiError::from)? != claim.vault_uuid {
         return Err(ApiError::conflict(
             "the open vault changed while the transaction was being built — nothing was \
-             recorded; reopen the original vault and build again"));
+             recorded; reopen the original vault and build again").into());
     }
     if let Some(scope) = scope {
         if state.check_generation(scope.generation).is_err() {
-            return Err(batch_vault_moved());
+            return Err(batch_vault_moved().into());
         }
     }
     let engine = Engine::with_paused(&store, claim.paused);
@@ -5113,12 +5551,12 @@ fn build_record(state: &AppState, claim: &BuildClaim, result: ApiResult<String>,
                 engine::Error::IllegalTransition { ref from, .. } => ApiError::conflict(format!(
                     "the transaction changed while it was being built (state now '{from}') — \
                      nothing was recorded; re-check the plan and build again")),
-                other => other.into(),
+                other => ApiError::from(other),
             })?;
             log_event(&store, "tx.built", &format!("id={id}"));
             Ok(psbt)
         }
-        Err(e) => {
+        Err(fail) => {
             // State-aware revert (audit N7): CAS building → queued in one statement, bound
             // to THIS build's identity (audit N3). The pre-fix path ran transition(Failed)
             // then transition(Queued) — edges also legal from `signed`/`broadcasting`, so a
@@ -5133,8 +5571,25 @@ fn build_record(state: &AppState, claim: &BuildClaim, result: ApiResult<String>,
                 ),
                 Err(abort_err) => tracing::warn!(tx_id = id, error = %abort_err, "abort_build failed"),
             }
-            log_event(&store, "tx.build_failed", &format!("id={id} err={}", e.message));
-            Err(e)
+            // D157: a coin the build's own scan saw spent by a transaction that is not this
+            // vault's gets plain words and the way out; the library's words stay in the log
+            // entry, in a field of their own, before ` err=` (what the page reads).
+            let (e, cause) = match fail {
+                BuildFail::CoinSpent { outpoint, spent_by, library } if !spent_by_this_vault(&store, &spent_by) => {
+                    let e = ApiError::bad_request(coin_spent_words(&outpoint));
+                    log_event(&store, "tx.build_failed", &format!("id={id} cause={CAUSE_COIN_SPENT} lib={library} err={}", e.message));
+                    (e, Some(CAUSE_COIN_SPENT))
+                }
+                other => {
+                    let e = match other {
+                        BuildFail::CoinSpent { library, .. } => ApiError::bad_request(library),
+                        BuildFail::Other(e) => e,
+                    };
+                    log_event(&store, "tx.build_failed", &format!("id={id} err={}", e.message));
+                    (e, None)
+                }
+            };
+            Err(BuildError { api: e, cause })
         }
     }
 }
@@ -5154,7 +5609,7 @@ pub async fn build_tx(
     let result = {
         let (backend, network, descriptor, spec) =
             (claim.backend.clone(), claim.network, claim.descriptor.clone(), claim.spec.clone());
-        tokio::task::spawn_blocking(move || -> ApiResult<String> {
+        tokio::task::spawn_blocking(move || -> Result<String, BuildFail> {
             let t_scan = std::time::Instant::now();
             let (mut wallet, scanned) = scan_source(backend, network, &descriptor)?;
             let scan_ms = t_scan.elapsed().as_millis() as u64;
@@ -5167,9 +5622,9 @@ pub async fn build_tx(
         })
         .await
         // A panicked build is a failed build: phase 3 still reverts the row.
-        .unwrap_or_else(|e| Err(ApiError::internal(format!("build task: {e}"))))
+        .unwrap_or_else(|e| Err(ApiError::internal(format!("build task: {e}")).into()))
     };
-    let psbt = build_record(&state, &claim, result, None)?;
+    let psbt = build_record(&state, &claim, result, None).map_err(|e| e.api)?;
     Ok(Json(BuildResp { id, state: "awaiting_signature".into(), psbt }))
 }
 
@@ -5249,8 +5704,8 @@ fn signing_view(psbt_base64: &str, network: wallet::Network, spec_outputs: &serd
 /// values come from the PSBT when there is one (exactly what the signer displays), else
 /// the utxo row; the address from the utxo row, else derived from the PSBT's scriptPubKey.
 /// Unknown is `None`, never 0.
-struct TxAmounts {
-    input_sats: Option<u64>,
+pub(crate) struct TxAmounts {
+    pub(crate) input_sats: Option<u64>,
     fee_sats: Option<u64>,
     /// Spec order: (outpoint, amount, address).
     inputs: Vec<(String, Option<u64>, Option<String>)>,
@@ -5270,7 +5725,7 @@ impl TxAmounts {
     }
 }
 
-fn tx_amounts(store: &store::Store, network: wallet::Network, id: i64, spec: &serde_json::Value) -> TxAmounts {
+pub(crate) fn tx_amounts(store: &store::Store, network: wallet::Network, id: i64, spec: &serde_json::Value) -> TxAmounts {
     let persisted: (Option<i64>, Option<i64>) = store
         .conn()
         .query_row("SELECT input_sats, fee_sats FROM planned_txs WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -5433,7 +5888,7 @@ pub async fn submit_signed(
         [id], |r| r.get(0),
     ).map_err(|_| ApiError::bad_request(
         "no unsigned PSBT for this tx — wrong id, or build it first"))?;
-    if let Err(e) = wallet::verify_signed_blob(&unsigned_psbt, &raw_hex) {
+    if let Err(e) = check_signed_result(&unsigned_psbt, &raw_hex) {
         log_event(&store, "tx.sign_verification_failed", &format!("id={id} {e}"));
         return Err(ApiError::bad_request(format!(
             "signed tx does not match the planned tx {id} — REJECTED: {e}")));
@@ -5767,7 +6222,7 @@ pub async fn complete_plan(
     };
 
     // Phase 2 (NO store lock; blocking thread): prove every conflicted tx dead.
-    let mut release_proofs: Vec<(i64, String, u32)> = Vec::new();
+    let mut release_proofs: Vec<DeadProof> = Vec::new();
     if !census.conflicted.is_empty() {
         if !ack {
             return Err(release_refusal(&census.conflicted, "POST /plan/complete", "complete"));
@@ -5810,13 +6265,11 @@ pub async fn complete_plan(
             "transaction states changed while verifying — re-check the plan and retry"));
     }
 
+    let released = with_proofs(&census.conflicted, &release_proofs, "complete")?;
+
     let tx = store.conn().unchecked_transaction()?;
-    for c in &census.conflicted {
-        let (foreign_txid, foreign_height) = release_proofs.iter()
-            .find(|(id, _, _)| *id == c.id)
-            .map(|(_, f, h)| (f.clone(), *h))
-            .ok_or_else(|| ApiError::internal(format!(
-                "no release proof for conflicted tx {} — refusing to complete", c.id)))?;
+    let mut conflicted_inputs_deleted = 0;
+    for (c, proof) in &released {
         // Same archive shape as the reset release: the reclaim-protection reader parses
         // `outputs`, and the raw hex is what makes a reorg surprise-confirm findable.
         let detail = serde_json::json!({
@@ -5824,8 +6277,8 @@ pub async fn complete_plan(
             "plan_id": plan_id,
             "txid": c.txid,
             "raw_hex": c.raw_hex,
-            "foreign_txid": foreign_txid,
-            "foreign_height": foreign_height,
+            "foreign_txid": proof.foreign_txid,
+            "foreign_height": proof.foreign_height,
             "outputs": c.outputs,
             "released_via": "plan.complete",
             "released_kind": "conflicted",
@@ -5835,9 +6288,14 @@ pub async fn complete_plan(
             [detail.to_string()],
         )?;
         // Provably spent by the confirmed competitor — never re-plannable (same evidence
-        // and same treatment as the reset release).
+        // and same treatment as the reset release). A coin of the send the competitor did
+        // not spend is only un-claimed: ours is dead, so it can be planned again.
         for input in &c.inputs {
-            tx.execute("DELETE FROM utxos WHERE outpoint = ?1", [input])?;
+            if proof.unspent.contains(input) {
+                tx.execute("UPDATE utxos SET spent_in_plan = 0 WHERE outpoint = ?1", [input])?;
+            } else {
+                conflicted_inputs_deleted += tx.execute("DELETE FROM utxos WHERE outpoint = ?1", [input])?;
+            }
         }
     }
     let mut failed_inputs = 0usize;
@@ -5888,6 +6346,8 @@ pub async fn complete_plan(
         "conflicts_released": census.conflicted.len(),
         "failed": census.failed.len(),
         "exposed_failures_archived": census.exposed_failed.len(),
+        // After the releases above, so that a coin given back is counted.
+        "key_visible": crate::key_visible_result::of_finished_plan(&store, state.network(), plan_id)?,
     });
     tx.execute(
         "UPDATE plans SET status = 'completed', verification = ?2, verified_at = ?3 WHERE id = ?1",
@@ -5901,6 +6361,7 @@ pub async fn complete_plan(
             census.confirmed, census.conflicted.len(), census.failed.len(), census.exposed_failed.len())],
     )?;
     tx.commit()?;
+    coin_rows_removed_outside_a_scan(&state, &store, conflicted_inputs_deleted);
     Ok(Json(serde_json::json!({
         "completed": true,
         "plan_id": plan_id,
@@ -5911,12 +6372,10 @@ pub async fn complete_plan(
             "note": "signed tx archived in the tx.exposed_archived event; inputs released for re-planning; its destination addresses stay tracked",
         })).collect::<Vec<_>>(),
         "failed_inputs_released": failed_inputs,
-        "released": census.conflicted.iter().map(|c| {
-            let (f, h) = release_proofs.iter().find(|(id, _, _)| *id == c.id)
-                .map(|(_, f, h)| (f.clone(), *h)).unwrap_or_default();
+        "released": released.iter().map(|(c, proof)| {
             serde_json::json!({
                 "id": c.id, "txid": c.txid,
-                "foreign_txid": f, "foreign_height": h,
+                "foreign_txid": proof.foreign_txid, "foreign_height": proof.foreign_height,
                 "note": "signed tx archived in the tx.conflict_released event; its destination addresses stay tracked",
             })
         }).collect::<Vec<_>>(),
@@ -5925,10 +6384,37 @@ pub async fn complete_plan(
 
 
 
+/// The proof that a released transaction is dead, from [`verify_conflicts_dead`].
+struct DeadProof {
+    /// The planned tx.
+    id: i64,
+    /// The confirmed competing transaction.
+    foreign_txid: String,
+    /// Its proven block height.
+    foreign_height: u32,
+    /// The inputs of ours that no proven competitor spends (only a send with several coins can
+    /// have one). Every other coin of the send counts as spent.
+    unspent: Vec<String>,
+}
+
+/// Each released tx with the proof that it is dead. `action` is what the caller refuses to do
+/// when one has none.
+fn with_proofs<'a>(
+    released: &'a [ConflictedRow],
+    proofs: &'a [DeadProof],
+    action: &str,
+) -> ApiResult<Vec<(&'a ConflictedRow, &'a DeadProof)>> {
+    released.iter().map(|c| {
+        let proof = proofs.iter().find(|p| p.id == c.id).ok_or_else(|| ApiError::internal(format!(
+            "no release proof for conflicted tx {} — refusing to {action}", c.id)))?;
+        Ok((c, proof))
+    }).collect()
+}
+
 /// Verify each conflicted tx is provably DEAD: some input of the tx (read from its own
 /// signed raw hex — the artifact that was actually broadcast) has a CONFIRMED spender that
 /// is not us. Fail closed: any tx without such proof, or any chain error, refuses the
-/// release. Returns `(planned_tx_id, foreign_txid, foreign_height)` per tx.
+/// release. Returns one [`DeadProof`] per tx.
 ///
 /// "Confirmed" clears the same bar the confirm pass applies to OUR txids (R2): the
 /// competitor's `script_history` height is only a claim, so its inclusion is proven by
@@ -5944,16 +6430,27 @@ fn verify_conflicts_dead(
     svc: &chain::ChainService,
     rows: &[(i64, String, String)], // (id, our txid, raw hex)
     depth: u32,
-) -> Result<Vec<(i64, String, u32)>, String> {
-    use bdk_wallet::bitcoin::consensus::encode::deserialize;
+) -> Result<Vec<DeadProof>, String> {
+    use bdk_wallet::bitcoin::{consensus::encode::deserialize, OutPoint, ScriptBuf};
+    use std::collections::{HashMap, HashSet};
     // Pass 1 (server claims): every confirmed competing spend the history names, per tx.
-    let mut candidates: Vec<(i64, Vec<(String, u32)>)> = Vec::new();
+    struct Competitor {
+        txid: String,
+        height: u32,
+        /// The inputs of ours it spends.
+        spends: HashSet<String>,
+    }
+    let mut candidates: Vec<(i64, Vec<String>, Vec<Competitor>)> = Vec::new();
+    // The coins of one send share an address, and so do the sends of an address split for
+    // size: each script's history is asked for once, and walked once per tx.
+    let mut histories: HashMap<ScriptBuf, Vec<(String, i32)>> = HashMap::new();
     for (id, our_txid, raw_hex) in rows {
         let bytes = hex::decode(raw_hex)
             .map_err(|e| format!("tx {id}: signed blob is not hex: {e}"))?;
         let tx: bdk_wallet::bitcoin::Transaction = deserialize(&bytes)
             .map_err(|e| format!("tx {id}: signed blob does not decode: {e}"))?;
-        let mut claimed: Vec<(String, u32)> = Vec::new();
+        let ours: HashSet<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+        let mut scripts: Vec<ScriptBuf> = Vec::new();
         for input in &tx.input {
             let prev = input.previous_output;
             // The funding tx tells us the spent output's script — the key electrum
@@ -5962,22 +6459,31 @@ fn verify_conflicts_dead(
                 .map_err(|e| format!("tx {id}: funding tx lookup failed: {e}"))?
             else { continue };
             let Some(spent_out) = funding.output.get(prev.vout as usize) else { continue };
-            let history = svc.script_history(&spent_out.script_pubkey)
-                .map_err(|e| format!("tx {id}: script history failed: {e}"))?;
-            for (hist_txid, height) in history {
-                // Only a CONFIRMED tx that is neither ours nor the funding tx can prove
-                // ours dead — and only if it really consumes the same outpoint (an
-                // unrelated tx merely touching the script proves nothing).
-                if height <= 0 || hist_txid == *our_txid || hist_txid == prev.txid.to_string() {
+            if !scripts.contains(&spent_out.script_pubkey) {
+                scripts.push(spent_out.script_pubkey.clone());
+            }
+        }
+        let mut claimed: Vec<Competitor> = Vec::new();
+        for script in scripts {
+            if !histories.contains_key(&script) {
+                let history = svc.script_history(&script)
+                    .map_err(|e| format!("tx {id}: script history failed: {e}"))?;
+                histories.insert(script.clone(), history);
+            }
+            for (hist_txid, height) in &histories[&script] {
+                // Only a CONFIRMED tx that is not ours can prove ours dead — and only if it
+                // really consumes a coin of ours (an unrelated tx merely touching the
+                // script, the funding tx included, proves nothing).
+                if *height <= 0 || hist_txid == our_txid || claimed.iter().any(|c| c.txid == *hist_txid) {
                     continue;
                 }
-                let Some(spender) = svc.fetch_transaction(&hist_txid)
+                let Some(spender) = svc.fetch_transaction(hist_txid)
                     .map_err(|e| format!("tx {id}: spender lookup failed: {e}"))?
                 else { continue };
-                if spender.input.iter().any(|i| i.previous_output == prev)
-                    && !claimed.iter().any(|(t, _)| *t == hist_txid)
-                {
-                    claimed.push((hist_txid, height as u32));
+                let spends: HashSet<String> = spender.input.iter().map(|i| i.previous_output)
+                    .filter(|op| ours.contains(op)).map(|op| op.to_string()).collect();
+                if !spends.is_empty() {
+                    claimed.push(Competitor { txid: hist_txid.clone(), height: *height as u32, spends });
                 }
             }
         }
@@ -5987,26 +6493,35 @@ fn verify_conflicts_dead(
                  inputs was found — our transaction can still confirm. Wait for the race \
                  to resolve (the scheduler promotes it automatically if it wins)"));
         }
-        candidates.push((*id, claimed));
+        candidates.push((*id, tx.input.iter().map(|i| i.previous_output.to_string()).collect(), claimed));
     }
     // Pass 2 (proof): one verified header window reaching down to the deepest claim, then
     // every claimed competitor must prove its inclusion against it, at depth.
-    let deepest = candidates.iter().flat_map(|(_, c)| c.iter().map(|(_, h)| *h)).min();
+    let deepest = candidates.iter().flat_map(|(_, _, c)| c.iter().map(|c| c.height)).min();
     let headers = svc
         .verify_headers_back_to(crate::scheduler::HEADER_CHECK_COUNT, deepest)
         .map_err(|e| format!("header check failed: {e}"))?;
     let mut proofs = Vec::new();
-    for (id, claimed) in candidates {
-        let mut proof: Option<(String, u32)> = None;
+    for (id, inputs, claimed) in candidates {
+        let mut proof: Option<DeadProof> = None;
         let mut refusals: Vec<String> = Vec::new();
-        for (foreign, height) in claimed {
-            match svc
-                .verify_tx_in_verified_block(&foreign, height, &headers)
-                .map_err(|e| format!("tx {id}: inclusion proof for {foreign} failed: {e}"))?
-            {
+        for Competitor { txid: foreign, height, spends } in claimed {
+            // One proven competitor makes ours dead. Another one is asked about only for a
+            // coin of ours the first did not spend, and its failure to prove takes nothing back.
+            if proof.as_ref().is_some_and(|p| p.unspent.is_empty()) {
+                break;
+            }
+            let inclusion = match svc.verify_tx_in_verified_block(&foreign, height, &headers) {
+                Ok(inclusion) => inclusion,
+                Err(_) if proof.is_some() => continue,
+                Err(e) => return Err(format!("tx {id}: inclusion proof for {foreign} failed: {e}")),
+            };
+            match inclusion {
                 chain::TxInclusion::Verified { confirmations, .. } if confirmations >= depth.max(1) => {
-                    proof = Some((foreign, height));
-                    break;
+                    let p = proof.get_or_insert_with(|| DeadProof {
+                        id, foreign_txid: foreign, foreign_height: height, unspent: inputs.clone(),
+                    });
+                    p.unspent.retain(|ours| !spends.contains(ours));
                 }
                 chain::TxInclusion::Verified { confirmations, .. } => refusals.push(format!(
                     "{foreign} is in the verified chain at height {height} but has only {confirmations}/{depth} confirmations")),
@@ -6018,7 +6533,7 @@ fn verify_conflicts_dead(
             }
         }
         match proof {
-            Some((foreign, h)) => proofs.push((id, foreign, h)),
+            Some(p) => proofs.push(p),
             None => {
                 return Err(format!(
                     "conflict on tx {id} is unresolved: the competing spend the server reports \
@@ -6071,7 +6586,7 @@ pub async fn reset_plan(
 
     // Phase 2 (NO store lock; blocking thread): prove every conflicted tx dead before
     // touching anything. Without the acknowledgment, name the honest options instead.
-    let mut release_proofs: Vec<(i64, String, u32)> = Vec::new();
+    let mut release_proofs: Vec<DeadProof> = Vec::new();
     if !conflicted.is_empty() {
         if !ack {
             return Err(release_refusal(&conflicted, "POST /plan/reset", "reset"));
@@ -6111,25 +6626,20 @@ pub async fn reset_plan(
                 "transaction states changed while verifying the release — re-check the plan and retry"));
         }
     }
-    let released = conflicted; // verified dead (or empty)
+    let released = with_proofs(&conflicted, &release_proofs, "reset")?;
 
     let tx = store.conn().unchecked_transaction()?;
     // Archive each released tx BEFORE anything is deleted: txid + signed raw hex +
     // destination addresses, self-contained JSON in a prune-exempt event. If the released
     // tx ever confirms after a reorg, this is what makes the funds findable.
-    for c in &released {
-        let (foreign_txid, foreign_height) = release_proofs.iter()
-            .find(|(id, _, _)| *id == c.id)
-            .map(|(_, f, h)| (f.clone(), *h))
-            .ok_or_else(|| ApiError::internal(format!(
-                "no release proof for conflicted tx {} — refusing to reset", c.id)))?;
+    for (c, proof) in &released {
         let detail = serde_json::json!({
             "planned_tx_id": c.id,
             "plan_id": plan_id,
             "txid": c.txid,
             "raw_hex": c.raw_hex,
-            "foreign_txid": foreign_txid,
-            "foreign_height": foreign_height,
+            "foreign_txid": proof.foreign_txid,
+            "foreign_height": proof.foreign_height,
             "outputs": c.outputs,
             "released_kind": match c.kind {
                 ReleaseKind::Conflicted => "conflicted",
@@ -6142,13 +6652,18 @@ pub async fn reset_plan(
         )?;
     }
     // Release the claims, reclaim the handout and delete the plan — the engine's one
-    // discard rule (Redraw uses it too): a released tx's inputs are deleted (provably
-    // spent), its outputs' addresses stay burned and tracked.
+    // discard rule (Redraw uses it too): a released tx's inputs the competitor spent are
+    // deleted, its outputs' addresses stay burned and tracked.
     let discarded = Engine::new(&store).discard_plan_within_transaction(
         plan_id,
-        &released.iter().map(|c| engine::ReleasedTx { id: c.id, outputs: c.outputs.clone() }).collect::<Vec<_>>(),
+        &released.iter().map(|(c, proof)| engine::ReleasedTx {
+            id: c.id,
+            outputs: c.outputs.clone(),
+            unspent_inputs: proof.unspent.clone(),
+        }).collect::<Vec<_>>(),
     )?;
     tx.commit()?;
+    coin_rows_removed_outside_a_scan(&state, &store, discarded.inputs_deleted);
     log_event(&store, "plan.reset", &format!(
         "plan_id={plan_id} released_inputs={} addresses_reclaimed={} \
          conflicts_released={} addresses_kept={}",
@@ -6158,12 +6673,10 @@ pub async fn reset_plan(
         "plan_id": plan_id,
         "addresses_reclaimed": discarded.addresses_reclaimed,
         "addresses_kept": discarded.addresses_kept,
-        "released": released.iter().map(|c| {
-            let (f, h) = release_proofs.iter().find(|(id, _, _)| *id == c.id)
-                .map(|(_, f, h)| (f.clone(), *h)).unwrap_or_default();
+        "released": released.iter().map(|(c, proof)| {
             serde_json::json!({
                 "id": c.id, "txid": c.txid,
-                "foreign_txid": f, "foreign_height": h,
+                "foreign_txid": proof.foreign_txid, "foreign_height": proof.foreign_height,
                 "note": "signed tx archived in the tx.conflict_released event; its destination addresses stay tracked",
             })
         }).collect::<Vec<_>>(),
@@ -6188,8 +6701,9 @@ pub struct RescheduleReq {
 /// first window opens `start_offset_secs` from now, later ones follow at Poisson-random gaps
 /// with mean `spacing_secs`, each `window_secs` long, assigned in a shuffled order (audit F6:
 /// the old fixed spacing in plan order was a cadence fingerprint that also replayed the
-/// planner's largest-first order). The remedy for choosing a DIFFERENT spacing; the
-/// scheduler's own catch-up re-anchors a fallen-behind schedule automatically with the
+/// planner's largest-first order); a plan that sends key-visible coins first keeps them first
+/// ([`Engine::waiting_order`]), and `order` in the answer says which it was. The remedy for
+/// choosing a DIFFERENT spacing; the scheduler's own catch-up re-anchors a fallen-behind schedule automatically with the
 /// original gaps. States and broadcast-failure counters untouched.
 ///
 /// D129: the write is the engine's one send-window write: a send going out right now and a
@@ -6237,20 +6751,27 @@ pub async fn reschedule_plan(
         &store,
         "plan.rescheduled",
         &format!(
-            "plan_id={plan_id} shifted={n} start_offset={start}s mean_spacing={spacing}s (exponential gaps, shuffled order) window={window}s filter=AND state = 'signed' first={first} last={last}",
-            n = out.shifted
+            "plan_id={plan_id} shifted={n} start_offset={start}s mean_spacing={spacing}s (exponential gaps) order={order} window={window}s filter=AND state = 'signed' first={first} last={last}",
+            n = out.shifted,
+            order = order_word(out.key_visible_first)
         ),
     );
     Ok(Json(serde_json::json!({
         "shifted": out.shifted,
         "first_not_before": first,
         "last_not_after": last,
-        "order": "shuffled",
+        "order": order_word(out.key_visible_first),
         "spacing": format!("random (exponential gaps, mean {spacing}s)"),
     })))
 }
 
 // ---------- changing the pace of a started plan (D126) ----------
+
+/// How a new schedule for the waiting sends is ordered: key-visible coins first, each part
+/// shuffled, or one shuffle ([`engine::WaitingSend::has_two_parts`]).
+fn order_word(key_visible_first: bool) -> &'static str {
+    if key_visible_first { "key_visible_first" } else { "shuffled" }
+}
 
 /// The `pace` object a status payload carries for the plan (D126).
 fn pace_json(store: &store::Store, plan_id: i64) -> serde_json::Value {
@@ -6304,7 +6825,7 @@ fn pace_draw_json(shown: &crate::pace_card::Shown) -> serde_json::Value {
         "last_send_at": s.draw().last_opens_at(),
         "last_window_closes_at": s.draw().last_closes_at(),
         "sends": s.windows_by_opening().iter()
-            .map(|(opens_at, closes_at)| serde_json::json!({"opens_at": opens_at, "closes_at": closes_at}))
+            .map(|(id, opens_at, closes_at)| serde_json::json!({"id": id, "opens_at": opens_at, "closes_at": closes_at}))
             .collect::<Vec<_>>(),
         "position": s.position.as_str(),
         "can_draw_again": s.can_draw_again(),
@@ -6327,6 +6848,8 @@ fn pace_draw_json(shown: &crate::pace_card::Shown) -> serde_json::Value {
 /// `draw.expires_at` (15 minutes, or 2 minutes before its first send); then a new one, with
 /// `draw.replaced` saying why. An unknown card gets a new card. No `draw` (and no card
 /// opened) when the plan gate refuses that pace or nothing waits.
+/// `order` says how those sends are ordered: `key_visible_first` (key-exposure decision 16) or
+/// `shuffled`; each of `draw.sends` names the send (`id`) its window goes to.
 /// With `draw_again=1`, Draw again ([`crate::pace_card::PaceCards::draw_again`]): a new schedule in
 /// place of the held one when that lands earlier or later than usual; inside the usual range
 /// a 409 with the refusal's words, and nothing changed.
@@ -6340,13 +6863,13 @@ pub async fn pace_preview(
     };
     // The facts under one short store lock; the range is drawn after it is released (a
     // few thousand simulated schedules must not hold up the scheduler's beat).
-    let (plan_id, gate, engine::CurrentPace { original, current, changed_at }, waiting_ids, binding, in_flight, need_signature, failed) = {
+    let (plan_id, gate, engine::CurrentPace { original, current, changed_at }, waiting_sends, binding, in_flight, need_signature, failed) = {
         let store = state.store_guard()?;
         let plan_id = latest_plan_id(&store).ok_or_else(|| ApiError::not_found("no plan"))?;
         let engine = Engine::new(&store);
         let gate = engine.plan_gate(plan_id)?;
         let pace = engine.current_pace(plan_id)?;
-        let waiting_ids = engine.waiting_send_ids(plan_id)?;
+        let waiting_sends = engine.waiting_order(plan_id)?;
         let binding = pace_card_binding(&state, &engine, plan_id)?;
         let in_flight = engine.live_lease_count(plan_id)?;
         let (need_signature, failed): (i64, i64) = store.conn().query_row(
@@ -6356,9 +6879,9 @@ pub async fn pace_preview(
             [plan_id],
             |r| Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
         )?;
-        (plan_id, gate, pace, waiting_ids, binding, in_flight, need_signature, failed)
+        (plan_id, gate, pace, waiting_sends, binding, in_flight, need_signature, failed)
     };
-    let waiting = waiting_ids.len();
+    let waiting = waiting_sends.len();
     // The plan gate's answer — the one Apply runs first: for the pace asked about, the same
     // question Apply asks (so the current pace is refused here too); without one, whether
     // the pace may change to another.
@@ -6385,9 +6908,9 @@ pub async fn pace_preview(
             let mut cards = state.pace_cards()?;
             let (card, now) = (q.card.as_deref(), state.pace_card_now());
             Some(state.with_pace_card_generator(|mut rng| match q.draw_again {
-                Some(1) => cards.draw_again(card, binding, dial, &waiting_ids, now, &mut rng)
+                Some(1) => cards.draw_again(card, binding, dial, &waiting_sends, now, &mut rng)
                     .map_err(|r| ApiError::conflict(r.to_string())),
-                _ => Ok(cards.show(card, binding, dial, &waiting_ids, now, &mut rng)),
+                _ => Ok(cards.show(card, binding, dial, &waiting_sends, now, &mut rng)),
             })?)
         }
         _ => None,
@@ -6403,6 +6926,7 @@ pub async fn pace_preview(
         "original_dial": original,
         "changed_at": changed_at,
         "waiting": waiting,
+        "order": order_word(engine::WaitingSend::has_two_parts(&waiting_sends)),
         "in_flight": in_flight,
         "keep_times": { "need_signature": need_signature, "failed": failed },
         "paused": state.is_paused(),
@@ -6445,7 +6969,8 @@ pub async fn pace_change(
         return Err(engine::Error::PaceRefused { plan_id, reason: reason.clone() }.into());
     }
     let binding = pace_card_binding(&state, &engine, plan_id)?;
-    let waiting = engine.waiting_send_ids(plan_id)?;
+    let waiting = engine.waiting_order(plan_id)?;
+    let order = order_word(engine::WaitingSend::has_two_parts(&waiting));
     // The change records itself (`plan.repaced`, the only record of the pace) in the same
     // transaction as the windows; this is the account that follows the record's prefix.
     let paused = state.is_paused();
@@ -6457,7 +6982,7 @@ pub async fn pace_change(
         schedule,
         |out| {
             format!(
-                "moved={} first_window={} (in {}) last_send={} (in {}) last_window_closes={} paused={paused}",
+                "moved={} order={order} first_window={} (in {}) last_send={} (in {}) last_window_closes={} paused={paused}",
                 out.moved,
                 out.first_opens_at,
                 crate::scheduler::human_duration((out.first_opens_at - now_i).max(0) as u64),
@@ -6674,6 +7199,8 @@ pub async fn list_awaiting(State(state): State<Arc<AppState>>) -> ApiResult<Json
             items.push(serde_json::json!({
                 "id": id, "psbt": psbt, "details": details,
                 "signing": signing_route(signatures), "signatures": signatures,
+                // D173: what a Ledger needs besides the PSBT, the wallet the coin belongs to.
+                "source": tx_source_wallet(&store, *id),
             }));
         }
     }
@@ -6714,7 +7241,7 @@ pub async fn build_all(
 ) -> ApiResult<Json<serde_json::Value>> {
     let wait = body.and_then(|Json(b)| b.wait).unwrap_or(true);
     let generation = state.generation();
-    let (plan_id, vault_uuid, items, sources) = {
+    let (plan, vault_uuid, items, sources) = {
         let store = state.store_guard()?;
         state.check_generation(generation)?;
         // D57: only the CURRENT plan is built; a completed latest plan is history (409),
@@ -6722,15 +7249,18 @@ pub async fn build_all(
         let plan_id = require_current_plan(&store)?;
         let queued = Engine::new(&store).txs_in_state(plan_id, engine::TxState::Queued)?;
         let (items, sources) = batch_items(&store, &queued)?;
-        (plan_id, store.vault_uuid()?, items, sources)
+        (plan_identity(&store, plan_id), store.vault_uuid()?, items, sources)
     };
     let vault = vault_uuid.clone();
     let (mut done, started, snapshot) = {
         let mut slot = state.build_batch.lock().map_err(|_| ApiError::internal("build batch lock"))?;
         match slot.as_ref() {
-            Some(b) if b.running() && b.generation == generation && b.vault_uuid == vault_uuid && b.plan_id == plan_id => {
+            Some(b) if b.running() && b.generation == generation && b.vault_uuid == vault_uuid && b.plan == plan => {
                 (b.done.clone(), false, b.snapshot())
             }
+            // A batch of another session, another vault, or a plan that was discarded while
+            // it ran (its number may be this plan's: the identity is not). It is never
+            // joined, and no second batch runs beside it.
             Some(b) if b.running() => {
                 return Err(ApiError::conflict(
                     "the preparation started for the vault or plan open before is still stopping \
@@ -6743,7 +7273,7 @@ pub async fn build_all(
                     batch_id,
                     generation,
                     vault_uuid: vault_uuid.clone(),
-                    plan_id,
+                    plan,
                     started_at: now_unix(),
                     finished_at: None,
                     phase: crate::prepare::Phase::Starting,
@@ -6793,24 +7323,54 @@ pub async fn build_all(
 
 /// GET /txs/build-all — the batch of the open vault and its current plan, running or the
 /// last one finished (`{"batch": null}` when there is none, the vault is locked, or the
-/// batch belongs to another vault, an earlier session of this one, or an older plan). No
-/// network I/O and nothing written: the page polls it while a batch runs (D121).
+/// batch belongs to another vault, an earlier session of this one, or another plan: an
+/// older one, or one discarded by a reset or a redraw, whatever number the plan after it
+/// got). No network I/O and nothing written: the page polls it while a batch runs (D121).
 pub async fn build_all_status(State(state): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
-    let open = state.store_guard().ok().and_then(|store| Some((store.vault_uuid().ok()?, latest_plan_id(&store))));
+    let open = state.store_guard().ok().and_then(|store| {
+        Some((store.vault_uuid().ok()?, latest_plan_id(&store).map(|id| plan_identity(&store, id))))
+    });
     let generation = state.generation();
     let slot = state.build_batch.lock().map_err(|_| ApiError::internal("build batch lock"))?;
     let batch = match (open, slot.as_ref()) {
         (Some((vault, plan)), Some(b))
-            if b.generation == generation && b.vault_uuid == vault && plan == Some(b.plan_id) => Some(b.snapshot()),
+            if b.generation == generation && b.vault_uuid == vault && plan == Some(b.plan) => Some(b.snapshot()),
         _ => None,
     };
     Ok(Json(serde_json::json!({ "batch": batch })))
 }
 
+/// Coin rows of the open vault `store` were deleted by something other than a scan (the
+/// inputs of a transaction that lost to a confirmed competitor, on a reset or a completion
+/// with the acknowledgement). A scan that read those coins as unspent before the
+/// competitor was mined may still be reading: it must not write them back (D155), so the
+/// removal counts as a change of the coin list. Call it after the commit, under the store
+/// guard the rows were deleted with.
+fn coin_rows_removed_outside_a_scan(state: &AppState, store: &store::Store, deleted: usize) {
+    if deleted == 0 {
+        return;
+    }
+    if let Ok(vault_uuid) = store.vault_uuid() {
+        state.coin_list.changed_outside_a_scan(&vault_uuid);
+    }
+}
+
+/// The plan `plan_id` names right now ([`crate::prepare::PlanIdentity`]): its number and
+/// its first transaction's id. A plan made after a reset or a redraw can have the number of
+/// the plan before it, never its transactions' ids.
+fn plan_identity(store: &store::Store, plan_id: i64) -> crate::prepare::PlanIdentity {
+    let first_tx = store
+        .conn()
+        .query_row("SELECT min(id) FROM planned_txs WHERE plan_id = ?1", [plan_id], |r| r.get::<_, Option<i64>>(0))
+        .ok()
+        .flatten();
+    crate::prepare::PlanIdentity { plan_id, first_tx }
+}
+
 /// The readout's rows for a batch, in the plan's order, and how many distinct source
 /// descriptors they spend from (no network: the store's own rows).
 fn batch_items(store: &store::Store, ids: &[i64]) -> ApiResult<(Vec<crate::prepare::BatchItem>, usize)> {
-    use crate::prepare::{short_coin, source_label, BatchItem, ItemStatus};
+    use crate::prepare::{short_coins, source_label, BatchItem, ItemStatus};
     let mut items = Vec::with_capacity(ids.len());
     let mut descriptors = std::collections::HashSet::new();
     for &id in ids {
@@ -6833,7 +7393,7 @@ fn batch_items(store: &store::Store, ids: &[i64]) -> ApiResult<(Vec<crate::prepa
         items.push(BatchItem {
             id,
             seq,
-            coin: inputs.first().map(|op| short_coin(op)).unwrap_or_default(),
+            coin: short_coins(&inputs),
             inputs: inputs.len(),
             outputs,
             source,
@@ -6841,6 +7401,7 @@ fn batch_items(store: &store::Store, ids: &[i64]) -> ApiResult<(Vec<crate::prepa
             reason: None,
             ms: None,
             scan: None,
+            cause: None,
         });
     }
     Ok((items, descriptors.len()))
@@ -6930,8 +7491,8 @@ async fn run_build_batch(state: Arc<AppState>, scope: BatchScope, batch_id: u64)
         });
         let t_item = std::time::Instant::now();
         let mut scan_use = None;
-        let result = match build_claim(&state, id, Some(&scope)) {
-            Err(e) => Err(e),
+        let result: Result<String, BuildError> = match build_claim(&state, id, Some(&scope)) {
+            Err(e) => Err(e.into()),
             Ok(claim) => {
                 let wallet = match cache.lookup(&claim.descriptor) {
                     Lookup::Ready(w) => {
@@ -6965,8 +7526,8 @@ async fn run_build_batch(state: Arc<AppState>, scope: BatchScope, batch_id: u64)
                     }
                 };
                 let t_build = std::time::Instant::now();
-                let result = match wallet {
-                    Err(reason) => Err(ApiError::internal(reason)),
+                let result: Result<String, BuildFail> = match wallet {
+                    Err(reason) => Err(ApiError::internal(reason).into()),
                     Ok(mut wallet) => {
                         let spec = claim.spec.clone();
                         match tokio::task::spawn_blocking(move || {
@@ -6979,7 +7540,7 @@ async fn run_build_batch(state: Arc<AppState>, scope: BatchScope, batch_id: u64)
                                 cache.put_back(&claim.descriptor, wallet);
                                 r
                             }
-                            Err(e) => Err(ApiError::internal(format!("build task: {e}"))),
+                            Err(e) => Err(ApiError::internal(format!("build task: {e}")).into()),
                         }
                     }
                 };
@@ -6989,25 +7550,30 @@ async fn run_build_batch(state: Arc<AppState>, scope: BatchScope, batch_id: u64)
             }
         };
         let ms = t_item.elapsed().as_millis() as u64;
-        let (status, reason) = match result {
+        let (status, reason, cause) = match result {
             // The PSBT is in the vault now; the POST answer reads it from there.
             Ok(_) => {
                 built.push(serde_json::json!({"id": id}));
-                (ItemStatus::Built, None)
+                (ItemStatus::Built, None, None)
             }
-            Err(e) if e.status == axum::http::StatusCode::CONFLICT || e.status == axum::http::StatusCode::NOT_FOUND => {
+            Err(BuildError { api: e, .. }) if e.status == axum::http::StatusCode::CONFLICT || e.status == axum::http::StatusCode::NOT_FOUND => {
                 skipped.push(serde_json::json!({"id": id, "reason": e.message}));
-                (ItemStatus::Skipped, Some(e.message))
+                (ItemStatus::Skipped, Some(e.message), None)
             }
-            Err(e) => {
-                failed.push(serde_json::json!({"id": id, "error": e.message}));
-                (ItemStatus::Failed, Some(e.message))
+            Err(BuildError { api: e, cause }) => {
+                let mut entry = serde_json::json!({"id": id, "error": e.message});
+                if let Some(cause) = cause {
+                    entry["cause"] = serde_json::json!(cause);
+                }
+                failed.push(entry);
+                (ItemStatus::Failed, Some(e.message), cause)
             }
         };
         batch_update(&state, batch_id, |b| {
             let it = &mut b.items[idx];
             it.status = status;
             it.reason = reason;
+            it.cause = cause;
             it.ms = Some(ms);
             it.scan = scan_use;
         });
@@ -7212,7 +7778,7 @@ fn match_and_record(
             [id], |r| r.get(0),
         ).map_err(|e| e.to_string())?;
         let signed_hex = bdk_wallet::bitcoin::consensus::encode::serialize_hex(&tx);
-        wallet::verify_signed_blob(&unsigned_psbt, &signed_hex)
+        check_signed_result(&unsigned_psbt, &signed_hex)
             .map_err(|e| format!("tx {id}: signed result does not match the plan — REJECTED: {e}"))?;
         let txid = record_signed_raw(engine, id, submitted)?;
         return Ok((id, txid));
@@ -7438,23 +8004,38 @@ pub struct ChainStatusQuery {
 /// control port is configured, the last attempt's outcome (from the broadcast paths, no
 /// network here), whether broadcasts are currently HELD by a failure, and — when the probe
 /// ran with a control port — whether the SOCKS endpoint even belongs to that Tor.
+///
+/// Before a server is chosen (`server_chosen: false`, the Docker version only) there is no
+/// connection to test: the page's own test (`test=<id>`) contacts nothing. Another caller that
+/// asks for the Tor proof still gets it, since that needs no server.
 pub async fn chain_status(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ChainStatusQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let backend = state.chain_backend()?;
+    let electrum_url = state.electrum_url();
+    let chosen = electrum_url.is_some();
+    let backend = if chosen { state.chain_backend()? } else { state.route_without_server() };
     let cs = state.chain_settings();
     let network = state.network();
     // D60/D62: the broadcast backends are the node unless a pool is configured; then Tor
     // backends to the pool servers, the first being the one the next send tries — and the
     // one whose Tor route the proof must cover.
     let split = state.broadcast_split();
-    let broadcast_backends = state.broadcast_backends()?;
+    let broadcast_backends = if chosen { state.broadcast_backends()? } else { vec![backend.clone()] };
     let broadcast_backend = broadcast_backends[0].clone();
     if let Some(id) = q.test.as_deref() {
         crate::connection_test::check_id(id).map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
-    let (electrum, broadcast_electrum, pool_probes) = if q.probe.unwrap_or(true) {
+    let (electrum, broadcast_electrum, pool_probes) = if !chosen {
+        if q.probe.unwrap_or(true) && q.tor_proof.unwrap_or(true) && q.test.is_none() {
+            let route = backend.clone();
+            let proof = tokio::task::spawn_blocking(move || chain::probe_tor(&route))
+                .await
+                .map_err(|e| ApiError::internal(format!("probe join: {e}")))?;
+            state.record_tor_proof(proof);
+        }
+        (None, None, Vec::new())
+    } else if q.probe.unwrap_or(true) {
         // The probes do real network I/O (blocking); run them off the async executor, in
         // parallel — each can take up to its own timeout.
         let tor_backend = if split { broadcast_backend.clone() } else { backend.clone() };
@@ -7594,9 +8175,13 @@ pub async fn chain_status(
     let broadcast_is_tor = broadcast_backend.socks5().is_some();
     Ok(Json(serde_json::json!({
         "network": format!("{:?}", network),
-        "electrum_url": state.electrum_url(),
+        "electrum_url": electrum_url,
+        // False only in the Docker version, until a server is saved or `--electrum` names one.
+        "server_chosen": chosen,
         // `--startos`: the app runs as a StartOS service; the page does not infer it.
         "startos": state.startos().is_some(),
+        // `--docker`: the app runs as the Docker version; the page does not infer it either.
+        "docker": state.is_docker(),
         // The box's node at its boot address, for a vault that saved another port of the same
         // host; null otherwise. Nothing changes until the page saves it (`POST /chain/node`).
         "offered_node": state.offered_node(),
@@ -7609,7 +8194,7 @@ pub async fn chain_status(
             // selects a saved route after a refresh, and nothing for a vault without one.
             "saved": state.send_route_saved(),
             // The server the NEXT send would try first (a fresh order each time).
-            "electrum_url": if split { Some(broadcast_backend.electrum_url().to_string()) } else { None },
+            "electrum_url": if split && chosen { Some(broadcast_backend.electrum_url().to_string()) } else { None },
             "pool": state.broadcast_pool(),
             "last_server": state.last_broadcast_server(),
             "servers": pool_probes,
@@ -7700,6 +8285,7 @@ pub async fn chain_detect(
         host_hint,
         timeout: crate::detect::DEFAULT_PROBE_TIMEOUT,
         startos: state.startos(),
+        place: state.place(),
     })
     .await;
     Ok(Json(report))
@@ -7716,7 +8302,7 @@ pub struct SetNodeReq {
     pub clearnet_ack: Option<bool>,
     /// The server is a trusted **local node** on this device / private network (D58): direct
     /// connection, Tor off, no clearnet ack. Refused unless the URL's host is a private-range
-    /// IP literal or `startos.internal` (`chain::check_local_electrum_url`). Default false.
+    /// IP literal or an accepted name (`chain::check_local_electrum_url`). Default false.
     pub local: Option<bool>,
     /// D60: a single **broadcast server** (kept for compatibility: a one-entry pool). `""`
     /// clears the pool; absent leaves it.
@@ -7759,10 +8345,12 @@ pub async fn set_chain_node(
         return Err(ApiError::bad_request("electrum URL contains characters that are never valid in a URL"));
     }
     let local = req.local.unwrap_or(false);
+    // In the Docker version a loopback address is the container's own, over any transport.
+    chain::check_node_place(url, state.place()).map_err(|e| ApiError::bad_request(e.to_string()))?;
     // A local node is direct by definition: Tor off, no ack — but ONLY for a private-IP
     // literal. A public or named host under `local` is a 400, never a silent clearnet save.
     if local {
-        chain::check_local_electrum_url(url).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        chain::check_local_electrum_url(url, state.place()).map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
     let tor_enabled = if local { false } else { req.tor_enabled.unwrap_or(true) };
     let ack = if local { false } else { req.clearnet_ack.unwrap_or(false) };
@@ -7919,7 +8507,7 @@ fn check_explorer_base(raw: &str) -> ApiResult<Option<String>> {
             // A bracketed literal for IPv6, or the local rule cannot read it (it never could:
             // a private IPv6 explorer was refused until the audit of 2026-12-18).
             let url = if ip.is_ipv6() { format!("tcp://[{ip}]:1") } else { format!("tcp://{ip}:1") };
-            chain::check_local_electrum_url(&url).is_ok()
+            chain::check_local_electrum_url(&url, chain::Place::Elsewhere).is_ok()
         });
     if !own {
         return Err(ApiError::bad_request(format!(
@@ -8067,13 +8655,15 @@ pub struct PriceSettingReq {
 }
 
 /// A host that is the user's own (the explorer rule, D88): loopback, `localhost`, a `.local`
-/// name or a private IP literal — reached directly. Anything else is reached over Tor.
-fn own_network_host(host: &str) -> bool {
+/// name or a private IP literal, and in the Docker version the name of the computer it runs
+/// on — reached directly. Anything else is reached over Tor.
+fn own_network_host(host: &str, place: chain::Place) -> bool {
     let lower = host.to_ascii_lowercase();
     lower == "localhost"
+        || (place == chain::Place::DockerVersion && chain::HostName::of(host) == Some(chain::HostName::Docker))
         || lower.ends_with(".local")
         || host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| chain::check_local_electrum_url(&format!("tcp://{ip}:1")).is_ok())
+            .is_ok_and(|ip| chain::check_local_electrum_url(&format!("tcp://{ip}:1"), chain::Place::Elsewhere).is_ok())
 }
 
 /// The vault's price settings.
@@ -8133,7 +8723,8 @@ pub async fn set_price_setting(
             "fetch" => {
                 let source = chain::price::PriceSource::parse(req.source.as_deref().unwrap_or("kraken"))
                     .map_err(ApiError::bad_request)?;
-                // By name: refused unless the boot flag says where the StartOS Mempool is.
+                // By name: refused unless the boot flag says where the StartOS Mempool is. In
+                // the Docker version a loopback address is refused too.
                 state.price_fetch_source(&source).map_err(ApiError::bad_request)?;
                 store.set_setting(k::PRICE_SOURCE, &source.as_setting())?;
             }
@@ -8180,7 +8771,7 @@ pub async fn get_price(State(state): State<Arc<AppState>>) -> ApiResult<Json<ser
     let now = now_unix();
     let host = fetch_source.host().map_err(ApiError::bad_request)?;
     // The StartOS Mempool is on this box whatever its address is called.
-    let over_tor = source != chain::price::PriceSource::StartosMempool && !own_network_host(&host);
+    let over_tor = source != chain::price::PriceSource::StartosMempool && !own_network_host(&host, state.place());
     if let Some((usd, at)) = state.cached_price(&key) {
         if now.saturating_sub(at) < PRICE_TTL_SECS {
             return Ok(Json(serde_json::json!({ "usd": usd, "at": at, "source": source.label(), "mode": mode, "over_tor": over_tor })));
@@ -9443,12 +10034,20 @@ fn load_planner_utxos(store: &store::Store, scope: Option<&[i64]>) -> ApiResult<
     load_source_coins(store, &format!("u.spent_in_plan = 0{scope_sql}"))
 }
 
+/// The coins a plan is asked to move and the rest of `coins`: everything and nothing without a
+/// selection.
+fn select_coins(coins: Vec<planner::InputUtxo>, selected: Option<&[String]>) -> (Vec<planner::InputUtxo>, Vec<planner::InputUtxo>) {
+    let Some(selected) = selected else { return (coins, Vec::new()) };
+    let selected: std::collections::HashSet<&str> = selected.iter().map(String::as_str).collect();
+    coins.into_iter().partition(|u| selected.contains(u.outpoint.as_str()))
+}
+
 /// The coins of ACTIVE source wallet rows matching `filter` (SQL over `u` = utxos), as the
 /// planner reads them. [`load_planner_utxos`] asks for the unclaimed ones; Redraw for the
 /// ones its plan claims.
 fn load_source_coins(store: &store::Store, filter: &str) -> ApiResult<Vec<planner::InputUtxo>> {
     let mut stmt = store.conn().prepare(&format!(
-        "SELECT u.outpoint, u.amount_sats, u.script_type, u.confirmations, w.descriptor
+        "SELECT u.outpoint, u.amount_sats, u.script_type, u.confirmations, w.descriptor, u.address, u.key_visible
          FROM utxos u JOIN wallets w ON w.id = u.wallet_id AND w.active = 1 AND w.role = 'old'
          WHERE {filter}",
     ))?;
@@ -9458,6 +10057,7 @@ fn load_source_coins(store: &store::Store, filter: &str) -> ApiResult<Vec<planne
             let descriptor: String = r.get(4)?;
             let corrupt = |why: String| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, why.into());
             Ok(planner::InputUtxo {
+                address: r.get(5)?,
                 outpoint: r.get(0)?,
                 amount_sats: r.get(1)?,
                 script_type: match st.as_str() {
@@ -9478,6 +10078,11 @@ fn load_source_coins(store: &store::Store, filter: &str) -> ApiResult<Vec<planne
                     other => return Err(corrupt(format!("source coin with unknown script type '{other}'"))),
                 },
                 confirmations: r.get(3)?,
+                key_exposure: match r.get(6)? {
+                    Some(true) => planner::KeyExposure::Visible,
+                    Some(false) => planner::KeyExposure::Hidden,
+                    None => planner::KeyExposure::NotKnown,
+                },
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -9608,7 +10213,10 @@ pub async fn import_multisig(
         descriptors: 1,
         replaced: outcome.replaced,
         captured: Vec::new(),
+        account: None,
+        path: None,
         warning,
+        taproot_warning: None,
         discovery: None,
         multisig: Some(multisig_summary(&policy)?),
     }))
@@ -9906,21 +10514,7 @@ fn tx_multisig_signatures(store: &store::Store, id: i64) -> Option<Signatures> {
             Some(Signatures { have, need: k })
         }
         None => {
-            let spec: String = store
-                .conn()
-                .query_row("SELECT spec FROM planned_txs WHERE id = ?1", [id], |r| r.get(0))
-                .ok()?;
-            let spec: serde_json::Value = serde_json::from_str(&spec).ok()?;
-            let outpoint = spec["inputs"].as_array()?.first()?.as_str()?.to_string();
-            let (script_type, descriptor): (String, String) = store
-                .conn()
-                .query_row(
-                    "SELECT w.script_type, w.descriptor FROM utxos u JOIN wallets w ON w.id = u.wallet_id
-                     WHERE u.outpoint = ?1",
-                    [outpoint],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .ok()?;
+            let SourceWallet { script_type, descriptor } = tx_source_wallet(store, id)?;
             if script_type != "wsh" {
                 return None;
             }
@@ -9930,6 +10524,32 @@ fn tx_multisig_signatures(store: &store::Store, id: i64) -> Option<Signatures> {
     }
 }
 
+/// The source wallet a planned tx spends from (`source` of `GET /txs/awaiting`).
+#[derive(Serialize)]
+struct SourceWallet {
+    script_type: String,
+    descriptor: String,
+}
+
+/// The source wallet of planned tx `id`: the wallet row of its first coin. The coins of one tx share an address, so they share the wallet. `None`
+/// when the vault no longer lists that coin.
+fn tx_source_wallet(store: &store::Store, id: i64) -> Option<SourceWallet> {
+    let spec: String = store
+        .conn()
+        .query_row("SELECT spec FROM planned_txs WHERE id = ?1", [id], |r| r.get(0))
+        .ok()?;
+    let spec: serde_json::Value = serde_json::from_str(&spec).ok()?;
+    let outpoint = spec["inputs"].as_array()?.first()?.as_str()?;
+    store
+        .conn()
+        .query_row(
+            "SELECT w.script_type, w.descriptor FROM utxos u JOIN wallets w ON w.id = u.wallet_id
+             WHERE u.outpoint = ?1",
+            [outpoint],
+            |r| Ok(SourceWallet { script_type: r.get(0)?, descriptor: r.get(1)? }),
+        )
+        .ok()
+}
 
 /// `"coordinator"` (a multisig coin: signed in Sparrow, combined here) or `"device"` (a
 /// single-sig coin: the Trezor, or a pasted signed PSBT) — the `signing` field.
@@ -9984,7 +10604,6 @@ fn submit_multisig_psbt(
         )
         .map_err(|_| ApiError::bad_request("no unsigned PSBT for this tx — wrong id, or build it first"))?;
     let identity = engine.tx_identity(id)?;
-    let before = tx_multisig_signatures(store, id).map(|s| s.have).unwrap_or(0);
     // A final raw transaction goes through the same proof as a coordinator-finalized PSBT
     // (shape (c)): its witnesses are set as the stored PSBT's final fields, so the merge
     // checks them against the spent script — not only their shape.
@@ -9999,7 +10618,9 @@ fn submit_multisig_psbt(
     };
     let sigs = Signatures { have: merged.have, need: merged.need };
     let Some(raw_hex) = merged.final_tx_hex else {
-        if merged.have > before {
+        // `added`, not a higher count: with several coins the count is the smallest over
+        // them, and a paste that signs only some leaves it unchanged.
+        if merged.added {
             engine.record_partial_signatures(id, &merged.psbt_b64, &identity)?;
             log_event(store, "tx.partially_signed", &format!("id={id} have={} need={}", merged.have, merged.need));
         }
@@ -10027,6 +10648,12 @@ fn finalized_psbt_from_hex(current_b64: &str, raw_hex: &str) -> std::result::Res
         .map_err(|e| ApiError::bad_request(format!("invalid transaction: {e}")))?;
     if tx.input.iter().all(|i| i.witness.is_empty() && i.script_sig.is_empty()) {
         return Err(ApiError::bad_request("transaction has no signatures (empty witness)"));
+    }
+    // A raw transaction is final or it is nothing: an unsigned coin beside signed ones is not
+    // a partial result (a PSBT is).
+    if let Some(i) = tx.input.iter().position(|i| i.witness.is_empty() && i.script_sig.is_empty()) {
+        return Err(ApiError::bad_request(format!(
+            "input {i} of the pasted transaction is not signed — REJECTED, nothing recorded")));
     }
     let mut psbt: Psbt = current_b64
         .trim()
@@ -10666,6 +11293,61 @@ mod tests {
         assert_eq!(problems(&ctx(vec!["192.168.1.20:4080".into()])), 0, "the vault remembers it was the price server");
     }
 
+    /// D176: an hour with few beats says why. The digest counts the time the beats took: when
+    /// they filled the hour, the scheduler ran and the node was slow (a note); when they did
+    /// not, it stood still (a problem). A digest of an older version cannot tell.
+    #[test]
+    fn few_beats_are_a_slow_node_or_a_scheduler_that_stood_still() {
+        let digest = |beats: &str| format!("since=0 until=3600 {beats} beats_failed=0 unauthorized_requests=0 log_rows_suppressed=0 contacts=0");
+        let item = |beats: &str| -> Option<(String, String)> {
+            let (_d, s) = report_store(&[("vault.opened", "mean_gap_secs=60"), ("app.digest", &digest(beats)), ("vault.locked", "")]);
+            let (attention, _) = attention_report(&s, &[], &ReportContext::default()).unwrap();
+            let items = attention["items"].as_array().unwrap();
+            assert!(items.len() <= 1, "{items:?}");
+            items.first().map(|i| (i["level"].as_str().unwrap().to_string(), i["why"].as_str().unwrap().to_string()))
+        };
+        let (level, why) = item("beats=6 beat_secs=3240 slowest_beat_secs=660").unwrap();
+        assert_eq!(level, "note", "{why}");
+        assert_eq!(why, "the scheduler ran slowly: 6 beat(s) in 1h 0m, because each beat took long. Most likely the server balances are read from answered slowly or not at all");
+        let (level, why) = item("beats=6 beat_secs=30 slowest_beat_secs=8").unwrap();
+        assert_eq!(level, "problem", "{why}");
+        assert_eq!(why, "the scheduler stood still for part of the time: 6 beat(s) in 1h 0m where at least 40 were due");
+        let (level, why) = item("beats=6").unwrap();
+        assert_eq!(level, "problem", "{why}");
+        assert_eq!(why, "few scheduler beats: 6 in 1h 0m where at least 40 were due. Either the server balances are read from answered slowly or the scheduler stood still; this version did not record which");
+        assert_eq!(item("beats=55 beat_secs=300 slowest_beat_secs=20"), None);
+        let (level, why) = item("beats=0 beat_secs=3600 slowest_beat_secs=7200").unwrap();
+        assert_eq!(level, "problem", "a beat of two hours is stuck, not slow: {why}");
+    }
+
+    /// D176: a node that stops answering many times is one item with the count and the longest
+    /// time, not one item for each; a single one says how long it was.
+    #[test]
+    fn outages_of_the_read_server_are_one_item() {
+        let (_d, s) = report_store(&[]);
+        let probe = |at: i64, outcome: &str| {
+            s.conn().execute("INSERT INTO events (kind, detail, created_at) VALUES ('chain.probe', ?1, ?2)",
+                rusqlite::params![format!("reads={outcome} tor=not_checked"), at]).unwrap();
+        };
+        let items = || {
+            let (attention, _) = attention_report(&s, &[], &ReportContext::default()).unwrap();
+            attention["items"].as_array().unwrap().clone()
+        };
+        probe(1_000, "ok");
+        probe(2_000, "failed");
+        assert_eq!(items()[0]["why"], "the server balances are read from stopped answering and has not answered a test since");
+        probe(2_120, "ok");
+        assert_eq!(items()[0]["why"], "the server balances are read from stopped answering for 2m 0s");
+        probe(5_000, "failed");
+        probe(6_080, "ok");
+        probe(9_000, "failed");
+        probe(9_060, "ok");
+        let all = items();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0]["why"], "the server balances are read from stopped answering 3 times, the longest for 18m 0s");
+        assert_eq!((all[0]["level"].as_str(), all[0]["at"].as_i64()), (Some("note"), Some(9_000)), "dated by the newest");
+    }
+
     /// D93: the attention list is what a reader looks at first — events of the kinds worth
     /// a look, by level; a session that ended without a lock; refused opens; a digest that
     /// shows failed beats, tokenless requests or a stalled heartbeat; and a connection
@@ -10707,7 +11389,7 @@ mod tests {
         let (problems, notes) = (whys("problem"), whys("note"));
         assert_eq!(problems.len(), 3, "{problems:?}");
         assert!(problems.iter().any(|w| w == "the server failed a request"));
-        assert!(problems.iter().any(|w| w.contains("only 3 beat(s) in 3600 s where at least 40 were due")), "{problems:?}");
+        assert!(problems.iter().any(|w| w.contains("few scheduler beats: 3 in 1h 0m where at least 40 were due")), "{problems:?}");
         assert!(problems.iter().any(|w| w.contains("connected to 93.184.216.34:50001 without Tor")), "{problems:?}");
         assert_eq!(notes.len(), 7, "{notes:?}");
         for expected in ["2 refused attempt(s) to open a vault", "the app logged a warning", "1 scheduler beat(s) ended in an error",

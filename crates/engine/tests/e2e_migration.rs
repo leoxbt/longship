@@ -119,10 +119,12 @@ fn full_migration_end_to_end() {
     let planner_utxos: Vec<InputUtxo> = utxos
         .iter()
         .map(|u| InputUtxo {
+            address: None,
             outpoint: u.outpoint.clone(),
             amount_sats: u.amount_sats,
             script_type: ScriptType::Wpkh,
             confirmations: 1,
+            key_exposure: Default::default(),
         })
         .collect();
 

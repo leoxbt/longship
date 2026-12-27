@@ -1,0 +1,146 @@
+name: image
+
+# Builds the two images of a release for amd64 and arm64: longship (start9/Dockerfile), which the
+# Docker version and the app stores use, and the Docker version's Tor (docker/tor). Publishes them
+# as ghcr.io/<owner>/longship:<version> and ghcr.io/<owner>/longship-tor:<version>, and gives the
+# release's compose.yaml, which names both by digest, as the artifact "compose.yaml".
+#
+# Started by hand on purpose: pushing a tag publishes nothing. Nothing is published before both
+# images passed scripts/docker-check.cjs on both architectures; what is published are those same
+# images, not a second build.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build, e.g. v0.2.0
+        required: true
+
+permissions: {}
+
+# With `shell: bash` a failure inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+env:
+  LONGSHIP: ghcr.io/${{ github.repository_owner }}/longship
+  TOR: ghcr.io/${{ github.repository_owner }}/longship-tor
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: The tag matches Cargo.toml
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG, but Cargo.toml says $version"; exit 1; }
+      - name: Build both images
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # Without the provenance record each image is one plain manifest, which `docker save`
+          # and `docker push` carry unchanged whatever image store the runner's Docker uses.
+          build() {
+            docker buildx build --load --provenance=false --platform "linux/$ARCH" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$@"
+          }
+          build -f start9/Dockerfile --build-arg GIT_COMMIT="$(git rev-parse HEAD)" \
+            -t "$LONGSHIP:${TAG#v}-$ARCH" .
+          build -t "$TOR:${TAG#v}-$ARCH" docker/tor
+      - name: Checks of longship
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: node scripts/docker-check.cjs --no-tor --images "$LONGSHIP:${TAG#v}-$ARCH" "$TOR:${TAG#v}-$ARCH"
+      # When only this step fails, Tor may be out and longship fine: run the failed job again.
+      - name: Checks that need the real Tor network
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: node scripts/docker-check.cjs --only-tor --images "$LONGSHIP:${TAG#v}-$ARCH" "$TOR:${TAG#v}-$ARCH"
+      - name: Keep the checked images for the next job
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: docker save -o "images-$ARCH.tar" "$LONGSHIP:${TAG#v}-$ARCH" "$TOR:${TAG#v}-$ARCH"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ matrix.arch }}
+          path: images-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: images-*
+          merge-multiple: true
+          path: images
+      - name: Load the checked images
+        run: for arch in amd64 arm64; do docker load -i "images/images-$arch.tar"; done
+      - name: Publish both images, each with both architectures under one tag
+        id: publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for name in "$LONGSHIP" "$TOR"; do
+            image="$name:${TAG#v}"
+            docker push "$image-amd64"
+            docker push "$image-arm64"
+            docker buildx imagetools create -t "$image" "$image-amd64" "$image-arm64"
+            docker buildx imagetools inspect "$image"
+          done
+          longship="$(docker buildx imagetools inspect "$LONGSHIP:${TAG#v}" --format '{{.Manifest.Digest}}')"
+          tor="$(docker buildx imagetools inspect "$TOR:${TAG#v}" --format '{{.Manifest.Digest}}')"
+          echo "longship=$LONGSHIP@$longship" >> "$GITHUB_OUTPUT"
+          echo "tor=$TOR@$tor" >> "$GITHUB_OUTPUT"
+      - name: Fill in the release's compose file
+        env:
+          LONGSHIP_IMAGE: ${{ steps.publish.outputs.longship }}
+          TOR_IMAGE: ${{ steps.publish.outputs.tor }}
+        run: |
+          mkdir release
+          node scripts/release-compose.cjs docker/compose.yaml release/compose.yaml "$LONGSHIP_IMAGE" "$TOR_IMAGE"
+          {
+            echo "Published for amd64 and arm64:"
+            echo
+            echo "- \`$LONGSHIP_IMAGE\` (the app stores' packages pin this one)"
+            echo "- \`$TOR_IMAGE\`"
+            echo
+            echo "The release's file is the artifact \`compose.yaml\` of this run, sha256 \`$(sha256sum release/compose.yaml | cut -d' ' -f1)\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compose.yaml
+          path: release/compose.yaml
+          if-no-files-found: error
+          overwrite: true

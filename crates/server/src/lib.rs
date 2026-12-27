@@ -11,6 +11,7 @@ mod connection_test;
 pub mod detect;
 mod diagnostics;
 mod error;
+mod key_visible_result;
 mod pace_card;
 mod password;
 mod prepare;
@@ -18,8 +19,11 @@ mod prepare;
 mod pretend_network;
 mod resume;
 mod routes;
+#[cfg(test)]
+mod scan_ticket_tests;
 mod send_attempt;
 pub mod scheduler;
+mod source_coins;
 mod state;
 pub mod trail;
 mod ui;
@@ -33,16 +37,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
 
-pub use state::{AppState, ChainSettings, FoundServer, StartosBoot};
+pub use state::{AppState, ChainSettings, FoundServer, StartosBoot, DEFAULT_ELECTRUM_URL};
 /// The local-node locality rule (D58), re-exported so the binary can refuse `--electrum-local`
 /// for a public or named host at parse time without a direct `chain` dependency.
 pub use chain::{
     check_broadcast_electrum_url, check_broadcast_electrum_url_for, check_local_electrum_url,
-    default_pool as default_broadcast_pool, parse_pool as parse_broadcast_pool,
+    default_pool as default_broadcast_pool, parse_pool as parse_broadcast_pool, Place,
 };
 /// The Trezor explorer scan with its device boundary injectable (tests stub the device).
 pub use routes::{
@@ -55,6 +60,12 @@ pub use routes::{
     ACCOUNT_CAP,
 };
 pub use error::ApiError;
+
+/// The largest body the two routes that take a signed result accept; every other route keeps
+/// axum's 2 MB. A signed PSBT holds the whole transaction that paid each of its coins: the
+/// largest single send (1,467 single-sig or 950 multisig 2-of-3 coins) of coins that came in
+/// exchange payouts paying 100 addresses is about 6.5 MB. This leaves room for five of those.
+const SIGNED_RESULT_LIMIT: usize = 32 * 1024 * 1024;
 
 /// Build the application router.
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -100,7 +111,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/txs/{id}/build", post(routes::build_tx))
         .route("/txs/{id}/psbt", get(routes::get_psbt))
         .route("/txs/{id}/sign-trezor", post(routes::sign_tx_trezor))
-        .route("/txs/{id}/submit-signed", post(routes::submit_signed))
+        .route("/txs/{id}/submit-signed", post(routes::submit_signed).layer(DefaultBodyLimit::max(SIGNED_RESULT_LIMIT)))
         .route("/txs/{id}/confirm", post(routes::confirm_tx))
         .route("/txs/{id}/retry", post(routes::retry_tx))
         .route("/txs/{id}/send-anyway", post(routes::send_anyway))
@@ -108,7 +119,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // D121: POST runs one batch (a second caller joins it); GET is its progress, no I/O.
         .route("/txs/build-all", get(routes::build_all_status).post(routes::build_all))
         .route("/txs/awaiting", get(routes::list_awaiting))
-        .route("/txs/submit-batch", post(routes::submit_batch))
+        .route("/txs/submit-batch", post(routes::submit_batch).layer(DefaultBodyLimit::max(SIGNED_RESULT_LIMIT)))
         .route("/engine/tick", post(routes::engine_tick))
         .route("/engine/status", get(routes::engine_status))
         .route("/setup/status", get(routes::setup_status))
@@ -152,6 +163,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/vault/create", post(vault::create))
         .route("/vault/lock", post(vault::lock))
         .route("/vault/erase", post(vault::erase))
+        // D181: the open vault as one encrypted file. Bound to its session, unlike the rest here.
+        .route("/vault/backup", get(vault::backup))
         // D122: pause the vault sending in the background and close it (no password).
         .route("/vault/pause-close", post(vault::pause_close))
         // D93: the request log. Added BEFORE the token gate, so it sits inside it — only a
@@ -160,6 +173,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // D122: the locked screen. Between the token check (outside) and the request log
         // (inside): a refused request from a stale tab never reaches the vault's trail.
         .route_layer(middleware::from_fn_with_state(state.clone(), screen_gate))
+        // Ticket 06 (D156): a request acts only on the vault session it names. After the token
+        // check (a bad token is still a 401) and before the locked screen and the request
+        // log: a request of another vault's page leaves no row in the vault that is open.
+        .route_layer(middleware::from_fn_with_state(state.clone(), vault_session_gate))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,
@@ -222,6 +239,10 @@ fn open_while_screen_locked(method: &axum::http::Method, path: &str) -> bool {
     )
 }
 
+/// What a vault route answers behind the locked screen.
+pub(crate) const SCREEN_LOCKED: &str =
+    "the vault is locked — its plan keeps sending in the background; open it with its password to see it";
+
 /// Middleware (D122): while the open vault's screen is locked — its plan sending in the
 /// background — every vault route answers 423 until the password is given again. The
 /// scheduler is not behind this gate (it never goes through the router), so sending,
@@ -236,13 +257,79 @@ async fn screen_gate(
         return (
             axum::http::StatusCode::LOCKED,
             axum::Json(serde_json::json!({
-                "error": "the vault is locked — its plan keeps sending in the background; open it with its password to see it",
+                "error": SCREEN_LOCKED,
                 "screen_locked": true,
             })),
         )
             .into_response();
     }
     next.run(req).await
+}
+
+/// The header a request names its vault session with: the `generation` that
+/// `GET /api/vault/status` (and the answer of an open or a create) gives.
+pub const VAULT_HEADER: &str = "x-longship-vault";
+
+/// The API routes that belong to no open vault, each with its reason. EVERY other route
+/// under `/api` is refused unless the request names the vault session that is open now
+/// ([`vault_session_gate`]): a route added to the table is bound without a line here.
+fn belongs_to_no_vault(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    matches!(
+        (method, path),
+        // How a page learns which vault session is open; the box's Migration health check
+        // reads it with the token alone.
+        (&Method::GET, "/vault/status")
+            // The vault list: asked by a page that has no vault open.
+            | (&Method::GET, "/vault/list")
+            // Opening and creating start a session; both refuse while a vault is open.
+            | (&Method::POST, "/vault/open")
+            | (&Method::POST, "/vault/create")
+            // Erase names its vault and repeats the name: it cannot land in another.
+            | (&Method::POST, "/vault/erase")
+            // Pressed in the vault list, by a page that has no vault open.
+            | (&Method::POST, "/vault/pause-close")
+            // The box's node health check reads it every minute with the token alone.
+            | (&Method::GET, "/chain/status")
+    )
+}
+
+/// Middleware (ticket 06, D156): the server holds one open vault and the token is the same
+/// for every page, so a page names the vault session it opened (the lifecycle generation,
+/// [`VAULT_HEADER`]) with every request, and a request that names another session, or
+/// none, is refused before it reaches a handler. Without it a page left showing vault A,
+/// after another tab locked A and opened B, started B's plan with A's Start button.
+///
+/// The generation moves on every open, create and full close, and not on a screen lock
+/// (D122), so a page whose vault was locked and opened again from another tab while it
+/// sends in the background is still that vault's page.
+///
+/// It is checked as the request arrives, not under the store lock the handler takes
+/// later. A request that arrives under its own vault and then waits (a scan, a device, a
+/// key derivation) is covered by the per-route checks, which stay
+/// ([`AppState::check_generation`]). The scheduler and the server's own tasks send no
+/// request and are not behind this gate.
+async fn vault_session_gate(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if belongs_to_no_vault(req.method(), req.uri().path()) {
+        return next.run(req).await;
+    }
+    let named = req.headers().get(VAULT_HEADER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    let error = match named {
+        Some(generation) if generation == state.generation() => return next.run(req).await,
+        Some(_) => "this page was opened under a vault that is no longer the open one — nothing was done; open your vault again from the vault list",
+        None => "this request does not say which open vault it is for (the X-Longship-Vault header, the generation /api/vault/status gives) — nothing was done",
+    };
+    (
+        axum::http::StatusCode::PRECONDITION_FAILED,
+        axum::Json(serde_json::json!({ "error": error, "vault_changed": true })),
+    )
+        .into_response()
 }
 
 /// Middleware: stamp `Cache-Control: no-store` on every /api response.
@@ -258,6 +345,21 @@ async fn no_store(
     res
 }
 
+/// What a user of the Docker version types, in the folder of the compose file, to get the
+/// page's private link.
+pub const DOCKER_LINK_COMMAND: &str = "docker compose exec longship longship link";
+
+/// What a user of the Docker version types there to put a backup back, with the backup's own
+/// name for `BACKUP.zip`. `docker/compose.yaml` and the guide name the same command.
+pub const DOCKER_RESTORE_COMMAND: &str = "docker compose run --rm --no-deps -v \"./BACKUP.zip:/backup.zip:ro\" longship restore /backup.zip";
+
+// What the vault list and Help both say in the Docker version. One line each: the browser tests
+// read them from here (`scripts/fixtures/page.cjs`).
+pub(crate) const DOCKER_RESTORE_TEXT: &str = "To put a backup back, copy the file into the folder of <code>compose.yaml</code> and run this there, with the file’s own name in place of <code>BACKUP.zip</code>. On Linux, first let longship read it: <code>chmod a+r BACKUP.zip</code>.";
+pub(crate) const DOCKER_NEW_LINK_TEXT: &str = "Every restart of longship makes a new link, and the old one stops working. To print the current one, run this in the folder of <code>compose.yaml</code>:";
+pub(crate) const DOCKER_CONTINUE_OFF_TEXT: &str = "Automatic continue is off: after a restart of longship or of this computer, nothing is sent until you open the vault again with its password. Sends that came due meanwhile move forward together, with the gaps between them kept. To let a plan go on by itself, see the line for it, and its risk, in <code>compose.yaml</code>.";
+pub(crate) const DOCKER_CONTINUE_ON_TEXT: &str = "Automatic continue is on: after a restart of longship or of this computer, a vault whose plan was sending opens again by itself, locked, and the plan goes on. The cost: while a plan sends, the vault’s key is saved beside the vault, so whoever takes this computer or its disk can open that vault, read it, and send the signed transactions that still wait, all at once. They cannot move your coins anywhere else. The key is removed when the plan finishes, when it is paused, or when the vault is closed or erased, and a downloaded backup never holds it.";
+
 /// Run the server on `bind:port`. Blocks until shutdown.
 ///
 /// The token URL is printed ONLY when stdout is a terminal. Redirected stdout (a launcher's
@@ -268,7 +370,10 @@ async fn no_store(
 /// `bind` is `127.0.0.1` in every interactive setup. A non-loopback bind exists ONLY for
 /// running behind a trusted TLS/Tor reverse proxy (e.g. StartOS, which terminates HTTPS/Tor
 /// in front of the container) — the warning below is printed because raw LAN HTTP would
-/// expose the token and every API call in cleartext.
+/// expose the token and every API call in cleartext. The Docker version (`--docker`) binds
+/// every address of its container on purpose, and its compose file publishes the page on
+/// this computer's `127.0.0.1` only: it gets no warning. Docker keeps its output, terminal or
+/// not, so there the token is never printed, and [`DOCKER_LINK_COMMAND`] stands in its place.
 ///
 /// If `tick` is `Some(interval)`, also spawn the scheduler heartbeat — the background loop that
 /// broadcasts due signed txs, confirms landed ones, and prunes spent UTXOs. `interval` is the
@@ -303,7 +408,7 @@ pub async fn run(
     resume::resume_after_restart(&state).await;
     let app = build_router(state.clone());
     let addr = SocketAddr::from((bind, port));
-    if !bind.is_loopback() {
+    if !bind.is_loopback() && !state.is_docker() {
         eprintln!(
             "\n  ⚠ WARNING: binding {bind} (not localhost). Do this ONLY behind a TLS/Tor \
              reverse proxy (e.g. StartOS) — raw LAN HTTP exposes the auth token and every \
@@ -316,7 +421,10 @@ pub async fn run(
     // The fragment token is the ONLY gate on this API — print it only where a human is
     // watching. A non-terminal stdout is being captured to a file that outlives the run
     // and bypasses the 0600 discipline of --token-file (audit N9 / §7 note 43).
-    if std::io::stdout().is_terminal() {
+    if state.is_docker() {
+        println!("\n  longship is running. For the link that opens it, run this in the folder of compose.yaml:\n");
+        println!("    {DOCKER_LINK_COMMAND}\n");
+    } else if std::io::stdout().is_terminal() {
         let url = format!("http://{host}:{port}/#token={}", state.auth_token);
         println!("\n  longship is running. Open this URL in your browser:\n\n    {url}\n");
         println!("  (The URL carries your per-run auth token in the fragment. Keep it private.)\n");

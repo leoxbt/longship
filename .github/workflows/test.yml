@@ -44,3 +44,19 @@ jobs:
             target/ui-smoke
             target/ui-states
           if-no-files-found: ignore
+
+  # The Docker version, from the outside: both images are built and docker/compose.yaml is
+  # started (scripts/docker-check.cjs). The part that needs the real Tor network is a step of
+  # its own: when only that one fails, Tor may be out and longship fine.
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: checks of longship
+        run: node scripts/docker-check.cjs --no-tor
+      - name: checks that need the real Tor network
+        run: node scripts/docker-check.cjs --only-tor

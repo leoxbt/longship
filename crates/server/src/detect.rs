@@ -56,9 +56,10 @@ pub struct DetectedCandidate {
     pub url: String,
     pub local: bool,
     pub note: String,
-    /// The address a browser opens for this explorer. Equals `url` except for the StartOS
-    /// Mempool, whose `url` is the container bridge: there it is `--startos-mempool-link`,
-    /// or null when the wrapper gave none. Null for a node.
+    /// The address a browser opens for this explorer. Equals `url` except where only the
+    /// server can use that one: the StartOS Mempool, whose `url` is the container bridge, has
+    /// `--startos-mempool-link` here, or null when the wrapper gave none; a Mempool on the
+    /// computer the Docker version runs on has a `localhost` address. Null for a node.
     pub link_url: Option<String>,
 }
 
@@ -96,6 +97,8 @@ pub struct DetectConfig {
     /// `Some` when the process runs as a StartOS service (`--startos`): only the saved own
     /// node, the one offered and the Mempool the wrapper named are tried, none of the fixed targets.
     pub startos: Option<crate::state::StartosBoot>,
+    /// In the Docker version the user's computer is tried by its Docker name.
+    pub place: chain::Place,
 }
 
 /// True iff `ip` is strictly local or private:
@@ -298,7 +301,7 @@ fn parse_startos_mempool_url(raw: &str) -> Result<(String, u16), String> {
     if authority.is_empty() || authority.contains(['/', '?', '#', '@']) || authority.chars().any(char::is_whitespace) {
         return Err(format!("'{url}' must be just http://ip[:port], with no path, credentials, query or fragment"));
     }
-    if let Some(port) = chain::startos_port(authority) {
+    if let Some(port) = chain::HostName::StartOs.port(authority) {
         return Ok((chain::STARTOS_HOST.to_string(), port));
     }
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
@@ -336,7 +339,12 @@ pub fn build_targets(config: &DetectConfig) -> Vec<DetectTarget> {
     let mut targets = Vec::new();
     let mut seen: HashSet<(CandidateKind, String, u16)> = HashSet::new();
 
+    let docker = config.place == chain::Place::DockerVersion;
     let mut push = |kind: CandidateKind, preset: CandidatePreset, label: &str, host: String, port: u16| {
+        // In the Docker version loopback is the container's own.
+        if docker && chain::is_loopback_host(&host) {
+            return;
+        }
         if seen.insert((kind, host.to_ascii_lowercase(), port)) {
             targets.push(DetectTarget {
                 kind,
@@ -389,6 +397,27 @@ pub fn build_targets(config: &DetectConfig) -> Vec<DetectTarget> {
     };
 
     // 2. Electrum TCP targets: network-matched localhost, umbrel.local, and distinct host_hint.
+    //    The Docker version reaches its computer by name, for a node and for a Mempool, and
+    //    `umbrel.local` may not resolve there.
+    if docker {
+        push(
+            CandidateKind::Electrum,
+            CandidatePreset::Localhost,
+            "This computer",
+            chain::DOCKER_HOST.into(),
+            default_localhost_electrum_port(config.network),
+        );
+        for port in [3006, 4080] {
+            push(
+                CandidateKind::Explorer,
+                CandidatePreset::Localhost,
+                "Mempool on this computer",
+                chain::DOCKER_HOST.into(),
+                port,
+            );
+        }
+        return targets;
+    }
     push(
         CandidateKind::Electrum,
         CandidatePreset::Localhost,
@@ -550,16 +579,27 @@ fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
-/// The address a found node is offered at: the one that was connected to, except the StartOS
-/// bridge by name, which is offered as the vault saves it.
+/// The address a found node is offered at: the one that was connected to, except an accepted
+/// name (`chain::HostName`), which is offered as the vault saves it.
 pub fn electrum_candidate_url(target_host: &str, addr: SocketAddr) -> String {
-    if target_host == chain::STARTOS_HOST {
+    if chain::HostName::of(target_host).is_some() {
         return format!("tcp://{target_host}:{}", addr.port());
     }
     match addr.ip() {
         IpAddr::V4(v4) => format!("tcp://{v4}:{}", addr.port()),
         IpAddr::V6(v6) => format!("tcp://[{v6}]:{}", addr.port()),
     }
+}
+
+/// The two addresses of a found explorer: the one longship asks and the one a browser opens.
+/// They differ for the computer the Docker version runs on, whose name only containers know.
+pub fn explorer_candidate_urls(target_host: &str, connected: SocketAddr) -> (String, String) {
+    if chain::HostName::of(target_host) == Some(chain::HostName::Docker) {
+        let port = connected.port();
+        return (format!("http://{target_host}:{port}"), format!("http://localhost:{port}"));
+    }
+    let url = format_explorer_url(target_host, connected);
+    (url.clone(), url)
 }
 
 fn format_explorer_url(target_host: &str, connected: SocketAddr) -> String {
@@ -619,6 +659,7 @@ async fn probe_one(target: DetectTarget) -> ProbeOutcome {
             let note = if unbracket_host(&target.host).eq_ignore_ascii_case(&ip_text)
                 || target.host.eq_ignore_ascii_case("localhost")
                 || chain::is_startos_host(&target.host)
+                || chain::HostName::of(&target.host).is_some()
             {
                 banner
             } else {
@@ -648,12 +689,12 @@ async fn probe_one(target: DetectTarget) -> ProbeOutcome {
             let Ok(height) = parse_mempool_tip_height(&resp) else {
                 return ProbeOutcome::NoAnswer;
             };
-            let url = format_explorer_url(&target.host, connected);
+            let (url, link) = explorer_candidate_urls(&target.host, connected);
             ProbeOutcome::Answered(DetectedCandidate {
                 kind: CandidateKind::Explorer,
                 preset: target.preset,
                 label: target.label,
-                link_url: Some(url.clone()),
+                link_url: Some(link),
                 url,
                 local: true,
                 note: format!("block {}", format_thousands(height)),

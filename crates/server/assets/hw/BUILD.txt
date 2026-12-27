@@ -1,4 +1,4 @@
-bhwi 197ec97807b6cbc68504297eafc17eba0a2d46cf + 0001-bhwi-wasm-trezor-over-webusb.patch 0002-bhwi-trezor-host-protocol-safe-7.patch 0003-bhwi-wasm-ledger-any-product-name.patch
-built 2026-12-17T20:42:56Z with rustc 1.97.1 (8bab26f4f 2026-07-14) / wasm-bindgen 0.2.121
-122cef0981f75d0832cc5df1372367ff9524d79171c216a9276940e084ccb42f  bhwi_wasm.js
-c679f7042833af41ef3b9f1ebc81aa8a0b20d41174eabce60664e92d5de4dc2e  bhwi_wasm_bg.wasm
+bhwi 197ec97807b6cbc68504297eafc17eba0a2d46cf + 0001-bhwi-wasm-trezor-over-webusb.patch 0002-bhwi-trezor-host-protocol-safe-7.patch 0003-bhwi-wasm-ledger-any-product-name.patch 0004-bhwi-trezor-fingerprint-from-an-account-key.patch 0005-bhwi-trezor-account-key-label-follows-the-path.patch
+built 2026-12-26T11:44:49Z with rustc 1.97.1 (8bab26f4f 2026-07-14) / wasm-bindgen 0.2.121
+d30dbc09cbba0cde9dd25f962584e886b01b6a6fc9dce755b095af3c16903609  bhwi_wasm.js
+5581fe325de66d4ce1b9c66f429b01264c4299d6c93666808245042373535bbc  bhwi_wasm_bg.wasm

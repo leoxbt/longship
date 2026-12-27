@@ -4,7 +4,7 @@ Read this before moving real funds. It states plainly what longship does and doe
 
 ## the core truth
 
-Every transaction is public on-chain. Moving BTC from seed A to seed B always produces visible transactions; there is no way to teleport value without them.
+Every transaction is public on-chain. Moving BTC from one wallet to another always produces visible transactions; there is no way to teleport value without them.
 
 - A **direct sweep** (all old coins into one new address in one transaction) is a 100% link.
 - **Sending on a fixed schedule** is still linked by timing and amount correlation.
@@ -14,12 +14,31 @@ Total outputs plus fees still equal the migrated inputs. A resourced chain-analy
 
 ## what timing and amount variation do
 
-1. **One old coin per transaction, no change.** Every migration transaction spends one old UTXO completely into fresh destination outputs plus fee. The migration adds zero new old-side co-spend links.
-2. **Per-transaction amount decorrelation (not in aggregate).** By default, each coin is split into 1–4 non-round outputs that never repeat across the plan. The output count is one random draw per coin (mostly 2, sometimes 1 or 3, rarely 4) that ignores both the coin's size and your pace, so it leaks neither. No split output is smaller than the smallest-output floor (0.0005 BTC by default), so coins under twice that floor move whole. If you choose whole-coin mode, each coin moves to one destination address minus its fee and amount decorrelation does not apply.
-3. **Poisson timing with no clock grid.** Send windows are drawn from truncated-exponential gaps scaled by your pace, in a shuffled order. The scheduler's own beat gap is also a fresh random draw (30–90 s at the default 60 s mean), so send instants do not sit on a fixed clock grid. After downtime (sleep or restart), remaining windows are re-anchored with their planned gaps intact and never drained in a burst.
+1. **One old address per transaction, no change.** Coins on one address move together; coins on different addresses never do. Every migration transaction spends the coins of one old address (most often a single coin) completely into fresh destination outputs plus fee. The shared address already links its coins, so spending them together adds no new link between them, and none of them waits behind a public key the first send has just shown. An address whose transaction would be too big to relay (from 1,468 coins on Native SegWit) leaves in several sends next to each other. A coin that is unconfirmed, too small for its own fee or not selected stays behind, and the plan says so.
+2. **Per-transaction amount decorrelation (not in aggregate).** By default, what each transaction moves is split into 1–4 non-round outputs that never repeat across the plan. The output count is one random draw per transaction (mostly 2, sometimes 1 or 3, rarely 4) that ignores both the amount and your pace, so it leaks neither. No split output is smaller than the smallest-output floor (0.0005 BTC by default), so an amount under twice that floor moves whole. If you choose whole-coin mode, each transaction pays one destination address minus its fee (the coins of one old address arrive as one) and amount decorrelation does not apply.
+3. **Poisson timing with no clock grid.** Send windows are drawn from truncated-exponential gaps scaled by your pace, in a shuffled order. With **Send key-visible coins first** switched on, the coins with a visible key and those not known go first, shuffled among themselves, then the rest, shuffled; a change of pace keeps that order. The scheduler's own beat gap is also a fresh random draw (30–90 s at the default 60 s mean), so send instants do not sit on a fixed clock grid. After downtime (sleep or restart), remaining windows are re-anchored with their planned gaps intact and never drained in a burst.
 4. **Fresh destination address per output.** Destination addresses are never reused within a plan or across plans. Drawn addresses are checked on-chain for prior history before a plan commits, and re-checked right before each send when reading from your own node. (An address paid from outside the plan after its transaction has already gone out cannot be undone — do not hand out receive addresses from the destination wallet while a plan is running.)
 5. **Per-transaction fee jitter around one snapshot.** Each transaction's fee rate is jittered ±25% around the market estimate at planning time, drawn inside its floor and ceiling rather than clamped onto shared edges. Sub-1 sat/vB markets are honored down to 0.1 sat/vB rather than lifted to a flat 1 sat/vB. Fees are fixed at signing; there is deliberately no RBF, because fee replacement links the cluster.
 6. **`nLockTime = 0` on every transaction.** A shared build-time tip height across transactions broadcast over days is a strong "created together, spread on a schedule" fingerprint. Zero is the largest anonymity set.
+
+## visible keys
+
+After a scan each source coin has one of three labels.
+
+- **Key visible:** its address has been spent from before (for a multisig, its script was shown), or the address is Taproot, which shows its key on arrival.
+- **Key hidden:** no spend from its address was found, so the chain shows only a hash of its key until the coin is spent.
+- **Key exposure not known:** the check did not finish for this coin. Scan again.
+
+**The check costs no privacy.** It reads the transactions a normal scan already fetches and asks the read server for nothing more.
+
+**What it cannot see:** forks such as Bitcoin Cash, where the same key may have been shown; an xpub you shared; and whatever the read server leaves out. A server that hides a spend makes a visible key read as hidden.
+
+**Two costs of moving such coins.**
+
+1. **A send with several coins looks different from the others.** Most sends of a plan spend one coin, so one that spends several coins of one address stands out. It shows nothing new about those coins, which their address already links.
+2. **The switch makes the order a hint.** With **Send key-visible coins first** on, an observer who sees which addresses had been spent from before can read the order as a sign that these sends belong together. It is off by default; without it the order is one full shuffle.
+
+**What moving does not do.** longship is not quantum-proof. A hidden key shows when the coin is spent, a Taproot destination shows its keys as soon as coins arrive, and another move will probably be needed once Bitcoin has new signatures.
 
 ## network layer: who sees what
 
@@ -35,7 +54,7 @@ On-chain variation affects what the ledger shows; the network layer decides who 
 ## what this defeats
 
 - Casual and automated block-explorer "follow the money" linkage between the old and new seeds.
-- Common-input-ownership clustering of your old coins (none are ever co-spent).
+- Common-input-ownership clustering of your old addresses (coins of two addresses are never spent together).
 - Per-transaction amount matching and destination address reuse.
 - Clock-grid and burst detection of sends.
 - IP-level linkage of your addresses to you (with your own node or Tor), and a single server seeing every broadcast (with a broadcast pool or `-privatebroadcast`).
@@ -43,17 +62,18 @@ On-chain variation affects what the ledger shows; the network layer decides who 
 ## what an observer still learns
 
 - **The aggregate is exact.** Per transaction, outputs plus fee equal the input to the sat. Across the migration, total new outputs plus total fees equal the old wallet's migrated balance exactly. Whole-coin plans and 1-output transactions pass their input straight through minus a small fee.
-- **The transactions group as one event.** The whole plan is priced from one market snapshot and never re-priced, so over days every transaction sits inside a ±25% envelope of one stale rate. Combined with 100% single-input funding transactions, a resourced analyst can cluster the set.
+- **The transactions group as one event.** The whole plan is priced from one market snapshot and never re-priced, so over days every transaction sits inside a ±25% envelope of one stale rate. Combined with funding transactions that each spend one old address and leave no change, a resourced analyst can cluster the set.
+- **Which send held several coins, and perhaps which went first.** See [visible keys](#visible-keys).
 - **Your awake hours and time zone.** Sends happen only while the machine is awake, and the schedule is not biased to active hours. Over a days-long migration, your sleep hours and a time-zone band are recoverable from the send times.
 - **Multisig scripts announce themselves.** A P2WSH multisig destination produces distinguishable 32-byte `bc1q…` outputs; a P2WSH multisig source reveals its `k`-of-`n` script in every input witness. Neither can be hidden on-chain.
-- **The destination wallet is classifiable.** Consecutive funded-from-zero indices, single-input funders, non-round unique amounts, and one fee band make a destination wallet with ten or more outputs classifiable as a scheduled migration. Anyone you show it to — by deposit or by xpub — can read that and enumerate the old coins through the funding transactions.
+- **The destination wallet is classifiable.** Consecutive funded-from-zero indices, funders that each spend one old address, non-round unique amounts, and one fee band make a destination wallet with ten or more outputs classifiable as a scheduled migration. Anyone you show it to — by deposit or by xpub — can read that and enumerate the old coins through the funding transactions.
 - **Dormancy break.** Old coins moving at all is an observable signal.
 - **A lying chain server, past a point.** Confirmations are verified by merkle proof against linked headers with valid proof-of-work and a mainnet difficulty floor (`1e12`, roughly 1% of real per-header work, without retarget, `bits`-consistency, or timestamp checks). A forged 12–18 header chain costs tens of thousands of dollars of rented hashing, not a nation-state budget, and a stale-but-valid branch is not caught. Funds cannot be stolen this way, but a false confirmation could be shown. The remedy is your own node; longship deliberately does not cross-check a second public server, which would hand your address set to another operator.
 - **Endpoint compromise.** A compromised host, browser profile, or hardware signer defeats every on-chain measure.
 
 ## what you do next can undo the migration
 
-1. **Never spend outputs from two different old coins in one transaction.** That single spend proves both old coins had one owner and that the new wallet is that owner, transitively across later co-spends. Export the BIP-329 wallet labels (`<source wallet> · <old coin> · <part>`), import them into your destination wallet, and keep old coins separated. If you must consolidate, do so deliberately or through a CoinJoin.
+1. **Never spend outputs from two different sends in one transaction.** That single spend proves the old coins behind both had one owner and that the new wallet is that owner, transitively across later co-spends. Export the BIP-329 wallet labels (`<source wallet> · <old coin> · <part>`; coins that moved together are all named), import them into your destination wallet, and keep outputs of different sends separated. If you must consolidate, do so deliberately or through a CoinJoin.
 2. **Do not deposit straight to a KYC service** from the destination wallet if you are separating from the old cluster. A direct deposit links your identity to the funding transaction and back to the old coin and its history. Put a privacy hop in between first.
 3. **Do not share the destination xpub** and do not hand out receive addresses from the destination wallet until the plan completes.
 

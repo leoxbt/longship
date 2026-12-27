@@ -5,8 +5,9 @@
 //
 // What it covers
 //   - two NEW Bitcoin Core descriptor wallets (e2e-old-<ts>, e2e-new-<ts>) whose account tpubs
-//     are imported into longship; 8–12 uneven coins (--scale N for more) funded to the old one
-//     in three mined batches;
+//     are imported into longship. The old one holds 10 uneven coins on addresses of their own
+//     (--scale N for more) and 8 more on three shared addresses, funded in mined batches. Five
+//     of its addresses, two of the shared ones among them, were spent from before (key-exposure);
 //   - the real UI: create the vault on the welcome screen (Regtest), Connect (own node,
 //     Save & test must pass), Source (paste tpub: coins found), Destination (paste tpub: first
 //     address matches Core), Coins (chart + list, counts match the funding), Pace (dial, trade-
@@ -23,6 +24,14 @@
 //     that rejects one transaction three times (the row fails, the Overview offers Retry, the
 //     real Retry button re-sends it), pause / resume (nothing moves while paused; the manual
 //     tick button says so), the completed + verified outcome, the six-block watch.
+//   - key exposure (key-exposure 12): the source card, the coin list and the API name exactly the
+//     addresses the chain shows a spend from; one tick takes all coins of an address; the plan
+//     has "Send key-visible coins first" on, one send per address; Change pace midway, through
+//     the real card, after which the heartbeat sends the first one at the window the card showed;
+//     the completion screen says what moved off visible keys. At the end the BLOCKS are read
+//     (scripts/fixtures/chain-audit.cjs, bitcoind only): no transaction combines two addresses,
+//     each address left in one transaction, every key-visible address before every other one. At
+//     the start the same reading of a bad history made with Core must find each of those faults.
 //   Screenshots per phase land in <target>/e2e-regtest/shots/; a phase table prints at the end
 //   and the exit code is non-zero on any failed check or page error.
 //
@@ -39,7 +48,8 @@
 //       [--port 8821] [--tick-secs 2] [--keep-server]
 // Needs: the regtest stack (scripts/regtest-stack.sh up), the longship binary at
 // $CARGO_TARGET_DIR/debug/longship (default target/debug/longship), Playwright with Chromium,
-// bitcoin-cli, Node 20+. Runtime: about 1 minute at the default scale, 2.5 minutes at --scale 40.
+// bitcoin-cli, Node 20+. Runtime: about 5 minutes at the default scale, up to 4 of them
+// waiting for the window Change pace set; 2 minutes more at --scale 40.
 // It creates Core wallets with an e2e- prefix (unloaded at the end, kept on disk) and spends
 // from the "miner" wallet only; the stack is left running.
 'use strict';
@@ -48,6 +58,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
+const { chainAudit, keysShownIn, provesItCanFail, spendCoins } = require('./fixtures/chain-audit.cjs');
 
 let chromium;
 try { ({ chromium } = require('playwright')); }
@@ -70,7 +81,7 @@ const DATADIR = process.env.BITCOIN_REGTEST_DATADIR || path.join(os.homedir(), '
 const CLI = ['/opt/homebrew/bin/bitcoin-cli', '/opt/homebrew/opt/bitcoin/bin/bitcoin-cli', '/usr/local/opt/bitcoin/bin/bitcoin-cli'].find(p => fs.existsSync(p)) || 'bitcoin-cli';
 const ELECTRS_PORT = 60401, PROXY_PORT = 60499;
 const STAMP = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-const OLD = `e2e-old-${STAMP}`, NEW = `e2e-new-${STAMP}`, VAULT = `e2e-${STAMP}`;
+const OLD = `e2e-old-${STAMP}`, NEW = `e2e-new-${STAMP}`, CONTROL = `e2e-control-${STAMP}`, VAULT = `e2e-${STAMP}`;
 const PASSWORD = `regtest-e2e-Vault-${STAMP}-7Qx`;
 
 // ---------- bookkeeping ----------
@@ -103,7 +114,7 @@ const btc8 = sats => (sats / 1e8).toFixed(8);
 // ---------- bitcoin-cli ----------
 function cli(wallet, ...args) {
   const out = execFileSync(CLI, ['-regtest', `-datadir=${DATADIR}`, ...(wallet ? [`-rpcwallet=${wallet}`] : []), ...args.map(String)],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 }).trim();
   try { return JSON.parse(out); } catch { return out; }
 }
 function electrum(method, params = [], port = ELECTRS_PORT) {
@@ -162,7 +173,10 @@ function startProxy() {
 // ---------- the longship server ----------
 let TOKEN, server, serverLog;
 async function api(p, opts = {}) {
-  const r = await fetch(`http://127.0.0.1:${PORT}/api${p}`, { ...opts, headers: { 'x-longship-token': TOKEN, 'content-type': 'application/json', ...(opts.headers || {}) } });
+  // Every vault route wants the open vault session named (vault-and-scan-follow-ups 06): the
+  // generation /vault/status gives, read for each request so a lock, an open and a restart are followed.
+  const session = await fetch(`http://127.0.0.1:${PORT}/api/vault/status`, { headers: { 'x-longship-token': TOKEN } }).then(s => s.json()).catch(() => ({}));
+  const r = await fetch(`http://127.0.0.1:${PORT}/api${p}`, { ...opts, headers: { 'x-longship-token': TOKEN, 'x-longship-vault': String(session.generation), 'content-type': 'application/json', ...(opts.headers || {}) } });
   const text = await r.text();
   let body; try { body = JSON.parse(text); } catch { body = text; }
   if (!r.ok && !opts.allowError) throw new Error(`${opts.method || 'GET'} ${p} → ${r.status} ${typeof body === 'object' ? JSON.stringify(body) : body}`);
@@ -204,6 +218,20 @@ function coinAmounts(n) {
     seen.add(sats); out.push(sats);
   }
   return out;
+}
+
+// The old wallet's addresses: SCALE with one coin each, then three that hold several. `spent`
+// ones are spent from before the plan, so the chain shows their key.
+const SHARED = [
+  { coins: 3, spent: false },
+  { coins: 3, spent: true },
+  { coins: 2, spent: true },
+];
+const SPENT_SINGLES = Math.min(3, SCALE);
+function layout() {
+  const singles = Array.from({ length: SCALE }, (_, i) => ({ coins: 1, spent: i < SPENT_SINGLES }));
+  const all = [...singles, ...SHARED], amounts = coinAmounts(all.reduce((a, x) => a + x.coins, 0));
+  return all.map(x => ({ ...x, address: cli(OLD, 'getnewaddress', '', 'bech32'), amounts: amounts.splice(0, x.coins) }));
 }
 
 // ---------- the browser ----------
@@ -327,25 +355,48 @@ async function main() {
   const proxy = await startProxy();
   log(`  proxy 127.0.0.1:${PROXY_PORT} → electrs :${ELECTRS_PORT}`);
 
+  // ---- the chain checks themselves: they must find the faults of a bad history ----
+  setPhase('chain checks can fail');
+  const bad = await provesItCanFail({ cli, wallet: CONTROL, mine });
+  check('a bad history is caught: combined, split, out of order, not sent', bad.on.join() === 'address-split,combined,not-sent,order', bad.on.join(' · '));
+  check('the order counts only for a plan that promises it', bad.off.join() === 'address-split,combined,not-sent', bad.off.join(' · '));
+
   // ---- the two Core wallets and the funding ----
   setPhase('funding');
   for (const w of [OLD, NEW]) cli(null, '-named', 'createwallet', `wallet_name=${w}`, 'descriptors=true');
   const oldKey = descriptorOf(OLD), newKey = descriptorOf(NEW);
   log(`  old ${oldKey.fingerprint} ${oldKey.tpub.slice(0, 12)}… · new ${newKey.fingerprint} ${newKey.tpub.slice(0, 12)}…`);
-  const amounts = coinAmounts(SCALE), funded = new Map();
+  const book = layout(), addresses = book.map(x => x.address), SENDS = book.length;
+  const COINS = book.reduce((a, x) => a + x.coins, 0);
+  // Before anything else, the `spent` addresses get a coin each and spend it: their key shows.
+  const spentBefore = book.filter(x => x.spent).map(x => x.address);
+  cli('miner', 'sendmany', '', JSON.stringify(Object.fromEntries(spentBefore.map((a, i) => [a, btc8(200_000 + i * 1_000)]))));
+  const fundedFrom = await mine(1), away = cli('miner', 'getnewaddress', '', 'bech32');
+  for (const u of cli(OLD, 'listunspent')) spendCoins(cli, OLD, [u], away);
+  await mine(1);
+  must('the old wallet starts empty', cli(OLD, 'listunspent', 0).length === 0);
+  // The coins of the plan. A shared address gets one coin per batch: Core pays it once at a time.
   const batches = 3;
   for (let b = 0; b < batches; b++) {
-    const slice = amounts.filter((_, i) => i % batches === b);
-    if (!slice.length) continue;
     const pay = {};
-    for (const sats of slice) { const a = cli(OLD, 'getnewaddress', '', 'bech32'); pay[a] = btc8(sats); funded.set(a, sats); }
-    cli('miner', 'sendmany', '', JSON.stringify(pay));
+    book.forEach((x, i) => { const n = x.coins === 1 ? (i % batches === b ? 0 : -1) : b; if (n >= 0 && n < x.coins) pay[x.address] = btc8(x.amounts[n]); });
+    if (Object.keys(pay).length) cli('miner', 'sendmany', '', JSON.stringify(pay));
     await mine(1);
   }
   const unspent = cli(OLD, 'listunspent');
-  const totalSats = amounts.reduce((a, b) => a + b, 0);
-  must('funding confirmed on the old wallet', unspent.length === SCALE && unspent.every(u => u.confirmations >= 1), `${unspent.length} coins, ${btc8(totalSats)} BTC, confirmations ${[...new Set(unspent.map(u => u.confirmations))].join('/')}`);
-  const fundedOutpoints = new Set(unspent.map(u => `${u.txid}:${u.vout}`));
+  const totalSats = book.reduce((a, x) => a + x.amounts.reduce((b, c) => b + c, 0), 0);
+  must('funding confirmed on the old wallet', unspent.length === COINS && unspent.every(u => u.confirmations >= 1), `${unspent.length} coins, ${btc8(totalSats)} BTC, confirmations ${[...new Set(unspent.map(u => u.confirmations))].join('/')}`);
+  const coinAt = new Map(unspent.map(u => [`${u.txid}:${u.vout}`, { address: u.address, sats: Math.round(u.amount * 1e8) }]));
+  const sorted = a => [...a].sort((x, y) => x - y).join();
+  must('every address holds the coins meant for it', book.every(x => sorted([...coinAt.values()].filter(c => c.address === x.address).map(c => c.sats)) === sorted(x.amounts)), `${COINS} coins on ${SENDS} addresses`);
+  const planFrom = cli(null, 'getblockcount') + 1;
+  // Which keys show, read from the blocks; everything below compares longship with this.
+  const visible = keysShownIn(cli, fundedFrom, planFrom - 1, addresses);
+  must('the blocks show a spend from exactly the addresses spent from', [...visible].sort().join() === [...spentBefore].sort().join(), `${visible.size} of ${SENDS} addresses`);
+  const visibleCoins = [...coinAt.values()].filter(c => visible.has(c.address)), visibleSats = visibleCoins.reduce((a, c) => a + c.sats, 0);
+  // The addresses of one of longship's transactions, looked up in Core's own coin list.
+  const addressesOf = t => [...new Set(t.inputs.map(i => coinAt.get(i.outpoint)?.address))];
+  const isVisible = t => addressesOf(t).some(a => visible.has(a));
   const newFirst = cli(null, 'deriveaddresses', newKey.desc, '[0,0]')[0];
 
   // ---- the server and the browser ----
@@ -429,12 +480,14 @@ async function main() {
   await page.locator('#old-import-key').click();
   await page.waitForFunction(() => /Found \d+ coins?/.test(document.getElementById('old-msg').textContent), null, { timeout: 120000 });
   const foundN = +(/Found (\d+) coins?/.exec(await text('#old-msg'))[1]);
-  check('import scan found every funded coin', foundN === SCALE, `${foundN} of ${SCALE}`);
+  check('import scan found every funded coin', foundN === COINS, `${foundN} of ${COINS}`);
   await page.waitForFunction(b => document.getElementById('old-headline').textContent.includes(b), btc8(totalSats), { timeout: 30000 });
-  check('headline shows the amount found', new RegExp(`${btc8(totalSats)}.*BTC`).test(await text('#old-headline')) && new RegExp(`${SCALE} coins?`).test(await text('#old-facts')), `${await text('#old-headline')} · ${await text('#old-facts')}`);
+  check('headline shows the amount found', new RegExp(`${btc8(totalSats)}.*BTC`).test(await text('#old-headline')) && new RegExp(`${COINS} coins?`).test(await text('#old-facts')), `${await text('#old-headline')} · ${await text('#old-facts')}`);
   check('facts show the key and fingerprint', new RegExp(`Native SegWit · BIP84 \\(wpkh\\)`).test(await text('#old-captured')) && (await text('#old-captured')).includes(oldKey.fingerprint), await text('#old-captured'));
   const utxos = await api('/wallets/old/utxos');
-  check('API coins match bitcoin-cli listunspent', utxos.length === SCALE && utxos.every(u => fundedOutpoints.has(u.outpoint) && funded.get(u.address) === u.amount_sats), `${utxos.length} outpoints`);
+  check('API coins match bitcoin-cli listunspent', utxos.length === COINS && utxos.every(u => coinAt.get(u.outpoint)?.address === u.address && coinAt.get(u.outpoint).sats === u.amount_sats), `${utxos.length} outpoints`);
+  check('each coin\'s key exposure is what the blocks show', utxos.every(u => u.key_visible === visible.has(u.address)), `${utxos.filter(u => u.key_visible).length} visible, ${utxos.filter(u => u.key_visible === false).length} hidden`);
+  check('the source card says it in one line', (await text('#old-exposure')).startsWith(`Key visible: ${visibleCoins.length} of ${COINS} coins, ${btc8(visibleSats).replace(/0+$/, '')}`), await text('#old-exposure'));
   await shot('source');
   await page.waitForSelector('#wz-3:not(.hidden)');
 
@@ -444,6 +497,7 @@ async function main() {
   await page.locator('#new-xpub').fill(newKey.tpub);
   await page.locator('#new-import-key').click();
   await page.waitForFunction(() => /stored in this vault/.test(document.getElementById('new-status-pill').textContent), null, { timeout: 30000 });
+  await page.getByRole('button', { name: 'Verify on hardware wallet', exact: true }).click(); // D172: the address is shown when asked for
   await page.waitForFunction(a => document.getElementById('new-first-addr')?.textContent === a, newFirst, { timeout: 30000 });
   check('first receive address matches Core deriveaddresses', (await text('#new-first-addr')) === newFirst, newFirst);
   check('the full destination key stays visible', (await page.locator('#new-captured').innerText()).includes(newKey.tpub));
@@ -456,21 +510,41 @@ async function main() {
   if (!(await page.locator('#coins-disclosure').evaluate(el => el.open))) {
     await page.locator('#coins-disclosure > summary').click();
   }
-  await page.waitForFunction(n => document.querySelectorAll('#coin-chart g.coin').length === n, SCALE, { timeout: 30000 });
-  check('one bar per coin', (await count('#coin-chart g.coin')) === SCALE);
-  check('the list opens on the ten largest', (await count('input.pick')) === Math.min(SCALE, 10));
-  if (SCALE > 10) { await page.locator('#coins-more-btn').click(); check('the rest of the list unfolds', (await count('input.pick')) === SCALE); }
-  check('every coin is selected', (await count('input.pick:checked')) === SCALE);
-  check('headline counts the coins and the amount', new RegExp(`${SCALE}.*of ${SCALE} available coins selected.*${btc8(totalSats)}.*BTC`, 's').test(await text('#coins-headline')), (await text('#coins-headline')).replace(/\s+/g, ' '));
-  check('footer counts the coins', new RegExp(`${SCALE} coins`).test(await text('#utxo-list tfoot')));
+  await page.waitForFunction(n => document.querySelectorAll('#coin-chart g.coin').length === n, COINS, { timeout: 30000 });
+  check('one bar per coin', (await count('#coin-chart g.coin')) === COINS);
+  check('the list opens on the ten largest', (await count('input.pick')) === Math.min(COINS, 10));
+  if (COINS > 10) { await page.locator('#coins-more-btn').click(); check('the rest of the list unfolds', (await count('input.pick')) === COINS); }
+  check('every coin is selected', (await count('input.pick:checked')) === COINS);
+  check('headline counts the coins and the amount', new RegExp(`${COINS}.*of ${COINS} available coins selected.*${btc8(totalSats)}.*BTC`, 's').test(await text('#coins-headline')), (await text('#coins-headline')).replace(/\s+/g, ' '));
+  check('footer counts the coins', new RegExp(`${COINS} coins`).test(await text('#utxo-list tfoot')));
   await shot('coins');
+  // One tick takes every coin of the address with it, out and back in (ADR 0001).
+  {
+    const shared = book.find(x => x.coins === 3), op = [...coinAt].find(([, c]) => c.address === shared.address)[0];
+    const pick = page.locator(`#utxo-list input.pick[data-op="${op}"]`);
+    await pick.click();
+    await page.waitForFunction(n => document.querySelectorAll('input.pick:checked').length === n, COINS - 3, { timeout: 5000 });
+    check('unticking one coin takes the three on its address', /These 3 coins share an address, so they move together\./.test(await text('#utxo-sel-bar')), await text('#utxo-sel-bar'));
+    await shot('coins-together');
+    await pick.click();
+    await page.waitForFunction(n => document.querySelectorAll('input.pick:checked').length === n, COINS, { timeout: 5000 });
+    check('ticking it again brings the three back', true);
+    await page.locator('#coin-key-only').click();
+    await page.waitForFunction(n => document.querySelectorAll('input.pick:checked').length === n, visibleCoins.length, { timeout: 5000 });
+    check('"Select only key-visible coins" selects them', true, await text('#utxo-sel-bar'));
+    await page.locator('#coin-mode-all').click();
+    await page.waitForFunction(n => document.querySelectorAll('input.pick:checked').length === n, COINS, { timeout: 5000 });
+  }
   await page.waitForSelector('#wz-5:not(.hidden)');
 
   // ---- 6. pace ----
   setPhase('pace');
   await page.waitForSelector('#dial-chart .wb-trade', { state: 'attached', timeout: 60000 });
   check('trade-off chart drawn', (await count('#dial-chart .wb-panel > svg')) === 3 && (await count('#dial-chart .wb-mark-pt')) === 3);
+  check('the switch is offered, off', await page.locator('#key-first-box').isVisible() && !(await page.locator('#key-first').isChecked()));
+  await page.locator('#key-first').check();
   await page.locator('#dial').fill('2');
+  await page.waitForFunction(() => !/Settings changed/.test(document.getElementById('plan-choice-summary').textContent), null, { timeout: 20000 });
   check('dial reads 2', (await text('#dial-v')) === '2' && /Pace 2 of 10/.test(await text('#plan-choice-summary')), await text('#plan-choice-summary'));
   await page.waitForFunction(() => document.getElementById('dial-preview').textContent.length > 10);
   await shot('pace');
@@ -490,6 +564,7 @@ async function main() {
     const r = await post('/plan/regenerate');
     check('a new draw of the plan', r && r.plan_id != null && r.tx_count === first.tx_count, JSON.stringify(r).slice(0, 200));
     const again = await api('/plan/detail');
+    check('the new draw keeps the switch', first.key_visible_first === true && again.key_visible_first === true);
     check('the new draw moves the same coins', coinsOf(again) === before && again.output_shape === first.output_shape && (await api('/setup/status')).plan.dial === 2, `${again.plan_id} vs ${oldId}`);
     check('the redraw is in the audit log', (await events('plan.redraw')).length === 1);
     await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
@@ -499,10 +574,19 @@ async function main() {
     await page.waitForSelector('#wz-6:not(.hidden)', { timeout: 30000 });
     await page.waitForFunction(n => document.getElementById('p-txs')?.textContent.trim() === String(n) && !document.getElementById('wz-next')?.disabled, again.tx_count, { timeout: 60000 });
     await waitCountUp();
+    check('the Coins headline counts the coins of the saved plan', new RegExp(`^${COINS}\\s+coins in the saved plan`).test(await text('#coins-headline')), (await text('#coins-headline')).replace(/\s+/g, ' '));
+    await shot('plan-locked');
   }
   const plan = await api('/plan'), detail = await api('/plan/detail');
   const N = detail.tx_count;
-  check('one transaction per coin', N === SCALE, `${N} transactions`);
+  // Core's coin list says which address each coin is on; the plan must follow it.
+  check('one transaction per address, with every coin on it', N === SENDS && detail.txs.every(t => { const a = addressesOf(t); return a.length === 1 && t.inputs.length === book.find(x => x.address === a[0])?.coins; })
+    && new Set(detail.txs.map(t => addressesOf(t)[0])).size === N && detail.txs.flatMap(t => t.inputs).length === COINS, `${N} transactions, ${COINS} coins`);
+  const opensLast = txs => Math.max(...txs.map(t => t.not_before)), opensFirst = txs => Math.min(...txs.map(t => t.not_before));
+  {
+    const at = new Map((await api('/txs')).map(t => [t.id, t])), of = f => detail.txs.filter(f).map(t => at.get(t.id));
+    check('the plan opens every key-visible send first', opensLast(of(isVisible)) < opensFirst(of(t => !isVisible(t))), `${of(isVisible).length} visible, then ${N - of(isVisible).length}`);
+  }
   check('review headline matches the plan', (await text('#p-txs')) === String(N), await text('#p-txs'));
   const durText = await text('#p-dur');
   // "19h 33m", "2d 1h", "45m": the page's span words, read back as seconds (rounded to the
@@ -659,6 +743,47 @@ async function main() {
   const cfLines = await consoleLines('tx.confirmed');
   check('Activity console: tx.confirmed line', cfLines.length === 1 && cfLines[0].msg.includes(`id=${idA}`), cfLines[0]?.msg.slice(0, 80));
 
+  // ---- 10a. Change pace midway: the order holds, and the chain sees it at the new window ----
+  setPhase('change pace midway');
+  // The rest of the run lays its own windows (/plan/reschedule), so the send after the change
+  // is left to the heartbeat, at the window the card showed. At pace 1 a schedule usually
+  // starts half an hour out: the card is reopened, as a user can, until one starts within
+  // four minutes (about 1 in 100; opening one takes a fraction of a second).
+  await track();
+  let soon = null, cards = 0;
+  while (!soon && cards < 1000) {
+    cards++;
+    await page.locator('#wz-pace-btn').click();
+    await page.waitForFunction(() => document.getElementById('pace-v').textContent === '2', null, { timeout: 10000 });
+    const answer = page.waitForResponse(r => /\/api\/plan\/pace\?dial=1/.test(r.url()) && r.ok(), { timeout: 10000 });
+    await page.locator('#pace-dial').fill('1');
+    const drawn = await (await answer).json();
+    const wait = drawn.draw.first_send_at - drawn.now;
+    if (wait >= 140 && wait <= 240) soon = drawn.draw;   // under 2 minutes the card draws again
+    else await page.locator('#pace-close-btn').click();
+  }
+  must('the card showed a schedule that starts soon', !!soon, `${cards} cards opened`);
+  await page.waitForFunction(() => !document.getElementById('pace-apply').disabled, null, { timeout: 10000 });
+  check('the card says key-visible coins still go first', /Key-visible coins still go first/.test(await text('#pace-order')), await text('#pace-order'));
+  const listed = await page.$$eval('#pace-preview .pace-sends li', lis => lis.map(li => [+li.dataset.opens, +li.dataset.closes].join(':')));
+  await shot('pace-card');
+  await page.locator('#pace-apply').click();
+  await page.waitForSelector('#modal-root[role="dialog"]', { state: 'visible' });
+  await page.locator('#dlg-yes').click();
+  await page.waitForFunction(() => /Pace changed from 2 to 1/.test(document.getElementById('pace-msg').textContent), null, { timeout: 15000 });
+  await page.locator('#pace-close-btn').click();
+  const repaced = (await api('/txs')).filter(t => t.state === 'signed').sort((a, b) => a.not_before - b.not_before);
+  check('the waiting sends have exactly the windows the card listed', repaced.length === N - 1 && repaced.map(t => `${t.not_before}:${t.not_after}`).join() === listed.join(), `${repaced.length} sends`);
+  const inPlan = new Map(detail.txs.map(t => [t.id, t])), showsKey = t => isVisible(inPlan.get(t.id));
+  check('after Change pace every key-visible send still opens before the others', repaced.some(showsKey) && opensLast(repaced.filter(showsKey)) < opensFirst(repaced.filter(t => !showsKey(t))),
+    repaced.map(t => (showsKey(t) ? 'v' : 'h')).join(''));
+  const next = repaced[0], { t: P } = await waitState(next.id, t => SENT.includes(t.state), 'to go out at its new window', 300000);
+  const paid = cli(null, 'getrawtransaction', P.txid, true).vin.map(i => coinAt.get(`${i.txid}:${i.vout}`)?.address);
+  check('the heartbeat sent the first one, not before its window', P.sent_at >= next.not_before && (await api('/txs')).filter(t => t.state === 'signed').length === N - 2, `${P.sent_at - next.not_before} s after it opened`);
+  check('bitcoind: that transaction spends one address, and its key was visible', new Set(paid).size === 1 && visible.has(paid[0]), `${paid.length} inputs from ${paid[0]}`);
+  await mine(1);
+  await waitConfirmed(next.id);
+
   // ---- 11. a dead server for one send ----
   setPhase('dead server');
   proxy.set('dead');
@@ -772,16 +897,17 @@ async function main() {
 
   // ---- 14. the rest of the plan ----
   setPhase('remaining sends');
-  const done = new Set([idA, idB, idC, idD]);
   let remaining = (await api('/txs')).filter(t => t.state === 'signed').map(t => t.id);
-  let sentSoFar = 4, mined = 0;
+  let sentSoFar = N - remaining.length, visibleLeft = true;
   while (remaining.length) {
+    // One block between the two parts, so the blocks alone show which part went first.
+    if (visibleLeft && !cli(OLD, 'listunspent', 0, 9999999, JSON.stringify([...visible])).length) { await mine(1); visibleLeft = false; }
     const id = await openOneWindow();
     const { t } = await waitSent(id);
     const c = chainTx(t.txid);
     if (!c.inMempool) check(`tx ${id} in the mempool after its send`, false, t.txid);
-    done.add(id); sentSoFar++;
-    if (sentSoFar % 4 === 0) { await mine(1); mined++; }
+    sentSoFar++;
+    if (sentSoFar % 4 === 0) await mine(1);
     remaining = (await api('/txs')).filter(x => x.state === 'signed').map(x => x.id);
     log(`  sent ${sentSoFar}/${N} · ${remaining.length} left`);
   }
@@ -796,6 +922,16 @@ async function main() {
   check('Timeline punch card: N sends over one server', (await count('#viz-punch .c-punch .cell i')) === N, (await all('#viz-checks > span')).join(' · '));
   check('Timeline progress bar: all confirmed', new RegExp(`^${N}of ${N} transactions confirmed`).test(await text('#viz-headline')) && (await count('#viz-bar .seg-ok')) === 1, await text('#viz-headline'));
   await shot('timeline-all-confirmed');
+
+  // ---- 14a. what the blocks say, without asking longship ----
+  setPhase('the chain itself');
+  const audit = chainAudit({ cli, addresses, fundedFrom, planFrom, to: finalHeight, visibleFirst: true });
+  const kinds = k => audit.faults.filter(f => f.kind === k).map(f => f.detail).join('; ');
+  check('the blocks hold one spend per address', audit.sends.length === SENDS && !kinds('not-sent') && !kinds('address-split'), kinds('not-sent') || kinds('address-split') || `${audit.sends.length} transactions`);
+  check('no transaction combines two addresses', !kinds('combined'), kinds('combined') || `inputs ${audit.sends.map(x => x.outpoints.length).join(',')}`);
+  check('every coin of the plan is spent in them', audit.sends.flatMap(x => x.outpoints).sort().join() === [...coinAt.keys()].sort().join(), `${COINS} coins`);
+  const heights = v => audit.sends.filter(x => audit.visible.has(x.addresses[0]) === v).map(x => x.height);
+  check('key-visible coins went first', !kinds('order'), kinds('order') || `key-visible in blocks ${heights(true).join(',')}; then ${heights(false).join(',')}`);
 
   // ---- 15. completion: verified against the chain ----
   setPhase('completed + verified');
@@ -814,6 +950,7 @@ async function main() {
     && (await page.locator('#completion-erase').isDisabled()) && /not yet 6 blocks deep/.test(await text('#cleanup-help')), await text('#cleanup-help'));
   check('erase refused while under six blocks', /less than 6 blocks deep/.test(JSON.stringify((await post('/vault/erase', { name: VAULT, confirm_name: VAULT }, { allowError: true, full: true })).body)));
   check('Start & track journey ends verified', /verified on-chain/.test(await page.locator('#track-journey .c-step').last().textContent()));
+  check('the completion screen says what moved off visible keys', (await text('#done-key-visible')) === `${btc8(visibleSats).replace(/\.?0+$/, '')} BTC moved off visible keys. 0 coins with visible keys remain in the old wallet.`, await text('#done-key-visible'));
   await shot('track-complete');
   await overview();
   check('Overview: Previous migration · verified', (await text('#dash-headline-n')) === 'Previous migration' && /completed and verified/.test(await text('#dash-headline-text')), await text('#dash-headline-text'));
@@ -874,7 +1011,7 @@ function table() {
   finally {
     try { if (browser) await browser.close(); } catch { /* already gone */ }
     if (server && !KEEP_SERVER) { server.wanted = true; server.kill('SIGTERM'); }
-    for (const w of [OLD, NEW]) { try { cli(null, 'unloadwallet', w); } catch { /* not loaded */ } }
+    for (const w of [OLD, NEW, CONTROL]) { try { cli(null, 'unloadwallet', w); } catch { /* not loaded */ } }
     table();
     const secs = ((Date.now() - t0) / 1000).toFixed(0);
     console.log(`\n${results.filter(r => r.ok).length} checks passed, ${failures} failed · ${secs}s · screenshots in ${SHOTS}${fatal ? '\nABORTED at ' + phase + ': ' + fatal.message : ''}`);

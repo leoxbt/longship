@@ -190,7 +190,10 @@ function startProxy() {
 // ---------- the longship server ----------
 let TOKEN, server;
 async function api(p, opts = {}) {
-  const r = await fetch(`http://127.0.0.1:${PORT}/api${p}`, { ...opts, headers: { 'x-longship-token': TOKEN, 'content-type': 'application/json', ...(opts.headers || {}) } });
+  // Every vault route wants the open vault session named (vault-and-scan-follow-ups 06): the
+  // generation /vault/status gives, read for each request so a lock, an open and a restart are followed.
+  const session = await fetch(`http://127.0.0.1:${PORT}/api/vault/status`, { headers: { 'x-longship-token': TOKEN } }).then(s => s.json()).catch(() => ({}));
+  const r = await fetch(`http://127.0.0.1:${PORT}/api${p}`, { ...opts, headers: { 'x-longship-token': TOKEN, 'x-longship-vault': String(session.generation), 'content-type': 'application/json', ...(opts.headers || {}) } });
   const text = await r.text();
   let body; try { body = JSON.parse(text); } catch { body = text; }
   if (!r.ok && !opts.allowError) throw new Error(`${opts.method || 'GET'} ${p} → ${r.status} ${typeof body === 'object' ? JSON.stringify(body) : body}`);
@@ -550,7 +553,7 @@ async function scenarioC() {
     const lockText = await page.locator('#dlg-body').textContent();
     check('C: Lock asks first and says the plan keeps sending', /keeps sending in the background/.test(lockText));
     check('C: Lock says it keeps sending after a restart, and what that costs (D123)',
-      /after a restart or power cut/.test(lockText) && /key is saved on this machine/.test(lockText) && /not move your coins/.test(lockText), lockText.slice(0, 400));
+      /after a restart or power cut/.test(lockText) && /key is saved on this machine/.test(lockText) && /send the signed transactions that still wait, all at once/.test(lockText) && /cannot move your coins anywhere else/.test(lockText), lockText.slice(0, 400));
     await page.locator('#dlg-yes').click();
     await page.locator('.vault-row', { hasText: vault }).waitFor({ timeout: 20000 });
     const row = page.locator('.vault-row', { hasText: vault });

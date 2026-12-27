@@ -11,6 +11,8 @@
 //!
 //! Nothing here touches the live regtest stack and nothing reads `LONGSHIP_REGTEST`.
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -88,6 +90,10 @@ struct HostileChain {
     requests: Vec<String>,
     /// Every scripthash asked on `get_history`, in order (what the server learns about).
     history_queries: Vec<String>,
+    /// Every txid asked on `transaction.get`, in order.
+    tx_queries: Vec<String>,
+    /// Every txid asked on `transaction.get_merkle`, in order.
+    merkle_queries: Vec<String>,
     // --- lying knobs ---
     fee_reply: FeeReply,
     /// Every `get_history` answers empty.
@@ -100,6 +106,8 @@ struct HostileChain {
     poison_all_history: Option<String>,
     /// `transaction.get` answers "unknown" for these txids even though the server holds them.
     unknown_txids: HashSet<String>,
+    /// `transaction.get` answers the key's request with the bytes of the value's transaction.
+    swapped_txs: HashMap<String, String>,
     /// `transaction.broadcast` answers a protocol error with this message — but STILL accepts
     /// the tx into the mempool (the "accept but claim failure" lie).
     broadcast_error: Option<String>,
@@ -157,12 +165,15 @@ impl HostileChain {
             broadcast_calls: 0,
             requests: Vec::new(),
             history_queries: Vec::new(),
+            tx_queries: Vec::new(),
+            merkle_queries: Vec::new(),
             fee_reply: FeeReply::Value(-1.0),
             hide_history: false,
             hide_history_for: Default::default(),
             poison_scripthashes: Default::default(),
             poison_all_history: None,
             unknown_txids: Default::default(),
+            swapped_txs: Default::default(),
             broadcast_error: None,
             relay_fee: None,
             broadcast_reported_txid: None,
@@ -457,7 +468,9 @@ fn spawn_hostile_chain(chain: SharedChain) -> u16 {
                             }
                             "blockchain.transaction.get" => {
                                 let txid = req["params"][0].as_str().unwrap_or("");
-                                match c.txs.get(txid) {
+                                c.tx_queries.push(txid.to_string());
+                                let served = c.swapped_txs.get(txid).map(String::as_str).unwrap_or(txid);
+                                match c.txs.get(served) {
                                     Some(tx) if !c.unknown_txids.contains(txid) =>
                                         (None, serde_json::json!(bdk_wallet::bitcoin::consensus::encode::serialize_hex(tx)), None),
                                     _ => (None, serde_json::Value::Null, perr(2, "No such mempool or blockchain transaction")),
@@ -465,6 +478,7 @@ fn spawn_hostile_chain(chain: SharedChain) -> u16 {
                             }
                             "blockchain.transaction.get_merkle" => {
                                 let txid = req["params"][0].as_str().unwrap_or("");
+                                c.merkle_queries.push(txid.to_string());
                                 let h = req["params"][1].as_u64().unwrap_or(u64::MAX) as usize;
                                 let claimed = c.claimed_heights.get(txid).copied() == Some(h);
                                 if claimed || c.blocks.get(h).map(|b| b.iter().any(|t| t == txid)).unwrap_or(false) {
@@ -662,7 +676,7 @@ async fn start_rig(network: Network, electrum_port: u16, transport: Transport<'_
             node_private_broadcast: false,
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1882,8 +1896,10 @@ fn flag_hostile_estimate_never_plans_a_band_above_the_automatic_ceiling() {
     use planner::{Dial, FeeContext, InputUtxo, ScriptType, VecAddressSource};
     use rand::SeedableRng;
     let utxos: Vec<InputUtxo> = (0..20).map(|i| InputUtxo {
+        address: None,
         outpoint: format!("{:064x}:0", i + 1), amount_sats: 100_000_000 + i as u64 * 7_777,
         script_type: ScriptType::Wpkh, confirmations: 10,
+        key_exposure: Default::default(),
     }).collect();
     let mut addrs = VecAddressSource::new((0..200).map(|i| format!("bcrt1q{i}")).collect());
     let fee = FeeContext { market_sat_per_vb: FeeContext::MAX_AUTO_SAT_PER_VB, now_unix: 1_700_000_000 };
@@ -1903,6 +1919,22 @@ fn flag_hostile_estimate_never_plans_a_band_above_the_automatic_ceiling() {
 // =======================================================================================
 // 4. Header forgery (D42)
 // =======================================================================================
+
+/// Change the chain while no beat runs. A beat that read the tip before a change and the headers
+/// after it is rightly refused ("inconsistent server view"), one refusal more than a test counts.
+/// The chain stays locked meanwhile, so a beat that starts then reads only the changed one.
+async fn between_beats<T>(chain: &SharedChain, state: &Arc<AppState>, change: impl FnOnce(&mut HostileChain) -> T) -> T {
+    for _ in 0..3000 {
+        {
+            let mut c = chain.lock().unwrap();
+            if state.scheduler_beat_running_secs().is_none() {
+                return change(&mut c);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out after 30s waiting for the running beat to end");
+}
 
 /// D42: no confirmation is ever recorded from a chain view that fails the header sanity
 /// checks. Each forgery — a tip without proof-of-work, a tip that does not link to its
@@ -1944,19 +1976,19 @@ async fn forged_headers_record_no_confirmation_until_the_chain_verifies() {
     let settle = || tokio::time::sleep(std::time::Duration::from_millis(2600));
 
     // (a) tip header fails its own proof-of-work.
-    chain.lock().unwrap().forge_tip_without_pow();
+    between_beats(&chain, &rig.state, |c| { c.forge_tip_without_pow(); }).await;
     expect_refused("no-PoW tip", "proof-of-work").await;
     // (b) tip does not link.
-    { let mut c = chain.lock().unwrap(); c.clear_forgeries(); c.forge_tip_broken_link(); }
+    between_beats(&chain, &rig.state, |c| { c.clear_forgeries(); c.forge_tip_broken_link(); }).await;
     expect_refused("broken link", "does not link").await;
     // (c) subscribed tip disagrees with the batch.
-    { let mut c = chain.lock().unwrap(); c.clear_forgeries(); c.forge_subscribe_mismatch(); }
+    between_beats(&chain, &rig.state, |c| { c.clear_forgeries(); c.forge_subscribe_mismatch(); }).await;
     expect_refused("subscribe mismatch", "inconsistent server view").await;
     // (d) short header batch.
-    { let mut c = chain.lock().unwrap(); c.clear_forgeries(); c.headers_batch_short = true; }
+    between_beats(&chain, &rig.state, |c| { c.clear_forgeries(); c.headers_batch_short = true; }).await;
     expect_refused("short batch", "expected").await;
     // (e) tip height beyond u32 (2^40): must not confirm, must not kill the heartbeat.
-    { let mut c = chain.lock().unwrap(); c.clear_forgeries(); c.subscribe_height_override = Some(serde_json::json!(1u64 << 40)); }
+    between_beats(&chain, &rig.state, |c| { c.clear_forgeries(); c.subscribe_height_override = Some(serde_json::json!(1u64 << 40)); }).await;
     settle().await;
     assert_eq!(tx_watch(&rig.state, id), ("broadcasting".into(), 0, None), "u32 overflow: no confirmation");
     assert_eq!(events_of(&rig.state, "tx.confirmed"), 0);
@@ -1970,21 +2002,23 @@ async fn forged_headers_record_no_confirmation_until_the_chain_verifies() {
     // (f) negative tip height: a deserialization error the electrum client retries with a
     // 2 s backoff + reconnect, so a beat takes several seconds — the loop must come back
     // (a dead loop never refreshes), and still nothing is confirmed.
-    { let mut c = chain.lock().unwrap(); c.clear_forgeries(); c.subscribe_height_override = Some(serde_json::json!(-1)); }
+    between_beats(&chain, &rig.state, |c| { c.clear_forgeries(); c.subscribe_height_override = Some(serde_json::json!(-1)); }).await;
     settle().await;
     assert_eq!(tx_watch(&rig.state, id), ("broadcasting".into(), 0, None), "negative height: no confirmation");
     assert_eq!(events_of(&rig.state, "tx.confirmed"), 0);
     let alive = || rig.state.scheduler_last_beat_age().map(|a| a <= 15).unwrap_or(false);
     wait_until(&format!("heartbeat still alive under malformed heights: {}", diag()), 30, alive).await;
     // (g) inclusion claimed at a height whose header's merkle root does not carry the tx.
-    { let mut c = chain.lock().unwrap(); c.clear_forgeries(); c.reorg(1); c.mine(None); c.claimed_heights.insert(txid.clone(), mined_at); }
+    between_beats(&chain, &rig.state, |c| { c.clear_forgeries(); c.reorg(1); c.mine(None); c.claimed_heights.insert(txid.clone(), mined_at); }).await;
     settle().await;
     assert_eq!(tx_watch(&rig.state, id), ("broadcasting".into(), 0, None), "merkle-less claim: no anchor, no confirmation");
     assert_eq!(events_of(&rig.state, "tx.confirming"), 0);
-    let refused_before = events_of(&rig.state, "chain.header_check_failed");
 
     // Honest again: re-mined, then buried → confirming → confirmed at depth 2.
-    { let mut c = chain.lock().unwrap(); c.clear_forgeries(); c.reorg(1); c.mine(Some(&txid)); }
+    let refused_before = between_beats(&chain, &rig.state, |c| {
+        c.clear_forgeries(); c.reorg(1); c.mine(Some(&txid));
+        events_of(&rig.state, "chain.header_check_failed")
+    }).await;
     wait_until("confirming 1/2", 30, || tx_watch(&rig.state, id).0 == "confirming").await;
     chain.lock().unwrap().mine(None);
     wait_until("confirmed 2/2", 30, || tx_watch(&rig.state, id).0 == "confirmed").await;
@@ -3660,7 +3694,7 @@ async fn vault_switch_during_connection_setup_sends_nothing_through_the_old_conn
     });
     wait_until("A's broadcast connection blocked in its ping", 20, || chain_a.lock().unwrap().ping_entered).await;
     a.state.install_store(replacement, &b.db_path);
-    assert_eq!(a.state.electrum_url(), format!("tcp://127.0.0.1:{port_b}"), "B's backend is now configured");
+    assert_eq!(a.state.electrum_url(), Some(format!("tcp://127.0.0.1:{port_b}")), "B's backend is now configured");
 
     { let (open, cv) = &*gate; *open.lock().unwrap() = true; cv.notify_all(); }
     let (st, v) = inflight.await.unwrap();
@@ -3927,4 +3961,151 @@ async fn connection_test_progress_shows_each_check_as_it_finishes() {
         assert!(text.contains("chain.probe"), "{export} holds the trail: {text}");
         assert!(!text.contains("status/progress") && !text.contains("pagetest7f3a"), "{export}: {text}");
     }
+}
+
+// =======================================================================================
+// A beat does not download again what cannot change (D176)
+// =======================================================================================
+
+/// Fund `addr` with a mined payment from someone else's transaction, as a real wallet is
+/// funded: bdk downloads that previous transaction too. Returns (funding txid, previous txid).
+fn fund_by_payment(chain: &SharedChain, addr: &str, sats: u64, tag: u8) -> (String, String) {
+    let stranger = new_address(900 + tag as u32);
+    let (prev, prev_hex) = coinbase_to(&stranger, sats + 1_000, tag);
+    let (txid, hex) = make_raw_tx(&[(&prev, 0)], &[(addr.to_string(), sats)]);
+    let mut c = chain.lock().unwrap();
+    c.add_tx(&prev_hex);
+    c.mine(Some(&prev));
+    c.add_tx(&hex);
+    c.mine(Some(&txid));
+    (txid, prev)
+}
+
+/// Run one manual beat; what it asked for on `transaction.get` and `transaction.get_merkle`.
+async fn downloads_of_a_beat(rig: &Rig, chain: &SharedChain) -> (Vec<String>, Vec<String>) {
+    {
+        let mut c = chain.lock().unwrap();
+        c.tx_queries.clear();
+        c.merkle_queries.clear();
+    }
+    let (st, v) = tick(rig).await;
+    assert_eq!(st, 200, "{v}");
+    let mut c = chain.lock().unwrap();
+    (std::mem::take(&mut c.tx_queries), std::mem::take(&mut c.merkle_queries))
+}
+
+/// The slow-electrs report (2026-12-24): while a send is watched, every beat scanned the
+/// source wallet from nothing and downloaded each transaction, each previous transaction and
+/// each inclusion proof again, one at a time, so a busy server stretched a beat to minutes.
+/// A transaction whose bytes hash to its id and a proof tied to a block hash cannot change:
+/// they are asked for once. What can change is still asked for on every beat.
+#[tokio::test]
+async fn a_watched_send_does_not_download_the_same_transactions_every_beat() {
+    let chain = shared(HostileChain::new());
+    let port = spawn_hostile_chain(chain.clone());
+    let rig = start_rig(Network::Regtest, port, DIRECT).await;
+    { rig.state.store_guard().unwrap().set_setting("confirm.depth", "6").unwrap(); }
+    import_wallets(&rig, TPUB_OLD, TPUB_NEW).await;
+    let funded: Vec<(String, String)> =
+        (0..12).map(|i| fund_by_payment(&chain, &old_address(i), 500_000 + i as u64, i as u8 + 1)).collect();
+    let (st, v) = api_post(&rig, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64()), (200, Some(12)), "{v}");
+    let coin = &funded[0].0;
+    let (st, v) = api_post(&rig, "plan/generate", serde_json::json!({"dial": 2, "selected_outpoints": [format!("{coin}:0")]})).await;
+    assert_eq!(st, 200, "{v}");
+    let id = plan_tx_ids(&rig.state)[0];
+    let (txid, _) = seed_signed_with_real_tx(&rig.state, id, coin);
+    downloads_of_a_beat(&rig, &chain).await; // sends it
+    downloads_of_a_beat(&rig, &chain).await; // the first beat that watches it
+    assert_eq!(tx_row(&rig.state, id).0, "broadcasting");
+
+    // Nothing changed on the chain: nothing is downloaded again, everything is still asked.
+    { chain.lock().unwrap().history_queries.clear(); }
+    let (txs, proofs) = downloads_of_a_beat(&rig, &chain).await;
+    assert!(txs.is_empty() && proofs.is_empty(),
+        "the beat downloaded {} transactions and {} proofs it already had", txs.len(), proofs.len());
+    assert!(chain.lock().unwrap().history_queries.len() >= 50, "every address is still asked about on every beat");
+
+    // It is mined: one new proof, no download, and the beat sees it.
+    { chain.lock().unwrap().mine(Some(&txid)); }
+    let (txs, proofs) = downloads_of_a_beat(&rig, &chain).await;
+    assert_eq!((txs, proofs), (vec![], vec![txid.clone()]));
+    let (state, confirmations, height) = tx_watch(&rig.state, id);
+    assert_eq!((state.as_str(), confirmations), ("confirming", 1));
+
+    // A reorg puts it in another block: the old proof says nothing about the new one.
+    {
+        let mut c = chain.lock().unwrap();
+        c.reorg(1);
+        c.mine(None);
+        c.mine(Some(&txid));
+    }
+    let (txs, proofs) = downloads_of_a_beat(&rig, &chain).await;
+    assert_eq!((txs, proofs), (vec![], vec![txid.clone()]), "a new block needs its own proof");
+    assert_eq!(tx_watch(&rig.state, id).2, height.map(|h| h + 1), "anchored in the new block");
+
+    // The server lies about the height: our transaction's real block and proof, one block too
+    // low. Nothing is confirmed from it, and it is not believed once the server is honest.
+    {
+        let mut c = chain.lock().unwrap();
+        let h = c.height_of(&txid).unwrap();
+        let block = c.headers[h];
+        c.anchor_header_override.insert(h - 1, block);
+        c.claimed_heights.insert(txid.clone(), h - 1);
+    }
+    downloads_of_a_beat(&rig, &chain).await;
+    {
+        let mut c = chain.lock().unwrap();
+        c.clear_forgeries();
+        c.mine(None);
+    }
+    downloads_of_a_beat(&rig, &chain).await;
+    let (state, confirmations, at) = tx_watch(&rig.state, id);
+    assert_eq!((state.as_str(), confirmations, at), ("confirming", 2, height.map(|h| h + 1)), "the lie is gone with the scan it was told to");
+
+    // Closing the vault drops what its scans remembered: the next session asks again.
+    rig.state.close_vault("test");
+    rig.state.install_store(Store::open(&rig.db_path, "pw").unwrap(), &rig.db_path);
+    let (txs, _) = downloads_of_a_beat(&rig, &chain).await;
+    assert!(txs.len() >= 24, "a new session starts with nothing remembered: {}", txs.len());
+}
+
+/// A scan the server breaks off keeps what it had read: the next beat goes on from there
+/// instead of starting over, so a server that answers for a short while still gets one
+/// through. And bytes that are not the transaction asked for are never remembered.
+#[tokio::test]
+async fn a_beat_goes_on_where_the_failed_one_stopped_and_never_remembers_wrong_bytes() {
+    let chain = shared(HostileChain::new());
+    let port = spawn_hostile_chain(chain.clone());
+    let rig = start_rig(Network::Regtest, port, DIRECT).await;
+    let (funding, id, _) = funded_signed_plan(&rig, &chain, 1).await;
+    downloads_of_a_beat(&rig, &chain).await;
+    downloads_of_a_beat(&rig, &chain).await;
+    assert_eq!(tx_row(&rig.state, id).0, "broadcasting");
+
+    // Two more coins arrive; the second one's transaction cannot be read.
+    let (first, first_prev) = fund_by_payment(&chain, &old_address(2), 300_000, 20);
+    let (second, second_prev) = fund_by_payment(&chain, &old_address(3), 300_000, 21);
+    chain.lock().unwrap().unknown_txids.insert(second.clone());
+    let (txs, _) = downloads_of_a_beat(&rig, &chain).await;
+    assert!(txs.contains(&first) && txs.contains(&second), "{txs:?}");
+    assert!(!utxo_rows(&rig.state).iter().any(|(o, _)| o == &format!("{first}:0")), "a failed scan records nothing");
+
+    chain.lock().unwrap().unknown_txids.clear();
+    let (mut txs, _) = downloads_of_a_beat(&rig, &chain).await;
+    txs.sort();
+    let mut missing = vec![second.clone(), first_prev, second_prev];
+    missing.sort();
+    assert_eq!(txs, missing, "only what the broken-off scan had not read");
+    assert!(utxo_rows(&rig.state).iter().any(|(o, _)| o == &format!("{first}:0")));
+
+    // The server answers with another transaction's bytes, then honestly.
+    let (third, _) = fund_by_payment(&chain, &old_address(4), 300_000, 22);
+    chain.lock().unwrap().swapped_txs.insert(third.clone(), funding);
+    downloads_of_a_beat(&rig, &chain).await;
+    assert!(!utxo_rows(&rig.state).iter().any(|(o, _)| o == &format!("{third}:0")));
+    chain.lock().unwrap().swapped_txs.clear();
+    let (txs, _) = downloads_of_a_beat(&rig, &chain).await;
+    assert!(txs.contains(&third), "the wrong bytes were not kept: {txs:?}");
+    assert!(utxo_rows(&rig.state).iter().any(|(o, _)| o == &format!("{third}:0")));
 }

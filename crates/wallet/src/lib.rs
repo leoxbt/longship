@@ -22,7 +22,7 @@ pub use descriptor::{
 };
 pub use error::{Error, Result};
 pub use finalize::{finalize_psbt, has_unfinalized_signatures};
-pub use merge::{merge_signed_psbt, MergeOutcome};
+pub use merge::{merge_signed_psbt, prove_signed_tx, MergeOutcome};
 pub use multisig::{
     sortedmulti_k_n,
     derive_receive_addresses, descriptor_identity, slip132_to_bip32, Cosigner, CosignerInput, MultisigPolicy, Slip132Kind,

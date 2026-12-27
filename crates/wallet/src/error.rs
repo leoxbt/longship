@@ -14,6 +14,19 @@ pub enum Error {
     #[error("bdk wallet error: {0}")]
     Bdk(String),
 
+    /// A coin a spend was to be built over is not unspent in the synced wallet, and the
+    /// same sync saw a transaction spending it. The words are the ones [`Error::Bdk`] gives
+    /// for a coin the wallet does not know, so a caller that only prints them changes nothing.
+    #[error("bdk wallet error: add_utxo {outpoint}: {library}")]
+    InputSpent {
+        /// The coin, `txid:vout`.
+        outpoint: String,
+        /// The transactions the sync saw spending it (the wallet's canonical view).
+        spent_by: Vec<String>,
+        /// The wallet library's own words for the refusal.
+        library: String,
+    },
+
     /// The extended public key could not be parsed or is invalid for the network.
     #[error("invalid xpub: {0}")]
     Xpub(String),

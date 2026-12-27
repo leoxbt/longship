@@ -19,6 +19,10 @@ use axum::response::Html;
 /// `no-store` because the page embeds the per-run logic + reads the rotating token — a
 /// browser- or proxy-cached copy from a previous run would run stale code against a new
 /// server (exactly the "UI looks frozen after restart" trap).
+///
+/// Where the page says a sentence the server owns, it holds that sentence's name in double
+/// braces (`{{TAPROOT_DESTINATION_WARNING}}`), and the sentence is written in here. The browser
+/// tests do the same (`scripts/fixtures/page.cjs`).
 pub async fn index() -> ([(HeaderName, &'static str); 4], Html<&'static str>) {
     (
         [
@@ -33,8 +37,22 @@ pub async fn index() -> ([(HeaderName, &'static str); 4], Html<&'static str>) {
             (REFERRER_POLICY, "no-referrer"),
             (CACHE_CONTROL, "no-store"),
         ],
-        Html(SPA),
+        Html(page()),
     )
+}
+
+/// The page with the server's sentences written in, made once.
+fn page() -> &'static str {
+    static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| {
+        SPA.replace("{{TAPROOT_DESTINATION_WARNING}}", crate::routes::TAPROOT_DESTINATION_WARNING)
+            .replace("{{DOCKER_LINK_COMMAND}}", crate::DOCKER_LINK_COMMAND)
+            .replace("{{DOCKER_RESTORE_COMMAND}}", crate::DOCKER_RESTORE_COMMAND)
+            .replace("{{DOCKER_RESTORE_TEXT}}", crate::DOCKER_RESTORE_TEXT)
+            .replace("{{DOCKER_NEW_LINK_TEXT}}", crate::DOCKER_NEW_LINK_TEXT)
+            .replace("{{DOCKER_CONTINUE_OFF_TEXT}}", crate::DOCKER_CONTINUE_OFF_TEXT)
+            .replace("{{DOCKER_CONTINUE_ON_TEXT}}", crate::DOCKER_CONTINUE_ON_TEXT)
+    })
 }
 
 /// The browser hardware-wallet module (D59): wizardsardine/bhwi's `bhwi-wasm` — a sans-IO
@@ -382,6 +400,11 @@ const SPA: &str = r##"<!DOCTYPE html>
      `classList.add("hidden")` becomes a no-op: the "Engine paused" banner showed on every
      fresh vault). !important makes the utility unconditional and reorder-proof. */
   .hidden { display:none !important; }
+  /* Texts of one place longship runs in (placeKnown), and of one setting of Automatic continue. */
+  body:not(.docker) .in-docker, body.docker .not-docker,
+  body:not(.continues) .if-continues, body.continues .if-waits { display:none !important; }
+  .link-command + input { margin-top:12px; }
+  .link-command { margin:8px 0 0; padding:10px 12px; border-radius:var(--radius-btn); background:var(--surface2); border:1px solid var(--border); color:var(--ink); font-family:var(--font-mono); font-size:12.5px; line-height:20px; white-space:pre-wrap; overflow-wrap:anywhere; user-select:all; }
   .banner { background:var(--tint-needs-you); border:none; color:var(--needs-you); padding:var(--space-12) var(--space-16); border-radius:var(--radius-chip); font-size:var(--type-small); margin-bottom:var(--space-16); }
   /* wizard stepper: desktop/tablet use the left sidebar/rail; phones use compact .steps4 */
   .wz-nav { display:flex; justify-content:space-between; margin-top:var(--space-20); }
@@ -1103,10 +1126,40 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .signing-now { margin-top:14px; }
   .signing-now-head { display:flex; justify-content:space-between; align-items:baseline; gap:10px 14px; flex-wrap:wrap; }
   .signing-now-head strong { font-size:15px; font-weight:500; }
-  .signing-now .tx-io-item { padding:10px 0; margin:0; border-top:1px solid var(--line); }
-  .signing-now .tx-io-item b { font-size:12px; font-weight:500; color:var(--stone); display:block; margin-bottom:4px; }
-  .signing-now .entity-value { overflow-wrap:anywhere; }
-  .signing-now-total { margin-top:12px; padding-top:12px; border-top:1px solid var(--line); font-size:13px; line-height:1.8; }
+  /* The values to compare with the device (signing-values-layout 01, D159): one column at every
+     width. An address is written in groups of four, bright and dim by turns, and breaks only
+     between groups. The amount stands right of its address, bitcoin above sats, with the fee and
+     the total in the same column; in a narrow panel it goes under the address, which then keeps
+     the whole width. The panel's width follows the dock beside it, not the window: a container
+     query. */
+  .sv { container-type:inline-size; margin-top:14px; }
+  .sv-sec { display:flex; flex-wrap:wrap; justify-content:space-between; gap:2px 12px; margin:0; padding:10px 0 4px; border-top:1px solid var(--line); font-size:12px; line-height:18px; font-weight:500; color:var(--stone); }
+  .sv-sec:first-child { border-top:0; padding-top:0; }
+  .sv-row { display:grid; grid-template-columns:22px minmax(0,1fr) auto; column-gap:12px; align-items:start; padding:9px 0; }
+  .sv-row + .sv-row { border-top:1px dashed var(--line); }
+  .sv-n { font:500 12px/20px var(--font-mono); color:var(--stone); text-align:right; }
+  .sv-addr { grid-column:2; max-width:calc(28ch + 72px); font:400 13.5px/20px var(--font-mono); color:var(--ink); user-select:all; }
+  .sv-addr > span { display:inline-block; margin-right:9px; }
+  .sv-addr > span:nth-child(even) { color:var(--stone); }
+  .sv-addr.plain { max-width:none; overflow-wrap:anywhere; }
+  .sv-sub { grid-column:2; display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px; margin-top:3px; font-size:11.5px; line-height:16px; color:var(--stone); }
+  .sv-sub .mono { font-family:var(--font-mono); white-space:nowrap; }
+  /* With no clipboard the copy handler writes the whole coin id here and makes it focusable: it wraps then. */
+  .sv-sub > span { min-width:0; } .sv-sub .mono[data-copy-whole] { white-space:normal; overflow-wrap:anywhere; }
+  .sv-sub .wza-copy { padding:0; font-size:11.5px; text-decoration-style:solid; text-underline-offset:2px; }
+  .sv-amt { grid-column:3; grid-row:1 / span 2; text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .sv-amt b { display:block; font:500 14px/20px var(--font-mono); color:var(--ink); }
+  .sv-amt b i { font-style:normal; font-weight:400; font-size:11.5px; color:var(--stone); }
+  .sv-amt small { display:block; font:400 11.5px/16px var(--font-mono); color:var(--stone); }
+  .sv-tot { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:12px; align-items:baseline; padding:9px 0; border-top:1px solid var(--line); font-size:13px; color:var(--stone); }
+  .sv-tot .sv-amt { grid-column:2; grid-row:auto; }
+  .sv-fee .sv-amt b, .sv-fee .sv-amt small { color:var(--needs-you); }
+  @container (max-width:520px) {
+    .sv-row { grid-template-columns:22px minmax(0,1fr); }
+    .sv-row .sv-amt { grid-column:2; grid-row:auto; margin-top:6px; text-align:left; white-space:normal; }
+    .sv-row .sv-amt b, .sv-row .sv-amt small { display:inline; }
+    .sv-row .sv-amt b { margin-right:10px; }
+  }
   .transaction-flow .field-help { margin:12px 0 0; }
   #plan-summary .score { font-size:clamp(21px,2.2vw,30px); overflow-wrap:anywhere; }
   @media(max-width:720px){
@@ -1157,6 +1210,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .hw-step-count:not(:empty) + .hw-step-time:not(:empty)::before { content:" · "; }
   .hw-step-words, .hw-step-note { grid-column:2 / -1; color:var(--stone); overflow-wrap:anywhere; }
   .hw-step-words:empty, .hw-step-note:empty { display:none; }
+  .hw-step-act { grid-column:2 / -1; padding-top:2px; }
   .c-legend { display:flex; gap:var(--space-16); flex-wrap:wrap; font-size:var(--type-label); color:var(--stone); }
   .c-legend i { display:inline-block; vertical-align:-1px; margin-right:6px; }
   .c-note { padding:var(--space-12) var(--space-16); border:none; background:var(--field); border-radius:var(--radius-chip); color:var(--stone); font-size:var(--type-small); line-height:1.6; }
@@ -1225,11 +1279,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .c-tip { position:fixed; z-index:40; pointer-events:none; max-width:300px; padding:var(--space-12); border:none; border-radius:var(--radius-chip); background:var(--surface-solid); box-shadow:none; font-size:var(--type-small); line-height:1.6; color:var(--ink); }
   .c-tip b { font-weight:500; } .c-tip .k { color:var(--stone); }
   /* inputs → outputs of one transaction */
-  .c-io { display:grid; grid-template-columns:1fr 1fr; gap:8px 28px; } .c-io h4 { margin:0 0 4px; font-size:12px; color:var(--stone); font-weight:500; }
-  .c-io .line { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:2px 12px; padding:5px 0; border-top:1px solid var(--line); font-size:12.5px; align-items:baseline; } .c-io .line:first-of-type { border-top:0; }
-  .c-io .addr { grid-column:1; grid-row:1; font-family:var(--font-mono); font-size:12px; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .c-io .tag { grid-column:1; color:var(--stone); font-size:11.5px; } .c-io .tag.chg { color:var(--needs-you); }
-  .c-io .amt { grid-column:2; grid-row:1 / span 2; align-self:center; text-align:right; } .c-io .amt.fee { color:var(--needs-you); }
   /* D110 / D140: clean borderless transaction flow diagram (cFlow) spanning the detail card. */
   .c-flow { margin:8px 0 14px; max-width:100%; }
   .c-flow svg { width:100%; height:auto; display:block; }
@@ -1249,9 +1298,11 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   @media (max-width:520px) { .c-flow:not(:has(.c-flow-grid)) { display:none; } }
   /* D110: an approximate dollar value next to a bitcoin amount (only when a price is set). */
   .usd { color:var(--stone); margin-left:.35em; font-weight:400; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  /* Without a price a printed dollar value is an empty element (D150): it takes no room. */
+  [data-usd-of]:empty { display:none !important; }
   .c-route { margin:6px 0 18px; color:var(--stone); font-size:13px; line-height:1.7; } .c-route code { font-family:var(--font-mono); font-size:12.5px; color:var(--ink); }
   @media (prefers-reduced-motion:reduce){ .c-st i, .c-step.now .pt, .c-punch .cell i.live { animation:none; } .c-table tr.c-detail td { animation:none; } .c-bar i, .c-strip i { transition:none; } }
-  @media(max-width:720px){ .c-headline b { font-size:40px; line-height:44px; } .c-headline span { font-size:16px; line-height:22px; } .c-io { grid-template-columns:1fr; } .c-sec { margin-top:var(--space-20); padding:var(--space-16); } .c-summary { margin:var(--space-16) 0 var(--space-20); padding:var(--space-16); } }
+  @media(max-width:720px){ .c-headline b { font-size:40px; line-height:44px; } .c-headline span { font-size:16px; line-height:22px; } .c-sec { margin-top:var(--space-20); padding:var(--space-16); } .c-summary { margin:var(--space-16) 0 var(--space-20); padding:var(--space-16); } }
   /* The page's message classes (.ok/.err = a result line under a form) must not restyle
      the kit's state colours, which reuse the same words. */
   .c-headline.ok, .c-headline.err, .c-headline.warn, .c-facts .ok, .c-facts .err, .c-facts .warn, .c-checks .ok, .c-checks .err, .c-kv .ok, .c-kv .err, .c-st.ok, .c-st.err { font-size:inherit; margin-top:0; white-space:inherit; }
@@ -1631,8 +1682,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wb-fold-h { font-size:17px; font-weight:500; letter-spacing:-.2px; color:var(--ink); } .wb-fold-h .sub { color:var(--stone); font-size:13px; margin-left:10px; font-weight:400; }
   .wb-open-hint { font-size:12.5px; font-weight:400; margin-left:auto; }
   .c-table td.band { color:var(--stone); }
-  .wb-io .addr { white-space:normal; overflow:visible; } .wb-io .entity-ref { vertical-align:baseline; }
-  .wb-io .amt { white-space:nowrap; }
   .wb-warn { color:var(--needs-you); }
   /* sign */
   .wb-signing { display:grid; grid-template-columns:230px minmax(0,1fr); gap:28px 40px; padding-top:22px; }
@@ -1642,7 +1691,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wb-dev-note { color:var(--stone); font-size:12.5px; line-height:1.6; margin:0; }
   .wb-tx-h { display:flex; justify-content:space-between; align-items:baseline; gap:10px 16px; flex-wrap:wrap; } .wb-tx-h b { font-size:15px; font-weight:500; }
   .wb-verify { margin:8px 0 14px; color:var(--stone); font-size:13px; line-height:1.65; } .wb-verify b { color:var(--ink); font-weight:500; }
-  .wb-tot { display:flex; gap:12px 28px; flex-wrap:wrap; margin-top:14px; padding-top:12px; border-top:1px solid var(--line); font-size:13px; color:var(--stone); } .wb-tot b { color:var(--ink); font-weight:500; } .wb-tot .fee b { color:var(--needs-you); }
   .c-table tr.cur td { color:var(--ink); }
   .c-table .wb-row-actions { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin-top:12px; } .c-table .wb-row-actions .btn { margin:0; }
   /* Decision #20: a multisig transaction's signatures so far, and the next step. */
@@ -2102,9 +2150,15 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .hw-verify-row #new-verify-device-btn { flex:0 1 auto; white-space:normal; text-align:left; line-height:1.2; }
   .hw-verify-row #new-verify-other-btn { flex:none; font-size:13px; }
   #new-verify-controls > .hw-pick { margin:0 0 8px; }
-  details.advanced#new-verify-fold { border-top:0; padding-top:0; margin:0 0 10px; }
-  details.advanced#new-verify-fold[open] > summary { margin-bottom:0; }
-  #new-verify-fold > .field-help { margin:0 0 10px; font-size:13px; line-height:19px; color:var(--ink); }
+  .dest-check-top { display:flex; align-items:center; gap:12px; flex-wrap:wrap; font-size:13px; line-height:19px; }
+  .dest-check-top .btn { min-height:36px; }
+  @media (max-width:1023px) { .dest-check-top .btn { min-height:44px; } }
+  #new-verify-body { display:flex; flex-direction:column; gap:10px; margin-top:12px; padding-top:12px; border-top:1px solid var(--line); }
+  #new-verify-body.hidden { display:none; }
+  #new-verify-addrs code { min-width:0; font-family:var(--font-mono); overflow-wrap:anywhere; }
+  #new-verify-addrs .wza-addr code { flex:1 1 calc(100% - 44px); font-size:12.5px; line-height:19px; }
+  #new-verify-body .field-help { margin:0; font-size:13px; line-height:19px; }
+  #new-verify-controls .field-help { margin:0 0 10px; color:var(--ink); }
   #new-verify-device-msg:empty { display:none; }
   .cc { display:flex; gap:10px; padding:12px; border-radius:var(--radius-btn); border:1px solid var(--border); align-items:flex-start; cursor:pointer; background:transparent; color:var(--ink); }
   .cc:hover { background:var(--hover); }
@@ -2179,8 +2233,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
      below the panel saves and tests. */
   #conn-panel[data-mode="onboarding"] .conn-cols { grid-template-columns:minmax(0,1fr); }
   #conn-panel[data-mode="onboarding"] :is(#connect-save, #connect-discard) { display:none; }
-  #connect-apply[data-state="intro"] .conn-status-wrap { color:var(--ink); font-size:15px; line-height:22px; }
-  #connect-apply[data-state="intro"] .conn-status-wrap i { display:none; }
+  #connect-apply:is([data-state="intro"], [data-state="none"]) .conn-status-wrap { color:var(--ink); font-size:15px; line-height:22px; }
+  #connect-apply:is([data-state="intro"], [data-state="none"]) .conn-status-wrap i { display:none; }
   #conn-read-found .nd-rows { margin-top:6px; }
   #conn-read-found .nd-say { flex:none; margin-top:6px; min-height:40px; }
   #conn-read-found .btn { margin:4px 0 0; }
@@ -2199,6 +2253,11 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .ob-step-pill.done .ob-step-num { background:var(--t-ok); border-color:var(--confirmed); color:var(--confirmed); }
   .ob-step { display:flex; flex-direction:column; gap:16px; }
   .ob-foot { display:flex; align-items:center; justify-content:space-between; gap:12px 16px; flex-wrap:wrap; padding-top:4px; }
+  .ob-backup { display:flex; align-items:center; justify-content:space-between; gap:10px 16px; flex-wrap:wrap; padding-top:16px; border-top:1px solid var(--line); }
+  .ob-backup p { margin:0; flex:1 1 320px; font-size:13px; line-height:19px; color:var(--stone); }
+  .ob-backup .backup-status { flex-basis:100%; }
+  .backup-status { overflow-wrap:anywhere; }
+  .backup-status:empty { display:none; }
   .ob-foot-hint { margin:0; font-size:13px; line-height:19px; color:var(--stone); }
   .ob-foot-right { display:inline-flex; align-items:center; gap:10px; flex-wrap:wrap; margin-left:auto; }
   .ob-detect-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:12px; }
@@ -2238,6 +2297,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .nd-note { font:12px/19px var(--font-mono); color:var(--stone); min-width:0; overflow-wrap:break-word; }
   .nd-act { justify-self:end; display:inline-flex; align-items:center; gap:8px; }
   .nd-tag { font:12px/18px var(--font-mono); color:var(--confirmed); display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
+  .nd-act.both { max-width:142px; text-align:right; }
+  .nd-act.both .btn, .nd-act.both .nd-tag { white-space:normal; }
   .nd-tag.wait { color:var(--needs-you); }
   .nd-tag.was { color:var(--stone); }
   .nd-row.miss .nd-dot { background:transparent; box-shadow:inset 0 0 0 1.5px var(--edge); }
@@ -2348,7 +2409,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .wz-hero .fig2.num { font-family:var(--font-mono); font-size:24px; }
   .wz-addr-hero { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-height:32px; }
   .wz-addr-hero code { font-family:var(--font-mono); font-size:14px; line-height:20px; color:var(--ink); word-break:break-all; }
-  .wz-addr-hero code.c-faint { color:var(--stone); }
   .wz-facts { font-size:13px; line-height:19px; color:var(--stone); }
   .wz-facts b { color:var(--ink); font-weight:500; }
   .wz-facts:empty { display:none; }
@@ -2388,7 +2448,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   #wz-step-1 .note.wn .ic { flex:none; margin-top:1px; }
   #wz-step-1 .note.wn b { color:inherit; font-weight:500; }
   @media (max-width:1023px) {
-    .conn-seg-opt, .wz-desc-btn, #conn-detect .btn, #conn-detect-btn, .wallets-conn-actions .btn, #connection-popover-manage, #pf-route-manage, .ob-step-btn, #onboarding-return-btn, #ob-detect-mempool-btn, .ob-mempool-chip { min-height:44px; }
+    .conn-seg-opt, .wz-desc-btn, #conn-detect .btn, #conn-detect-btn, .wallets-conn-actions .btn, #connection-popover-manage, #pf-route-manage, .ob-step-btn, #onboarding-return-btn, #ob-detect-mempool-btn, .ob-mempool-chip, #ob-backup-btn, #settings-backup-btn { min-height:44px; }
     .conn-cols { grid-template-columns:minmax(0,1fr); }
     #conn-read-other, .send-box .send-count .linkish { min-height:44px; }
     .send-box #wz-pb-row label.opt { min-height:44px; align-items:center; }
@@ -2427,6 +2487,11 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .coins-hl .fig2.num { font-family:var(--font-mono); }
   .coins-facts { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:12.5px; line-height:18px; color:var(--stone); margin-bottom:10px; }
   .coins-facts:empty { display:none; }
+  .coin-key { display:block; }
+  .coin-key-pick { margin:0 0 10px; }
+  .coin-key-why { margin-top:10px; font-size:12.5px; line-height:18px; color:var(--stone); }
+  .coin-key-why p { margin:0 0 4px; }
+  .coin-key-why b { color:var(--ink); font-weight:500; }
   .coins-facts b { color:var(--ink); font-weight:500; }
   .coins-facts .warn, .coins-facts .warn b { color:var(--needs-you); }
   #utxo-sel-bar { margin:0 0 10px; font-size:12px; line-height:17px; color:var(--stone); }
@@ -2488,9 +2553,10 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .plan-pace-folds .c-chart-wrap { margin-top:8px; }
   .plan-pace-folds .wb-list { margin:4px 0 6px 18px; }
   .plan-shape-card .cc, #plan-scope .cc { margin:0; }
-  .plan-shape-card .cc input[type=radio], #plan-scope .cc input[type=checkbox] { width:16px; height:16px; margin:3px 0 0; flex:none; accent-color:var(--accent); }
-  .plan-shape-card .cc .h3, #plan-scope .cc .h3 { display:block; font-weight:500; font-size:15px; line-height:22px; color:var(--ink); }
-  .plan-shape-card .cc .sub, #plan-scope .cc .sub { display:block; margin-top:2px; font-size:13px; line-height:19px; color:var(--stone); }
+  .key-first { margin:12px 0; }
+  .plan-shape-card .cc input[type=radio], #plan-scope .cc input[type=checkbox], .key-first input[type=checkbox] { width:16px; height:16px; margin:3px 0 0; flex:none; accent-color:var(--accent); }
+  .plan-shape-card .cc .h3, #plan-scope .cc .h3, .key-first .h3 { display:block; font-weight:500; font-size:15px; line-height:22px; color:var(--ink); }
+  .plan-shape-card .cc .sub, #plan-scope .cc .sub, .key-first .sub { display:block; margin-top:2px; font-size:13px; line-height:19px; color:var(--stone); }
   .plan-fee-kv { grid-template-columns:84px minmax(0,1fr); gap:8px 16px; font-size:13px; line-height:19px; }
   .plan-fee-kv dd { color:var(--ink); }
   .plan-fee-kv dd.st { color:var(--stone); }
@@ -2503,6 +2569,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   #dial-preview.est-body.unavailable { color:var(--failed); }
   .est-hero { padding-bottom:12px; }
   .est-hero .fig { font:500 44px/48px var(--font-display); letter-spacing:-0.02em; color:var(--ink); }
+  #plan-saved-key:empty { display:none; }
+  .est-key { margin:4px 0 0; font-size:13px; line-height:19px; color:var(--stone); }
   .est-hero .sub { margin-top:4px; font-size:13px; line-height:19px; color:var(--stone); }
   .est-row { padding:12px 0; border-top:1px solid var(--line); }
   .est-row-top { display:flex; align-items:baseline; gap:8px; flex-wrap:nowrap; }
@@ -2621,7 +2689,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .gz-hr { margin:14px 0; }
   .gz-redraw { flex-wrap:nowrap; align-items:flex-start; gap:10px; }
   .gz-redraw p { margin:0; flex:1; }
-  .gz-redraw .btn { flex:none; display:inline-flex; align-items:center; gap:6px; }
+  .gz-redraw .btn, #plan-apart .btn { flex:none; display:inline-flex; align-items:center; gap:6px; }
+  #plan-apart { align-items:center; }
   /* Privacy: what the plan does (left) and what it does not (right) */
   .plan-priv-cols { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px 24px; }
   .plan-priv-h { margin:0 0 8px; font:500 13px/19px var(--font-sans); color:var(--ink); }
@@ -2773,7 +2842,6 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .sign-sel-meta .wn { color:var(--needs-you); }
   .sign-sel-meta .b { color:var(--ink); font-weight:500; }
   .sign-sel-io { display:flex; flex-direction:column; gap:12px; }
-  .sign-sel-io .wb-io { margin:0; }
   .sign-sel-io .wb-verify { margin:0; font-size:13px; line-height:19px; color:var(--stone); }
   .sign-sel-io .wb-verify b { color:var(--ink); font-weight:500; }
   .sign-sel-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
@@ -2949,6 +3017,10 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .done-hero-text .c-headline > span { font:400 18px/24px var(--font-display); color:var(--stone); }
   .done-meta-line { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; font-size:13px; line-height:19px; color:var(--stone); }
   #wz-done-title.done-title-lbl { margin:0; font:500 13px/19px var(--font-sans); color:var(--ink); letter-spacing:0; }
+  #done-key-visible { font-size:14px; line-height:1.65; color:var(--stone); overflow-wrap:anywhere; }
+  #done-key-visible p { margin:0; }
+  #done-key-visible ul { margin:6px 0 0; padding-left:20px; font-size:13px; }
+  #done-key-visible summary { cursor:pointer; font-size:13px; min-height:32px; display:inline-flex; align-items:center; }
   .done-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
   .done-stat { background:var(--surface2); border:1px solid var(--border); border-radius:var(--radius-btn); padding:14px; min-width:0; display:flex; flex-direction:column; gap:2px; }
   .done-stat-v { font:500 20px/26px var(--font-mono); font-variant-numeric:tabular-nums; color:var(--ink); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -2957,6 +3029,9 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   .done-next .h2 { margin:0; font:500 18px/24px var(--font-display); }
   .done-next .stp { font-size:14px; line-height:20px; }
   .done-next .stp .b { display:block; }
+  .done-next #done-gap-limit { display:block; margin-top:6px; }
+  .done-next #done-gap-limit:empty { display:none; }
+  .done-next #done-gap-limit .num { color:var(--ink); }
   .done-next #wz-labels { width:100%; margin:0; display:inline-flex; align-items:center; justify-content:center; gap:8px; }
   .done-next #label-export-status:empty { display:none; }
   .done-next #label-export-status { margin:-4px 0 0; font-size:12.5px; }
@@ -3212,8 +3287,9 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <div class="wstep"><span class="wstep-n" aria-hidden="true">3</span><div><div class="wstep-t">Your server sends on schedule</div><div class="wstep-d">Each one inside its own send window, over Tor.</div></div></div>
         </div>
         <div class="wg-foot">
-          <p class="gate-backup">Backup = copy the vault's <code>.db</code> file and its <code>.salt</code> sidecar (both in <code>vaults/</code>) somewhere safe. Both are required to open it again. The small <code>.meta</code> file only labels this list and is rebuilt when you unlock.</p>
-          <details class="advanced gate-adv"><summary>Opening from Start9?</summary><p class="muted">Use the service’s HTTPS address. If asked for an access token, copy it from the service’s <b>Show Auth Token</b> action. The token changes when the service restarts.</p><p class="muted">Keep the longship service running during migration. Closing this browser is fine, and once a plan is started, locking the vault keeps it sending in the background. It keeps sending after a restart or power cut too: while the plan sends, the vault’s key is saved on the server so it can open again by itself, locked.</p></details>
+          <p class="gate-backup not-docker">Backup = <b>Download backup</b> in Settings, once the vault is open. Or, with longship stopped, copy the vault's <code>.db</code> file and its <code>.salt</code> sidecar (both in <code>vaults/</code>) somewhere safe; both are required to open it again. The small <code>.meta</code> file only labels this list and is rebuilt when you unlock.</p>
+          <div class="gate-backup in-docker">Backup = <b>Download backup</b> in Settings, once the vault is open: one file, still encrypted. {{DOCKER_RESTORE_TEXT}}<pre class="link-command">{{DOCKER_RESTORE_COMMAND}}</pre></div>
+          <details class="advanced gate-adv"><summary><span class="not-docker">Opening from Start9?</span><span class="in-docker">Need a new link?</span></summary><p class="muted not-docker">Use the service’s HTTPS address. If asked for an access token, copy it from the service’s <b>Show Auth Token</b> action. The token changes when the service restarts.</p><p class="muted not-docker">Keep the longship service running during migration. Closing this browser is fine, and once a plan is started, locking the vault keeps it sending in the background. It keeps sending after a restart or power cut too: while the plan sends, the vault’s key is saved on the server so it can open again by itself, locked. The cost: while the key is saved, whoever takes the server or its drive can open that vault, read it, and send the signed transactions that still wait, all at once. They cannot move your coins anywhere else.</p><p class="muted in-docker">{{DOCKER_NEW_LINK_TEXT}}</p><pre class="link-command in-docker">{{DOCKER_LINK_COMMAND}}</pre><p class="muted in-docker">Keep this computer on and awake while a plan sends: while it is off or asleep, nothing is sent. Closing this browser is fine, and once a plan is started, locking the vault keeps it sending in the background.</p><p class="muted in-docker if-waits">{{DOCKER_CONTINUE_OFF_TEXT}}</p><p class="muted in-docker if-continues">{{DOCKER_CONTINUE_ON_TEXT}}</p></details>
         </div>
       </div>
       <section class="card wg-card col" aria-label="Vault access">
@@ -3477,8 +3553,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           </div>
           <div id="ob-price-mempool-row" class="ob-price-extra hidden">
             <label class="fl" for="ob-price-custom">Your mempool base URL</label>
-            <input id="ob-price-custom" class="in mono" spellcheck="false" autocomplete="off" placeholder="http://umbrel.local:3006/" aria-describedby="ob-price-startos-say" oninput="syncObPriceStartosSay()">
-            <p id="ob-price-startos-say" class="xs st field-help hidden"><span class="mono">startos-mempool</span> is the Mempool on this box. Longship looks up its address each time it asks for the price.</p>
+            <input id="ob-price-custom" class="in mono" spellcheck="false" autocomplete="off" placeholder="http://umbrel.local:3006/" aria-describedby="ob-price-place-say" oninput="syncObPricePlaceSay()">
+            <p id="ob-price-place-say" class="xs st field-help hidden"></p>
             <div class="ob-mempool-chips" id="ob-price-mempool-chips"></div>
           </div>
           <div id="ob-price-msg"></div>
@@ -3499,6 +3575,11 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <button type="button" class="btn" id="ob-finish-btn" onclick="onboardingSaveAndFinish(this)">Save &amp; continue to Wallets →</button>
         </div>
       </div>
+    </div>
+    <div class="ob-backup">
+      <p><b>Back up this vault.</b> One file, still encrypted: it opens with your password. Take a new one after signing, and never run two copies of the same vault. Later: Settings, This vault.</p>
+      <button type="button" class="btn ghost gh sm" id="ob-backup-btn" onclick="downloadBackup(this,'ob-backup-status')">Download backup</button>
+      <p id="ob-backup-status" class="field-help backup-status" role="status"></p>
     </div>
   </section>
 
@@ -3530,8 +3611,10 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
         <div class="wz-hero-wrap">
           <div class="wz-hero" id="old-headline"><span class="fig2">Loading the source wallet…</span></div>
           <div class="wz-facts" id="old-facts"></div>
+          <div class="wz-facts" id="old-exposure"></div>
         </div>
         <div class="wz-stored-body hidden" id="old-stored">
+          <div class="note wn hidden" id="old-taproot-note"></div>
           <div id="old-captured"></div>
           <div id="old-ms-verify"></div>
           <div id="old-discovery"></div>
@@ -3540,6 +3623,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <button type="button" class="btn gh sm" id="old-copy-key" data-copy="" data-copy-kind="account key" aria-label="Copy source account key"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-copy"/></svg><span id="old-copy-key-lbl">Copy key</span></button>
             <button type="button" class="wz-desc-btn" id="old-desc-btn" aria-expanded="false" aria-controls="old-desc-panel" onclick="toggleDescriptorPanel('old')"><span aria-hidden="true">▸</span><span>Full descriptor</span></button>
             <span class="sp"></span>
+            <button type="button" class="btn gh sm hidden" id="old-scan-btn" onclick="scanSourceAgain(this)">Scan again</button>
             <button type="button" class="btn gh sm hidden" id="old-add-multisig-btn" onclick="openWalletImport('old','multi')">+ Add multisig source</button>
             <button type="button" class="btn gh sm" id="old-replace-btn" aria-expanded="false" onclick="toggleWalletImport('old')">Replace source…</button>
           </div>
@@ -3556,7 +3640,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <button type="button" id="old-method-multi" aria-pressed="false" onclick="chooseImportMethod('old','multi')">Multisig · P2WSH</button>
           </div>
           <div id="old-single">
-            <p id="old-key-intro" class="field-help">Watch-only: paste the source account xpub.</p>
+            <p id="old-key-intro" class="field-help">Watch-only: paste the source account xpub. The key carries its own account number; Longship reads it from the key.</p>
             <p id="old-device-intro" class="field-help hidden">Connect your hardware wallet, pick its address type and account, then import.</p>
             <div id="old-hw-picker-wrap" class="hw-picker-row hidden"><span class="fl" id="old-hw-device-lbl">Hardware wallet</span><div id="old-hw-device" class="hw-pick" role="radiogroup" aria-labelledby="old-hw-device-lbl"></div></div>
             <div id="old-key-entry"><label class="fl" for="old-xpub">Account public key (xpub / tpub)</label><input id="old-xpub" class="in mono" spellcheck="false" autocomplete="off" placeholder="xpub… / tpub…"></div>
@@ -3570,11 +3654,11 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
                 <option value="all">Scan all types &amp; accounts (device)</option>
               </select></div>
               <div><label class="fl" for="old-label">Label <span class="c-faint">· optional</span></label><input id="old-label" class="in" placeholder="source wallet"></div>
-              <div><label class="fl" for="old-acct">Account number</label><input id="old-acct" class="in" type="number" min="0" max="2147483647" value="0" aria-describedby="old-acct-help"></div>
+              <div id="old-acct-field" class="hidden"><label class="fl" for="old-acct">Account number</label><input id="old-acct" class="in" type="number" min="0" max="2147483647" value="0" aria-describedby="old-acct-help"></div>
               <div id="old-fingerprint-field"><label class="fl" for="old-fp">Master fingerprint <span class="c-faint">· for signing</span></label><input id="old-fp" class="in mono" spellcheck="false" autocomplete="off" placeholder="e.g. 976d1a60"></div>
             </div>
-            <details class="why" id="old-acct-why"><summary>why</summary>
-              <p class="field-help" id="old-acct-help">The hardened account index of this key. A pasted xpub must match it; a single-type device import reads this account.</p>
+            <details class="why hidden" id="old-acct-why"><summary>why</summary>
+              <p class="field-help" id="old-acct-help">Which account the device is asked for (m/purpose'/coin'/N'). The first account is 0. "Scan all types" ignores it and reads every account.</p>
             </details>
             <div class="action-row">
               <button type="button" class="btn" id="old-import-key" onclick="importWallet('old',this)">Import source key</button>
@@ -3596,8 +3680,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             </div>
           </div>
           <div id="old-msg" role="status" aria-live="polite"></div>
-          <details class="advanced hidden" id="old-multi-help"><summary>Which multisig wallets can be imported</summary><p class="field-help">Native P2WSH <span class="mono">sortedmulti</span>, any k-of-n up to 15 cosigners, every cosigner with its master fingerprint and path (the signers need them). Both chains (<span class="mono">&lt;0;1&gt;/*</span>) or the receive chain only (<span class="mono">/0/*</span>, older Sparrow; change is then <span class="mono">/1/*</span>). Nested P2SH-P2WSH, legacy P2SH, unsorted <span class="mono">multi</span> and Taproot multisig are refused for now, with the reason. A multisig is kept next to a single-sig source: one plan moves both, each coin in its own transaction, and each transaction is signed where its coin lives. One multisig source is kept per BIP48 account: a different multisig at the same account (Sparrow puts every multisig at account 0) replaces the stored one, and its coins are no longer migrated — migrate one multisig, then import the next.</p></details>
-          <details class="advanced" id="old-single-help"><summary>Address types and account discovery</summary><p class="field-help">Pick the address type your wallet uses — most modern wallets use Native SegWit. Not sure? "Scan all types" checks every standard type so no coins are missed. <b>Hardware wallet import</b> with "Scan all types" imports the <b>whole wallet</b>: every address type and every account the seed has used (account 0, 1, 2 … stopping at the first account with no history; at most 20 per type). With one address type it imports that type at the account number above — the way to reach an account another wallet created with a gap.</p></details>
+          <details class="advanced hidden" id="old-multi-help"><summary>Which multisig wallets can be imported</summary><p class="field-help">Native P2WSH <span class="mono">sortedmulti</span>, any k-of-n up to 15 cosigners, every cosigner with its master fingerprint and path (the signers need them). Both chains (<span class="mono">&lt;0;1&gt;/*</span>) or the receive chain only (<span class="mono">/0/*</span>, older Sparrow; change is then <span class="mono">/1/*</span>). Nested P2SH-P2WSH, legacy P2SH, unsorted <span class="mono">multi</span> and Taproot multisig are refused for now, with the reason. A multisig is kept next to a single-sig source: one plan moves both, coins of the two never share a transaction, and each transaction is signed where its coins live. One multisig source is kept per BIP48 account: a different multisig at the same account (Sparrow puts every multisig at account 0) replaces the stored one, and its coins are no longer migrated — migrate one multisig, then import the next.</p></details>
+          <details class="advanced" id="old-single-help"><summary>Address types and account discovery</summary><p class="field-help">Pick the address type your wallet uses — most modern wallets use Native SegWit. Not sure? "Scan all types" checks every standard type so no coins are missed. <b>Hardware wallet import</b> with "Scan all types" imports the <b>whole wallet</b>: every address type and every account the seed has used (account 0, 1, 2 … stopping at the first account with no history; at most 20 per type). With one address type it imports that type at the account number set under "Hardware wallet" — the way to reach an account another wallet created with a gap.</p></details>
         </div>
       </section>
 
@@ -3614,17 +3698,22 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
         </div>
         <div class="wz-stored-body hidden" id="new-stored">
           <div id="new-addr-verify" class="hidden">
-            <details class="advanced hidden" id="new-verify-fold"><summary>This key is from a hardware wallet? Check the address on its screen</summary>
-              <p class="field-help">Connect the device that holds this key. It shows the first receive address on its own screen, and Longship compares it with the one above. Optional.</p>
-              <div id="new-verify-fold-slot"></div>
-            </details>
-            <div id="new-verify-controls">
-              <div id="verify-hw-device" class="hw-pick sm" role="radiogroup" aria-label="Hardware wallet for address verification"></div>
-              <div class="hw-verify-row">
-                <button type="button" class="btn gh sm" id="new-verify-device-btn" onclick="verifyDestAddressOnDevice(this)">Show the address on my Trezor</button>
-                <button type="button" class="btn qt" id="new-verify-other-btn" onclick="destVerifyUseAnother()">use another device</button>
+            <div class="dest-check-top">
+              <button type="button" class="btn gh sm" id="new-verify-toggle" aria-expanded="false" aria-controls="new-verify-body" onclick="destVerifyToggle()">Verify on hardware wallet</button>
+              <span id="new-verify-status" role="status"></span>
+            </div>
+            <div id="new-verify-body" class="hidden">
+              <p class="field-help" id="new-verify-help"></p>
+              <div id="new-verify-addrs"></div>
+              <div id="new-verify-controls">
+                <p class="field-help hidden" id="new-verify-explain">Connect the device that holds this key. It shows the first receive address on its own screen, and Longship compares it with the one above. Optional.</p>
+                <div id="verify-hw-device" class="hw-pick sm" role="radiogroup" aria-label="Hardware wallet for address verification"></div>
+                <div class="hw-verify-row">
+                  <button type="button" class="btn gh sm" id="new-verify-device-btn" onclick="destVerifyCheck(0,this)" disabled>Show the address on my device</button>
+                  <button type="button" class="btn qt" id="new-verify-other-btn" onclick="destVerifyUseAnother()">use another device</button>
+                </div>
+                <div id="new-verify-device-msg" class="c-hint" role="status" aria-live="polite"></div>
               </div>
-              <div id="new-verify-device-msg" class="c-hint" role="status" aria-live="polite"></div>
             </div>
           </div>
           <div id="new-captured"></div>
@@ -3649,7 +3738,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <button type="button" id="new-method-multi" aria-pressed="false" onclick="chooseImportMethod('new','multi')">Multisig · P2WSH</button>
           </div>
           <div id="new-single">
-            <p id="new-key-intro" class="field-help">Watch-only: paste the destination account xpub. Never a seed.</p>
+            <p id="new-key-intro" class="field-help">Watch-only: paste the destination account xpub. Never a seed. The key carries its own account number; Longship reads it from the key.</p>
             <p id="new-device-intro" class="field-help hidden">Connect the destination hardware wallet, pick its address type and account, then import. The key is shown on the device screen.</p>
             <div id="new-hw-picker-wrap" class="hw-picker-row hidden"><span class="fl" id="new-hw-device-lbl">Hardware wallet</span><div id="new-hw-device" class="hw-pick" role="radiogroup" aria-labelledby="new-hw-device-lbl"></div></div>
             <div id="new-key-entry"><label class="fl" for="new-xpub">Account public key (xpub / tpub)</label><input id="new-xpub" class="in mono" spellcheck="false" autocomplete="off" placeholder="xpub… / tpub…"></div>
@@ -3662,10 +3751,10 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
                 <option value="tr">Taproot (BIP86)</option>
               </select></div>
               <div><label class="fl" for="new-label">Label <span class="c-faint">· optional</span></label><input id="new-label" class="in" placeholder="destination wallet"></div>
-              <div><label class="fl" for="new-acct">Account number</label><input id="new-acct" class="in" type="number" min="0" max="2147483647" value="0" aria-describedby="new-acct-help"></div>
+              <div id="new-acct-field" class="hidden"><label class="fl" for="new-acct">Account number</label><input id="new-acct" class="in" type="number" min="0" max="2147483647" value="0" aria-describedby="new-acct-help"></div>
             </div>
-            <details class="why" id="new-acct-why"><summary>why</summary>
-              <p class="field-help" id="new-acct-help">The destination account to pay into — account 0 unless you know why not. Destinations are never auto-discovered.</p>
+            <details class="why hidden" id="new-acct-why"><summary>why</summary>
+              <p class="field-help" id="new-acct-help">Which account the device is asked for, and so the account that is paid. The first account is 0. Destinations are never auto-discovered.</p>
             </details>
             <div class="action-row">
               <button type="button" class="btn" id="new-import-key" onclick="importWallet('new',this)">Import destination key</button>
@@ -3700,7 +3789,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             </div>
           </div>
           <div id="new-msg" role="status" aria-live="polite"></div>
-          <details class="advanced"><summary>How to verify a destination</summary><p class="field-help">With a hardware wallet, compare the account key (or the first receive address, with the “Show the address” button) on its screen with the one stored here — the device screen is the one surface a compromised computer cannot draw on. With a pasted key, independently compare the master fingerprint and the first receive address in your wallet software. Each migration output uses a fresh address from this wallet, checked against the chain for prior history before a plan commits. Importing again replaces the previous destination; only the latest import is ever paid.</p></details>
+          <details class="advanced"><summary>How to verify a destination</summary><p class="field-help">With a hardware wallet, compare the account key (or the first receive address, with “Verify on hardware wallet”) on its screen with the one stored here — the device screen is the one surface a compromised computer cannot draw on. With a pasted key, independently compare the master fingerprint and the first receive address (“Verify on hardware wallet” shows it) in your wallet software. Each migration output uses a fresh address from this wallet, checked against the chain for prior history before a plan commits. Importing again replaces the previous destination; only the latest import is ever paid.</p></details>
         </div>
       </section>
 
@@ -3723,7 +3812,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <section class="wz-section card plan-coins-card" id="wz-4" data-section="coins" aria-label="Coins">
             <div class="ch">
               <h2 class="h2">Coins</h2>
-              <span class="sub">each coin moves in its own transaction</span>
+              <span class="sub">coins on one address move together</span>
               <span class="sp"></span>
               <span class="sub" id="coins-last-scan"></span>
               <button type="button" class="btn ghost gh sm" id="coins-sync" onclick="syncOld(this)"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-refresh"/></svg><span data-busy-lbl>Sync source wallet</span></button>
@@ -3737,6 +3826,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
               </div>
             </div>
             <div class="coins-facts" id="coins-facts"></div>
+            <div class="coin-key-pick hidden" id="coin-key-pick"><button type="button" class="btn ghost gh sm" id="coin-key-only" onclick="selectKeyVisible()">Select only key-visible coins</button></div>
             <p id="utxo-sel-bar" role="status"></p>
             <div class="note wn hidden" id="utxo-sel-warn"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-alert"/></svg><span>Custom selection active — amount and timing jitter still apply, but hand-picked inputs can re-link clusters. Prefer migrating everything unless you know why you're excluding coins.</span></div>
             <div id="sync-msg" role="status" aria-live="polite"></div>
@@ -3761,6 +3851,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
                   <button type="button" class="btn qt" id="coin-match-remove" onclick="selectMatching('remove')">Remove from selection</button>
                 </div>
                 <div id="utxo-list"></div>
+                <div class="coin-key-why" id="coin-key-why"></div>
                 <p class="c-hint hidden" id="coin-filter-note"></p>
                 <div class="c-actions wza-more hidden" id="coins-more"><button type="button" class="btn ghost gh sm" id="coins-more-btn" onclick="toggleCoinsExpanded()">Show all</button><span class="c-hint" id="coins-more-note"></span></div>
                 <details class="advanced hidden" id="coin-filter-panel"><summary>Filter the coin list</summary><p class="field-help">Filters change the view only. They do not change your selection.</p>
@@ -3798,6 +3889,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
                 <span><span class="full-lbl">10 · longer schedule, more timing cover</span><span class="short-lbl">10 · more timing cover</span></span>
               </div>
               <p id="dial-guide" class="plan-pace-guide"></p>
+              <label class="cc key-first hidden" id="key-first-box"><input type="checkbox" id="key-first" onchange="feeInputsChanged()"><span><span class="h3">Send key-visible coins first</span><span class="sub"><span id="key-first-gain">Gets them off visible keys sooner.</span> The order can hint that these sends belong together.</span></span></label>
               <span class="sr-only" id="dial-basis"></span>
               <div class="plan-pace-folds">
                 <details class="plan-fold" id="dial-chart-fold">
@@ -3814,8 +3906,8 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
                   <ul class="wb-list">
                     <li><b>Right</b>: longer random gaps between transactions. The same fees; harder to link by timing.</li>
                     <li><b>Left</b>: short gaps, so the migration finishes sooner. Easiest to link by timing.</li>
-                    <li><b>Outputs</b>: drawn at random for each coin (mostly 2), the same at every pace.</li>
-                    <li><b>Limit</b>: this reduces some timing and amount correlations. The transaction graph and aggregate amounts remain visible; it is not CoinJoin. Coins are never combined at any setting.</li>
+                    <li><b>Outputs</b>: drawn at random for each transaction (mostly 2), the same at every pace.</li>
+                    <li><b>Limit</b>: this reduces some timing and amount correlations. The transaction graph and aggregate amounts remain visible; it is not CoinJoin. Coins on one address move together; coins on different addresses never do, at any setting.</li>
                   </ul>
                 </details>
               </div>
@@ -3846,14 +3938,14 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
                 <span class="sub">how each coin arrives</span>
               </div>
               <div class="g opt2" style="gap:8px" role="radiogroup" aria-label="Output shape">
-                <label class="cc"><input type="radio" name="wb-shape" id="split-coins" value="split" checked onchange="feeInputsChanged()"><span><span class="h3">Split each coin</span><span class="sub">1 to 4 outputs per coin, mostly 2, drawn at random. Amounts are harder to pair with the old coins.</span></span></label>
-                <label class="cc"><input type="radio" name="wb-shape" id="whole-coins" value="whole" onchange="feeInputsChanged()"><span><span class="h3">Keep each coin whole</span><span class="sub">One destination address per coin; each arrives as one coin, minus its fee.</span></span></label>
+                <label class="cc"><input type="radio" name="wb-shape" id="split-coins" value="split" checked onchange="feeInputsChanged()"><span><span class="h3">Split each coin</span><span class="sub">1 to 4 outputs per transaction, mostly 2, drawn at random. Amounts are harder to pair with the old coins.</span></span></label>
+                <label class="cc"><input type="radio" name="wb-shape" id="whole-coins" value="whole" onchange="feeInputsChanged()"><span><span class="h3">Keep each coin whole</span><span class="sub">One destination address per transaction, minus its fee. The coins of one address arrive as one.</span></span></label>
               </div>
               <details class="plan-fold" id="min-output-box">
-                <summary><svg class="ic ic-chev" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-right"/></svg><span>Smallest output · <span class="num" id="min-output-summary">0.0005</span> BTC</span></summary>
+                <summary><svg class="ic ic-chev" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-right"/></svg><span>Smallest output · <span class="num" id="min-output-summary" data-sats="50000">0.0005</span> BTC</span></summary>
                 <div class="plan-fold-body">
                   <div><label class="fl" for="min-output">Smallest output · BTC</label><input id="min-output" class="in" type="number" min="0.00000546" max="0.1" step="0.0001" value="0.0005" oninput="feeInputsChanged()"></div>
-                  <p class="field-help" style="margin:0">No split output is smaller than this, so a coin under twice it moves whole. The default 0.0005 BTC moves coins under 0.001 BTC as they are. Tiny outputs cost nearly as much to spend as big ones and tempt you to combine coins later.</p>
+                  <p class="field-help" id="min-output-help" style="margin:0">No split output is smaller than this, so a coin under twice it moves whole. The default 0.0005 BTC moves coins under 0.001 BTC as they are. For the coins of one address, their total counts. Tiny outputs cost nearly as much to spend as big ones and tempt you to combine coins later.</p>
                 </div>
               </details>
             </section>
@@ -3891,6 +3983,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <div id="plan-gen-msg" role="status" aria-live="polite"></div>
           <div class="ch rail-saved"><h2 class="h2">Saved plan</h2><span class="sub">locked</span></div>
           <dl class="kv plan-saved-kv rail-saved" id="plan-saved-figures"></dl>
+          <div class="rail-saved" id="plan-saved-key"></div>
           <button type="button" class="btn plan-gen-btn rail-saved" id="open-saved-review" onclick="setPlanMode('review')">Open saved review →</button>
           <p class="xs st plan-gen-sub rail-saved">To change coins, pace or fees, use Edit plan…</p>
         </aside>
@@ -3950,6 +4043,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             </dl>
             <p class="plan-rev-dates" id="p-dates"></p>
           </section>
+          <div class="note wn c12 hidden" id="plan-apart" role="status"></div>
           <section class="card" id="plan-sched" aria-label="Schedule">
             <div class="ch">
               <h2 class="h2">Schedule</h2>
@@ -4001,6 +4095,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
       <div id="sign-history-note" class="note wn hidden"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-alert"/></svg><span><b>Previous migration completed — create a new plan in Plan → Configure.</b> Nothing here acts on the finished migration.</span></div>
       <div id="batch-done" class="note ok hidden"></div>
       <div id="start-card-7" class="hidden"></div>
+      <div id="sign-taproot-note" class="note wn hidden"></div>
 
       <div class="g12 sign-grid" id="sign-grid">
         <div class="col c8 sign-left">
@@ -4176,7 +4271,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <div class="rw" style="align-items:baseline"><h2 class="h2">Signed</h2><span class="sub">what will be sent</span><span class="sp"></span><span class="s ok" id="pf-signed-st"><i></i>ready</span></div>
           <dl class="fr" id="pf-signed-dl">
             <dt>Transactions</dt><dd><span id="pf-headline-slot"></span><small id="pf-signed-tx-note">nothing has been sent</small></dd>
-            <dt>Amount</dt><dd id="pf-signed-amt">—<small>one coin per transaction</small></dd>
+            <dt>Amount</dt><dd id="pf-signed-amt">—<small>coins on one address move together</small></dd>
             <dt>Fees</dt><dd id="pf-signed-fee">—<small>—</small></dd>
             <dt>Outputs</dt><dd id="pf-signed-outs">—<small>all on fresh addresses</small></dd>
           </dl>
@@ -4195,7 +4290,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
         <section class="card fx c6 pf-card" id="pf-card-keep">
           <div class="rw" style="align-items:baseline"><h2 class="h2">Keep it running</h2><span class="sub">after you press Start</span><span class="sp"></span><span class="s ok"><i></i>understood</span></div>
           <dl class="fr" id="pf-keep-dl">
-            <dt>Leave on</dt><dd>keep this app running<small>you can close the browser and lock the vault</small></dd>
+            <dt>Leave on</dt><dd class="not-docker">keep this app running<small>you can close the browser and lock the vault</small></dd><dd class="in-docker">this computer, on and awake<small>while it is off or asleep, nothing is sent; you can close the browser and lock the vault</small></dd>
             <dt>Sleep</dt><dd>the schedule re-anchors<small>a laptop that wakes carries on without bursting</small></dd>
             <dt>Pause</dt><dd>you can still pause the engine<small>from the overview, after Start</small></dd>
             <dt>Reset</dt><dd>you can still reset the plan<small>as long as nothing has reached the network</small></dd>
@@ -4269,6 +4364,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
               </div>
             </div>
             <div id="wz-done-body" class="wb-done-body"></div>
+            <div id="done-key-visible" class="hidden"></div>
             <div class="done-stats" id="done-stats"></div>
             <div id="done-journey-slot"></div>
           </section>
@@ -4279,7 +4375,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <button type="button" class="btn" id="wz-labels" onclick="exportLabels()"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-download"/></svg>Export wallet labels (BIP-329)</button>
             <p id="label-export-status" class="field-help" role="status"></p>
             <div class="hr"></div>
-            <div class="stp"><b>2</b><span><span class="b">Verify the outcome in your wallet</span><span class="sub">Check the balance in your destination wallet software. Export the labels first: they cannot be re-exported after an erase.</span></span></div>
+            <div class="stp"><b>2</b><span><span class="b">Verify the outcome in your wallet</span><span class="sub">Check the balance in your destination wallet software. Export the labels first: they cannot be re-exported after an erase.</span><span class="sub" id="done-gap-limit"></span></span></div>
             <div class="hr"></div>
             <div class="stp"><b>3</b><span><span class="b">Remove local migration data</span><span class="sub" id="cleanup-help">Keep this vault until the migration is verified and you have checked your destination wallet.</span></span></div>
             <button type="button" class="btn ghost gh sm done-erase-btn" id="completion-erase" disabled onclick="eraseVault(currentVaultName)">Remove data…</button>
@@ -4291,10 +4387,10 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <details class="done-habits" id="done-habits">
               <summary><svg class="ic ic-chev" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-right"/></svg><span>How to avoid linking the coins again</span></summary>
               <div class="wb-done-body">
-                <p><b>Spending from this wallet — four habits that keep the migration intact.</b> Every old coin travelled in its own transaction, avoiding a common-input link between them. Other on-chain patterns can still link the migration, and your next spends can add more links.</p>
-                <p><b>1 · Never spend outputs from two different old coins in one transaction.</b> It proves both old coins, and your new wallet, are yours — the common-input link, rebuilt, and it spreads through every later spend. Export the labels below and import them into your wallet (Sparrow, Trezor Suite): outputs whose labels name the same old coin (e.g. <span class="mono">Old Trezor · 4f3ae1c2:1</span>) came from it and may be spent together; outputs of different old coins must not be. Prefer one old coin per payment. If you must consolidate, do it once, knowingly, and treat the result as one coin.</p>
+                <p><b>Spending from this wallet — four habits that keep the migration intact.</b> Coins on different old addresses never shared a transaction, avoiding a common-input link between them. Coins on one address moved together: that address already linked them. Other on-chain patterns can still link the migration, and your next spends can add more links.</p>
+                <p><b>1 · Never spend outputs from two different old coins in one transaction.</b> It proves both old coins, and your new wallet, are yours — the common-input link, rebuilt, and it spreads through every later spend. Export the labels below and import them into your wallet (Sparrow, Trezor Suite): outputs whose labels name the same old coin (e.g. <span class="mono">Old Trezor · 4f3ae1c2:1</span>), or the same coins of one old address, came from it and may be spent together; outputs of different old coins must not be. Prefer one old coin per payment. If you must consolidate, do it once, knowingly, and treat the result as one coin.</p>
                 <p><b>2 · Don’t deposit from this wallet straight to an exchange or any service that knows your name.</b> A KYC deposit hands them your identity → the deposit’s funding transaction → the old coin it came from, with that coin’s whole history and age. In the EU, an exchange must also verify that you own a self-hosted wallet that sends it more than €1,000, which ties that address to your name whatever the chain shows. If the old cluster is what you wanted to leave behind, put a hop in between first (CoinJoin, CoinSwap, or a Lightning loop).</p>
-                <p><b>3 · Never show this wallet’s xpub to anyone</b> — an accountant, a watch-only app, a portfolio tracker. The wallet is born with a birth certificate: its coins arrived as single-input transactions to fresh addresses in order, with non-round, never-repeated amounts — a shape software can classify as a scheduled migration. The xpub shows every funding transaction, so every old coin, its history, and the total. The label file names each new coin’s old coin and the label you gave the source wallet, so it is your coin map: keep it with the wallet, delete it once imported.</p>
+                <p><b>3 · Never show this wallet’s xpub to anyone</b> — an accountant, a watch-only app, a portfolio tracker. The wallet is born with a birth certificate: its coins arrived in separate transactions, most of them with a single input, to fresh addresses in order, with non-round, never-repeated amounts — a shape software can classify as a scheduled migration. The xpub shows every funding transaction, so every old coin, its history, and the total. The label file names each new coin’s old coin and the label you gave the source wallet, so it is your coin map: keep it with the wallet, delete it once imported.</p>
                 <p><b>4 · Keep these coins as savings; spend from a separate account.</b> Fund a second account (or a passphrase wallet) for everyday payments and deposits, ideally through a hop. A payment from that account then shows the hop, not the old coins.</p>
               </div>
             </details>
@@ -4731,7 +4827,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
 
     <section class="card" aria-labelledby="activity-blind-heading">
       <div class="ch" style="margin-bottom:8px"><h2 id="activity-blind-heading" class="h2">What the app cannot see</h2></div>
-      <p class="sub activity-blind-text">What the hardware wallet displayed or what you confirmed on it; which Tor relays carried a connection; what a broadcast server does with a transaction or keeps in its logs; anything that happened while the app was not running. The hourly digest in the log shows the heartbeat was alive; a missing hour is a gap in the record.</p>
+      <p class="sub activity-blind-text">What the hardware wallet displayed or what you confirmed on it; which Tor relays carried a connection; what a broadcast server does with a transaction or keeps in its logs; anything that happened while the app was not running. The hourly digest in the log shows the scheduler ran; a missing hour is a gap in the record.</p>
     </section>
   </section>
   <section id="s-settings" class="screen hidden">
@@ -4792,8 +4888,12 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
           <dt>Name</dt><dd class="mono" id="settings-vault-name">—</dd>
           <dt>Network</dt><dd id="settings-vault-net">—</dd>
           <dt>Opened</dt><dd id="settings-vault-opened">—</dd>
-          <dt>Backup</dt><dd class="sub" style="margin:0;font-size:13px;line-height:19px">Copy the vault's <span class="mono">.db</span> file and its <span class="mono">.salt</span> sidecar; both are required to open it again. Longship cannot recover a lost password.</dd>
+          <dt>Backup</dt><dd class="sub" style="margin:0;font-size:13px;line-height:19px">One file, still encrypted: it opens with this vault's password, which Longship cannot recover. Take a new one after signing. <b>Never run two copies of the same vault.</b></dd>
         </dl>
+        <div class="rw" style="margin-top:12px"><button type="button" class="btn ghost gh" id="settings-backup-btn" onclick="downloadBackup(this,'settings-backup-status')">Download backup</button></div>
+        <p id="settings-backup-status" class="field-help backup-status" role="status"></p>
+        <p class="field-help in-docker">To put a backup back: the command is in Help, under Access tokens and vault backups.</p>
+        <p class="field-help not-docker">By hand: with longship stopped, copy the vault's <span class="mono">.db</span> file and its <span class="mono">.salt</span> sidecar; both are required to open it again.</p>
       </section>
     </div>
   </section>
@@ -4808,6 +4908,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
         <div class="help-toc-label">on this page</div>
         <a href="#help-hide" data-help-target="help-hide" class="on">What it can and cannot hide</a>
         <a href="#help-sees" data-help-target="help-sees">What the app sees</a>
+        <a href="#help-keys" data-help-target="help-keys">Visible and hidden keys</a>
         <a href="#help-multisig" data-help-target="help-multisig">Signing a multisig in Sparrow</a>
         <a href="#help-after" data-help-target="help-after">After the migration</a>
         <a href="#help-stuck" data-help-target="help-stuck">A transaction is stuck</a>
@@ -4822,15 +4923,15 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
         <section class="c-sec" id="help-hide" aria-labelledby="help-hide-h" style="margin-top:0">
           <div class="c-sec-h"><h2 id="help-hide-h">What this migration can and cannot hide</h2></div>
           <div class="c-note warn" id="help-limits" style="margin:12px 0 18px"></div>
-          <p>Each transaction spends <b>one old coin</b>. Fresh addresses, varied amounts and randomized send windows reduce some common links; the funding graph remains public, and total outputs plus fees still equal the migrated inputs.</p>
+          <p>Each transaction spends <b>the coins of one old address</b>, most often a single coin. Coins on different addresses never share a transaction. Fresh addresses, varied amounts and randomized send windows reduce some common links; the funding graph remains public, and total outputs plus fees still equal the migrated inputs.</p>
           <figure class="help-fig">
-            <div class="c-chart-wrap"><svg class="help-svg" viewBox="0 0 760 270" role="img" aria-label="Four old coins, each spent in its own transaction on a different day, into six fresh addresses. Every arrow is a public transaction."><text class="h" x="22" y="18">OLD WALLET</text><text class="h" x="262" y="18">ONE TRANSACTION EACH, SPREAD OVER THE DAYS</text><text class="h" x="606" y="18">NEW WALLET</text><line class="axis" x1="250" y1="236" x2="560" y2="236"/><line class="tick" x1="250" y1="30" x2="250" y2="236"/><text class="amt" x="254" y="252">Mon</text><line class="tick" x1="312" y1="30" x2="312" y2="236"/><text class="amt" x="316" y="252">Tue</text><line class="tick" x1="374" y1="30" x2="374" y2="236"/><text class="amt" x="378" y="252">Wed</text><line class="tick" x1="436" y1="30" x2="436" y2="236"/><text class="amt" x="440" y="252">Thu</text><line class="tick" x1="498" y1="30" x2="498" y2="236"/><text class="amt" x="502" y="252">Fri</text><line class="tick" x1="560" y1="30" x2="560" y2="236"/><rect class="coin" x="22" y="38" width="150" height="30" rx="6"/><text class="ink" x="34" y="56">old coin A</text><rect class="coin" x="22" y="88" width="150" height="30" rx="6"/><text class="ink" x="34" y="106">old coin B</text><rect class="coin" x="22" y="138" width="150" height="30" rx="6"/><text class="ink" x="34" y="156">old coin C</text><rect class="coin" x="22" y="188" width="150" height="30" rx="6"/><text class="ink" x="34" y="206">old coin D</text><rect class="addr" x="586" y="28" width="152" height="26" rx="6"/><text class="ink" x="596" y="44">fresh address 1</text><rect class="addr" x="586" y="64" width="152" height="26" rx="6"/><text class="ink" x="596" y="80">fresh address 2</text><rect class="addr" x="586" y="100" width="152" height="26" rx="6"/><text class="ink" x="596" y="116">fresh address 3</text><rect class="addr" x="586" y="136" width="152" height="26" rx="6"/><text class="ink" x="596" y="152">fresh address 4</text><rect class="addr" x="586" y="172" width="152" height="26" rx="6"/><text class="ink" x="596" y="188">fresh address 5</text><rect class="addr" x="586" y="208" width="152" height="26" rx="6"/><text class="ink" x="596" y="224">fresh address 6</text><path class="edge" d="M172 52C220.3 52,220.3 58,268.6 58"/><path class="edge" d="M268.6 58C427.3 58,427.3 40,586 40"/><path class="edge" d="M268.6 58C427.3 58,427.3 76,586 76"/><circle class="sent" cx="268.6" cy="58" r="4.5"/><path class="edge" d="M172 102C254.4 102,254.4 112,336.8 112"/><path class="edge" d="M336.8 112C461.4 112,461.4 112,586 112"/><circle class="sent" cx="336.8" cy="112" r="4.5"/><path class="edge" d="M172 152C291.6 152,291.6 148,411.2 148"/><path class="edge" d="M411.2 148C498.6 148,498.6 148,586 148"/><circle class="sent" cx="411.2" cy="148" r="4.5"/><path class="edge" d="M172 202C338.1 202,338.1 202,504.2 202"/><path class="edge" d="M504.2 202C545.1 202,545.1 184,586 184"/><path class="edge" d="M504.2 202C545.1 202,545.1 220,586 220"/><circle class="sent" cx="504.2" cy="202" r="4.5"/></svg></div>
+            <div class="c-chart-wrap"><svg class="help-svg" viewBox="0 0 760 270" role="img" aria-label="Four old coins on four addresses, each spent in a transaction of its own on a different day, into six fresh addresses. Every arrow is a public transaction."><text class="h" x="22" y="18">OLD WALLET</text><text class="h" x="262" y="18">ONE TRANSACTION EACH, SPREAD OVER THE DAYS</text><text class="h" x="606" y="18">NEW WALLET</text><line class="axis" x1="250" y1="236" x2="560" y2="236"/><line class="tick" x1="250" y1="30" x2="250" y2="236"/><text class="amt" x="254" y="252">Mon</text><line class="tick" x1="312" y1="30" x2="312" y2="236"/><text class="amt" x="316" y="252">Tue</text><line class="tick" x1="374" y1="30" x2="374" y2="236"/><text class="amt" x="378" y="252">Wed</text><line class="tick" x1="436" y1="30" x2="436" y2="236"/><text class="amt" x="440" y="252">Thu</text><line class="tick" x1="498" y1="30" x2="498" y2="236"/><text class="amt" x="502" y="252">Fri</text><line class="tick" x1="560" y1="30" x2="560" y2="236"/><rect class="coin" x="22" y="38" width="150" height="30" rx="6"/><text class="ink" x="34" y="56">old coin A</text><rect class="coin" x="22" y="88" width="150" height="30" rx="6"/><text class="ink" x="34" y="106">old coin B</text><rect class="coin" x="22" y="138" width="150" height="30" rx="6"/><text class="ink" x="34" y="156">old coin C</text><rect class="coin" x="22" y="188" width="150" height="30" rx="6"/><text class="ink" x="34" y="206">old coin D</text><rect class="addr" x="586" y="28" width="152" height="26" rx="6"/><text class="ink" x="596" y="44">fresh address 1</text><rect class="addr" x="586" y="64" width="152" height="26" rx="6"/><text class="ink" x="596" y="80">fresh address 2</text><rect class="addr" x="586" y="100" width="152" height="26" rx="6"/><text class="ink" x="596" y="116">fresh address 3</text><rect class="addr" x="586" y="136" width="152" height="26" rx="6"/><text class="ink" x="596" y="152">fresh address 4</text><rect class="addr" x="586" y="172" width="152" height="26" rx="6"/><text class="ink" x="596" y="188">fresh address 5</text><rect class="addr" x="586" y="208" width="152" height="26" rx="6"/><text class="ink" x="596" y="224">fresh address 6</text><path class="edge" d="M172 52C220.3 52,220.3 58,268.6 58"/><path class="edge" d="M268.6 58C427.3 58,427.3 40,586 40"/><path class="edge" d="M268.6 58C427.3 58,427.3 76,586 76"/><circle class="sent" cx="268.6" cy="58" r="4.5"/><path class="edge" d="M172 102C254.4 102,254.4 112,336.8 112"/><path class="edge" d="M336.8 112C461.4 112,461.4 112,586 112"/><circle class="sent" cx="336.8" cy="112" r="4.5"/><path class="edge" d="M172 152C291.6 152,291.6 148,411.2 148"/><path class="edge" d="M411.2 148C498.6 148,498.6 148,586 148"/><circle class="sent" cx="411.2" cy="148" r="4.5"/><path class="edge" d="M172 202C338.1 202,338.1 202,504.2 202"/><path class="edge" d="M504.2 202C545.1 202,545.1 184,586 184"/><path class="edge" d="M504.2 202C545.1 202,545.1 220,586 220"/><circle class="sent" cx="504.2" cy="202" r="4.5"/></svg></div>
             <figcaption>An illustration, not your plan. Every arrow is a transaction anyone can look up, and the amounts still add up. What changes is that the moves are not all on one day, not all the same size, and not from one address — so they read less like one wallet being emptied into another.</figcaption>
           </figure>
           <h3>What varies, and why</h3>
           <ul>
             <li><b>Timing.</b> Each send gets its own randomized window across the plan's days. The signed bytes wait in the vault until the window opens.</li>
-            <li><b>Amounts.</b> Each old coin is split or paid out at a size the plan chooses, so there is no repeated round figure to search for.</li>
+            <li><b>Amounts.</b> What each transaction moves is split or paid out at a size the plan chooses, so there is no repeated round figure to search for.</li>
             <li><b>Addresses.</b> Every output goes to a fresh address in the new wallet; change, when there is any, goes back to the old wallet and is marked as such.</li>
             <li><b>Servers.</b> Each send goes to a different broadcast server over Tor on its own circuit, so no single server sees the whole set.</li>
           </ul>
@@ -4850,7 +4951,22 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
             <div class="yes"><h4>Seen by the read server</h4><ul><li>Which addresses are asked about, and when</li><li>The balance questions a scan in Wallet tools sends</li><li>Mempool checks after a send</li></ul></div>
             <div class="no"><h4>Not seen by the app</h4><ul><li>What the hardware wallet displayed or what you confirmed on it</li><li>Which Tor relays carried a connection</li><li>What a broadcast server does with a transaction or keeps in its logs</li><li>Anything that happened while the app was not running</li></ul></div>
           </div>
-          <p>The hourly digest in the Activity log shows the heartbeat was alive; a missing hour is a gap in the record.</p>
+          <p>The hourly digest in the Activity log shows the scheduler ran; a missing hour is a gap in the record.</p>
+        </section>
+
+        <section class="c-sec" id="help-keys" aria-labelledby="help-keys-h">
+          <div class="c-sec-h"><h2 id="help-keys-h">Visible and hidden keys</h2></div>
+          <p>A scan marks every coin of the source wallet with one of three labels. They say whether the coin’s public key can already be read on the chain, as far as the read server shows. The check asks that server for nothing beyond the normal scan.</p>
+          <ul>
+            <li><b>Key visible.</b> The coin’s address has been spent from before (for a multisig, its script was shown), or the address is Taproot, which shows its key on arrival.</li>
+            <li><b>Key hidden.</b> No spend from the coin’s address was found, so the chain shows only a hash of its key until the coin is spent.</li>
+            <li><b>Key exposure not known.</b> The exposure check did not finish for this coin. Scan again to check.</li>
+          </ul>
+          <p>An address that only received twice is a reused address, and its key is still hidden.</p>
+          <p><b>What the check cannot see:</b> forks such as Bitcoin Cash, an xpub you shared, or a transaction the read server leaves out.</p>
+          <p><b>Coins on one address move together,</b> in one transaction, so none waits behind a key the first send has just shown. Their shared address already links them. An address with very many coins leaves in several sends only where one transaction would be too big to relay. A send with several coins looks different from the plan’s other sends.</p>
+          <p><b>Send key-visible coins first,</b> on the Pace card, puts those coins and the ones not known at the front of the plan. The cost: the order can hint that these sends belong together. It is off until you turn it on, and absent when the selection holds no such coin.</p>
+          <p><b>In the new wallet</b> a Native SegWit address keeps its key hidden until you spend from it. A Taproot address shows its key as soon as coins arrive.</p>
         </section>
 
         <section class="c-sec" id="help-multisig" aria-labelledby="help-multisig-h">
@@ -4900,11 +5016,18 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
 
         <section class="c-sec" id="help-server" aria-labelledby="help-server-h">
           <div class="c-sec-h"><h2 id="help-server-h">A server that can keep going</h2></div>
-          <p>On Start9 / StartOS 0.4, keep the longship service running while a migration is active. Once you explicitly start, signed transactions are held for their randomized windows. You can close this browser, and you can <b>Lock</b> the vault: the plan keeps sending in the background, and nothing in the vault can be seen without its password. A restart of the service (an update, a backup, a reboot, a power cut) does not stop it: while a plan sends, the vault’s key is saved on the server, the vault opens again by itself (locked) and the plan carries on; windows missed while the server was down move forward together. The cost: while the key is saved, anyone who takes the server can open that vault and read it (not move your coins). The key is removed when the plan finishes, when it is paused, or when the vault is closed or erased, and StartOS backups leave it out.</p>
+          <p class="not-docker">On Start9 / StartOS 0.4, keep the longship service running while a migration is active. Once you explicitly start, signed transactions are held for their randomized windows. You can close this browser, and you can <b>Lock</b> the vault: the plan keeps sending in the background, and nothing in the vault can be seen without its password. A restart of the service (an update, a backup, a reboot, a power cut) does not stop it: while a plan sends, the vault’s key is saved on the server, the vault opens again by itself (locked) and the plan carries on; windows missed while the server was down move forward together. The cost: while the key is saved, whoever takes the server or its drive can open that vault, read it, and send the signed transactions that still wait, all at once. They cannot move your coins anywhere else. The key is removed when the plan finishes, when it is paused, or when the vault is closed or erased, and StartOS backups leave it out.</p>
+          <p class="in-docker">Keep this computer on and awake while a plan sends: while it is off or asleep, nothing is sent, and what came due meanwhile goes out later. You can close this browser, and you can <b>Lock</b> the vault: the plan keeps sending in the background, and nothing in the vault can be seen without its password.</p>
+          <p class="in-docker if-waits">{{DOCKER_CONTINUE_OFF_TEXT}}</p><p class="in-docker if-continues">{{DOCKER_CONTINUE_ON_TEXT}}</p>
           <h3>Connect a hardware wallet from your computer</h3>
-          <p>Open the service over HTTPS in a Chromium browser with WebUSB, WebHID, or WebSerial support and connect your hardware wallet to the computer running the browser. The signing step reports which connection is available. If browser signing is unavailable, copy the unsigned PSBT into your external signer and paste the signed result back. Start9 services do not have USB passthrough.</p>
+          <p class="in-docker">Open the private link in Chrome, Chromium, Brave or Edge, and connect your hardware wallet to the computer this browser runs on. Docker needs no USB settings: the browser talks to the device. The signing step reports which connection is available. If browser signing is unavailable, copy the unsigned PSBT into your external signer and paste the signed result back.</p>
+          <p class="not-docker">Open the service over HTTPS in a Chromium browser with WebUSB, WebHID, or WebSerial support and connect your hardware wallet to the computer running the browser. The signing step reports which connection is available. If browser signing is unavailable, copy the unsigned PSBT into your external signer and paste the signed result back. Start9 services do not have USB passthrough.</p>
           <h3>Access tokens and vault backups</h3>
-          <p>After a service restart, use Start9's <b>Show Auth Token</b> action to get the current token. Your token and vault password are different things. Back up both the vault's <code>.db</code> and <code>.salt</code> files; you also need the password. Longship cannot recover a lost password.</p>
+          <p class="in-docker">{{DOCKER_NEW_LINK_TEXT}}</p>
+          <pre class="link-command in-docker">{{DOCKER_LINK_COMMAND}}</pre>
+          <p><span class="not-docker">After a service restart, use Start9's <b>Show Auth Token</b> action to get the current token. </span>Your token and vault password are different things. To back up a vault, open it and press <b>Download backup</b> in Settings, under This vault; it also works while the plan sends. The file is still encrypted and never holds the key saved for sending after a restart. <span class="not-docker">By hand, copy both the vault's <code>.db</code> and <code>.salt</code> files. Either way you </span><span class="in-docker">You </span>also need the password: Longship cannot recover a lost one. Never run two copies of the same vault: each would send on a schedule of its own.</p>
+          <p class="in-docker">{{DOCKER_RESTORE_TEXT}}</p>
+          <pre class="link-command in-docker">{{DOCKER_RESTORE_COMMAND}}</pre>
         </section>
 
         <section class="c-sec" id="help-funds" aria-labelledby="help-funds-h">
@@ -4978,7 +5101,7 @@ body:not(.vault-gated):has(.screen:not(.hidden) :is(.ls-scene, .ls-sea):not(.hid
   <div id="pace-preview" class="pace-preview" role="status">—</div>
   <div id="pace-keep" class="pace-keep"></div>
   <dl class="kv pace-kv">
-    <dt>Changes</dt><dd>when each waiting send goes out, in a shuffled order. Apply writes the exact schedule shown above.</dd>
+    <dt>Changes</dt><dd><span id="pace-order">when each waiting send goes out, in a shuffled order.</span> Apply writes the exact schedule shown above.</dd>
     <dt>Stays</dt><dd>the signed transactions, their amounts, fees and addresses. Nothing is signed again.</dd>
     <dt>Limit</dt><dd>sends closer together are easier to link by timing, and a change of pace partway through can itself be seen on-chain.</dd>
   </dl>
@@ -5019,11 +5142,17 @@ if (tok) { sessionStorage.setItem("longship_token", tok); }
 // history for the life of the tab. sessionStorage carries it across reloads; a NEW tab
 // re-authenticates from the printed URL as before.
 if (location.hash.includes("token=")) history.replaceState(null, "", location.pathname);
+// What the server says to a page without a token: the network, and whether this is the Docker
+// version (the page never guesses). An old link needs both, so nothing here asks for a token.
+const placeKnown = fetch("/health").then(r=>r.json()).then(h=>{
+  document.body.classList.toggle("docker", h.docker===true);
+  setNet(h.network);
+}).catch(()=>{});
 // Verify the token against the API; if it's stale/invalid, clear + prompt once.
 async function ensureToken(){
   if (!tok) return promptToken();
   try{
-    const r = await fetch("/api/wallets/old/utxos", { headers: { "X-Longship-Token": tok } });
+    const r = await fetch("/api/vault/status", { headers: { "X-Longship-Token": tok } });
     if (r.status === 401) { sessionStorage.removeItem("longship_token"); tok=""; promptToken(); }
   }catch(e){ /* offline — leave as-is */ }
 }
@@ -5032,11 +5161,15 @@ async function ensureToken(){
 // prompt the tab sits silently dead — clicks "do nothing", which reads exactly like a
 // broken app. The guard keeps the burst of 401s from opening many dialogs.
 let tokenPromptOpen = false;
-function promptToken(){
-  if (tokenPromptOpen) return Promise.resolve(null);
+async function promptToken(){
+  if (tokenPromptOpen) return null;
   tokenPromptOpen = true;
-  return dlg({title:"Access token",
-       body:"This tab's token doesn't match the server (it restarted — the token rotates every run). On Start9, copy the token from the service’s Show Auth Token action. Locally, use the part after #token= in the startup URL.",
+  await placeKnown;
+  return dlg({always:true, title:"Access token",
+       ...(inDockerVersion() ? {
+         body:"This page needs the current private link. Every restart of longship makes a new link, and the old one stops working. Run this in the folder of compose.yaml and open the link it prints, or enter its access token here: the part after #token=.",
+         command:"{{DOCKER_LINK_COMMAND}}",
+       } : { body:"This tab's token doesn't match the server (it restarted — the token rotates every run). On Start9, copy the token from the service’s Show Auth Token action. Locally, use the part after #token= in the startup URL." }),
        input:"access token", okText:"Use token"}).then(t=>{
     if(t){
       tok=t; sessionStorage.setItem("longship_token",tok);
@@ -5048,8 +5181,16 @@ function promptToken(){
     return t;
   }).finally(()=>{ tokenPromptOpen=false; });
 }
-// Build headers fresh each call so a token set via prompt/reload is always current.
-const H = () => ({ "X-Longship-Token": sessionStorage.getItem("longship_token") || tok, "Content-Type": "application/json" });
+// The vault session this page opened (D156): the `generation` /vault/status gave when the
+// page showed the vault, `null` while the vault list shows. The server holds one open vault
+// and the token is the same in every tab, so every request names the session it is for and
+// the server refuses one made for another (412). Without it a page left showing a vault that
+// another tab had locked, with another vault opened since, acted on that other vault.
+let vaultSession=null;
+// Build headers fresh each call so a token set via prompt/reload is always current. Every
+// request the page makes takes its headers here, so every one names the page's vault session.
+const H = () => ({ "X-Longship-Token": sessionStorage.getItem("longship_token") || tok, "Content-Type": "application/json",
+  ...(vaultSession===null ? {} : { "X-Longship-Vault": String(vaultSession) }) });
 // Single source of truth for the privacy limits statement (CODING_STANDARDS.md, Wording):
 // rendered identically in plan review (#plan-limits), Help (#help-limits), and Start dialog.
 const PRIVACY_LIMITS_TEXT = "Every transaction is public on-chain. Timing and amount variation reduces casual linkage, but it is not CoinJoin and does not hide the transaction graph. Total outputs plus fees still equal the migrated inputs, a resourced chain-analysis adversary can still cluster the transactions (including from one fee snapshot or your machine's awake hours), and Tor hides your IP from servers without changing what the chain shows. Combining outputs from different old coins later, depositing straight to a KYC service, or sharing the destination xpub can undo the migration.";
@@ -5086,7 +5227,7 @@ document.addEventListener("click", e=>{
   if(detectBtn){
     const kind=detectBtn.dataset.detectApply, url=detectBtn.dataset.url||"";
     if(kind==="electrum") applyDetectedElectrum(url);
-    else if(kind==="explorer") applyDetectedExplorer(url, detectBtn);
+    else if(kind==="explorer") applyDetectedExplorer(url, detectBtn, detectBtn.dataset.price||"");
     return;
   }
   const obFillExp = e.target.closest("[data-ob-fill-explorer]");
@@ -5100,7 +5241,7 @@ document.addEventListener("click", e=>{
   if(obFillPrice){
     const url=obFillPrice.dataset.obFillPrice||"";
     const inp=document.getElementById("ob-price-custom");
-    if(inp){ inp.value=url; document.getElementById("ob-price-msg").textContent=""; syncObPriceStartosSay(); }
+    if(inp){ inp.value=url; document.getElementById("ob-price-msg").textContent=""; syncObPricePlaceSay(); }
     return;
   }
   const termTab = e.target.closest("[data-term-tab]");
@@ -5122,34 +5263,88 @@ document.addEventListener("change", e=>{
   if (e.target.matches("input.pick[data-op]")) pickUtxo(e.target.dataset.op, e.target.checked);
 });
 // Vault selection uses native buttons: Enter and Space work without custom key handling.
+// D151: what was asked of a vault that has closed since gets no answer at all, neither the
+// data nor a failure: the caller waits for good, as it would had the page been reloaded.
+// So nothing that was running for the closed vault goes on to draw what it holds, or an
+// error, into the vault list or the vault opened next. (The vault list and a vault's own
+// open and close are asked of no vault and always answered.) What such a caller would have
+// released at its end, `forgetVault` releases.
+const NO_ANSWER=new Promise(()=>{});
+// The same rule for a wait that is not a request (a timer, a device, a file, a download the
+// page fetches itself): `forVault(p)` settles as `p` does while the vault it was asked under
+// is open, and never once that vault has closed. Without it the code after such a wait runs
+// on under the next vault, asks its server and draws the answer (review 2: the loop that
+// watches a scan slept on a plain timer). `vaultWait` is the timed wait; the lint refuses a
+// bare one (`scripts/lint-vault-state.cjs`). `asked`: the vault a longer piece of work began
+// under, when that is not the one open at this call (a device session, a queued dialog).
+function forVault(p, asked=viewGeneration){
+  const closed=()=>asked!==viewGeneration;
+  return Promise.resolve(p).then(v=>closed()?NO_ANSWER:v, e=>{ if(closed()) return NO_ANSWER; throw e; });
+}
+const vaultWait=ms=>forVault(new Promise(r=>setTimeout(r,ms)));
+// The server's two ways of saying that this page's vault is not open to it: its screen was
+// locked and it keeps sending in the background (423, D122), or the request names a vault
+// session that is no longer the open one, or none (412, D156: the vault was closed, here or
+// in another tab, and maybe another opened). Either way the page forgets its vault and the
+// vault list comes back. True when it did; the caller then gets no answer.
+function vaultRefused(status){
+  if((status!==423 && status!==412) || document.body.classList.contains("vault-gated")) return false;
+  showWelcome(true);
+  return true;
+}
 async function api(path, opts={}) {
-  const r = await fetch("/api"+path, { ...opts, headers: { ...H(), ...(opts.headers||{}) } });
-  const body = await r.json().catch(()=>({}));
+  const asked=viewGeneration, vaultClosed=()=>asked!==viewGeneration && !path.startsWith("/vault/");
+  let r, body;
+  try{
+    r = await fetch("/api"+path, { ...opts, headers: { ...H(), ...(opts.headers||{}) } });
+    body = await r.json().catch(()=>({}));
+  }catch(e){ if(vaultClosed()) return NO_ANSWER; throw e; }
+  if (vaultClosed()) return NO_ANSWER;
   if (!r.ok){
     // Stale token (server restarted): prompt immediately instead of failing quietly —
     // a tab of dead 401s looks identical to a broken app. A wrong vault PASSWORD is also a
     // 401 (deliberately indistinguishable from a corrupt file) and must not cost the tab
     // its token (review 2026-10-04 #7).
     if (r.status===401 && path!=="/vault/open"){ sessionStorage.removeItem("longship_token"); promptToken(); }
-    // D122: the vault was locked (here or in another tab) and keeps sending in the
-    // background — this page's vault views go, the vault list comes back.
-    if (r.status===423 && !document.body.classList.contains("vault-gated")) showWelcome(true);
+    if (vaultRefused(r.status)) return NO_ANSWER;
     throw Object.assign(new Error(body.error || (r.status+" "+r.statusText)), {status:r.status});
   }
   return body;
+}
+// D181: the open vault as one encrypted file, named by the server. `statusId` is the line
+// beside the button that was pressed.
+async function downloadBackup(btn, statusId){
+  const say=(text, bad=false)=>{ const el=document.getElementById(statusId); el.textContent=text; el.classList.toggle("err",bad); };
+  say("");
+  try{
+    const file=await busy(btn, (async()=>{
+      const r=await forVault(fetch("/api/vault/backup", { headers: H() })); // not through `api`: bound to its vault here
+      if(!r.ok){
+        if(vaultRefused(r.status)) await NO_ANSWER;
+        const body=await r.json().catch(()=>({}));
+        if(r.status===401){ sessionStorage.removeItem("longship_token"); promptToken(); }
+        throw new Error(body.error || (r.status+" "+r.statusText));
+      }
+      return { bytes:await forVault(r.arrayBuffer()),
+        name:((r.headers.get("Content-Disposition")||"").match(/filename="([A-Za-z0-9._-]+)"/)||[])[1]||"longship-backup.zip" };
+    })());
+    saveFile([file.bytes],"application/zip",file.name);
+    say(`Downloaded ${file.name}.`);
+  }catch(e){ say("No backup was downloaded: "+e.message, true); }
 }
 // D66: the label file is a download, not JSON — and the auth token is a header, so a plain
 // link cannot fetch it. fetch → Blob → a synthetic <a download> click.
 async function exportLabels(){
   const btn=document.getElementById("wz-labels"); if(btn) btn.disabled=true;
   try{
-    const r = await fetch("/api/plan/labels", { headers: H() });
+    const r = await forVault(fetch("/api/plan/labels", { headers: H() })); // not through `api`: bound to its vault here
     if(!r.ok){
+      if(vaultRefused(r.status)) await NO_ANSWER;
       const body = await r.json().catch(()=>({}));
       if(r.status===401){ sessionStorage.removeItem("longship_token"); promptToken(); }
       throw new Error(body.error || (r.status+" "+r.statusText));
     }
-    const text = await r.text();
+    const text = await forVault(r.text());
     // The server names the file — vault, network, when (review 2026-10-06).
     const name=((r.headers.get("Content-Disposition")||"").match(/filename="([A-Za-z0-9._-]+)"/)||[])[1]||"longship-labels.jsonl";
     const url = URL.createObjectURL(new Blob([text], {type:"application/jsonl"}));
@@ -5204,6 +5399,16 @@ function importSteps(msgId){
   const say=text=>{ if(cur) part(rows.get(cur),"words").textContent=text; };
   say.current=()=>cur;
   say.enter=(key,tail)=>{
+    // A failed step that is entered again runs again in place (paste-key-account 04).
+    const had=rows.get(key);
+    if(had && had.dataset.state==="failed"){
+      finish();
+      had.dataset.state="now"; part(had,"mark").innerHTML=lsWait(); part(had,"label").textContent=IMPORT_STEPS[key][0];
+      part(had,"words").textContent=""; part(had,"tail").textContent="";
+      const act=part(had,"act"); if(act) act.remove();
+      host.setAttribute("role","status"); cur=key;
+      return;
+    }
     if(cur===key || rows.has(key)) return;
     finish();
     const li=document.createElement("li"); li.dataset.state="now"; li.dataset.step=key;
@@ -5224,10 +5429,17 @@ function importSteps(msgId){
     if(t.textContent!==time) t.textContent=time;
   };
   say.done=finish;
-  say.fail=text=>{
+  // `act` ({label, press}) puts one button under the failed step: the way on from there.
+  say.fail=(text,act)=>{
     if(!cur) say.enter("connect");
     const li=rows.get(cur);
     li.dataset.state="failed"; part(li,"mark").textContent="✕"; part(li,"words").textContent=text; part(li,"note").textContent="";
+    if(act){
+      const slot=document.createElement("span"), b=document.createElement("button");
+      slot.className="hw-step-act"; b.type="button"; b.className="btn gh sm"; b.textContent=act.label;
+      b.onclick=()=>{ b.disabled=true; act.press(); };
+      slot.appendChild(b); li.appendChild(slot);
+    }
     host.setAttribute("role","alert"); cur=null;
   };
   return say;
@@ -5244,6 +5456,9 @@ const uiReported=new Map(); let uiReportCount=0, uiReportWindow=Date.now();
 function reportUi(kind,text){
   try{
     text=String(text||"").slice(0,600); if(!text || !(sessionStorage.getItem("longship_token")||tok)) return;
+    // The log is the open vault's. At the vault list no vault session is held: there is no
+    // log to write to, and the request would name no session and be refused (D156, D158).
+    if(vaultSession===null) return;
     const now=Date.now(), key=kind+"|"+text;
     if(now-uiReportWindow>600000){ uiReportWindow=now; uiReportCount=0; uiReported.clear(); }
     if(now-(uiReported.get(key)||0)<30000 || uiReportCount>=40) return;
@@ -5267,12 +5482,19 @@ function toast(text, kind="info", ms=4200){
 // string / null when `input` is set (null = cancelled). Overlay click = cancel.
 // Serialize dialogs so a simultaneous auth/device prompt cannot replace a confirmation.
 let dialogQueue=Promise.resolve();
+// The dialog now open, answered as if cancelled: a closed vault's dialog goes with it (D151).
+let dialogDismiss=null;
 function dlg(options){
-  const result=dialogQueue.then(()=>openDialog(options));
+  // A dialog asked for a vault that closed before its turn came is never opened.
+  const asked=viewGeneration;
+  const result=dialogQueue.then(()=>asked===viewGeneration||options.always ? openDialog(options) : null);
   dialogQueue=result.catch(()=>null);
-  return result;
+  // The queue above moves on with "cancelled"; the caller gets no answer (review 2). For
+  // some callers a cancel means "go on" (an import's passphrase question), and they went on
+  // to the device and the server for a vault that had closed.
+  return options.always ? result : forVault(result, asked);
 }
-function openDialog({title, body, summary=null, bullets=null, code=null, input=null, okText="OK", password=false, cancelText="Cancel", showOk=true, signal=null}){
+function openDialog({title, body, summary=null, bullets=null, code=null, command=null, input=null, okText="OK", password=false, cancelText="Cancel", showOk=true, signal=null}){
   if(signal && signal.aborted) return Promise.resolve(null);
   return new Promise(res=>{
     const root=document.getElementById("modal-root");
@@ -5293,7 +5515,8 @@ function openDialog({title, body, summary=null, bullets=null, code=null, input=n
       : summaryHtml
         ? `<div id="dlg-body" class="dlg-body">${summaryHtml}<p class="dlg-body-text">${esc(body)}</p></div>`
         : `<p id="dlg-body" class="sub" style="white-space:pre-wrap">${esc(body)}</p>`;
-    const codeHtml = code!==null && code!==undefined ? `<pre id="dlg-code" class="dlg-code">${esc(code)}</pre>` : "";
+    const codeHtml = command ? `<pre class="link-command">${esc(command)}</pre>`
+      : code!==null && code!==undefined ? `<pre id="dlg-code" class="dlg-code">${esc(code)}</pre>` : "";
     root.innerHTML=`<div class="card" style="max-width:560px;margin:20px">
       <h2 id="dlg-title">${esc(title)}</h2>${bodyHtml}${codeHtml}
       ${input?`<input id="dlg-in" aria-label="${esc(input)}" class="mono" type="${password?"password":"text"}" autocomplete="off" spellcheck="false" placeholder="${esc(input)}">`:""}
@@ -5308,6 +5531,7 @@ function openDialog({title, body, summary=null, bullets=null, code=null, input=n
       if(closed) return;
       closed=true;
       if(signal) signal.removeEventListener("abort", onAbort);
+      dialogDismiss=null;
       root.style.display="none"; root.innerHTML=""; root.onkeydown=null;
       for(const [el,inert] of background) el.inert=inert;
       document.body.style.overflow=previousOverflow;
@@ -5315,6 +5539,7 @@ function openDialog({title, body, summary=null, bullets=null, code=null, input=n
       res(v);
     };
     if(signal) signal.addEventListener("abort", onAbort, {once:true});
+    dialogDismiss=()=>done(input?null:false);
     root.onkeydown=e=>{
       if(e.key==="Escape"){ e.preventDefault(); done(input?null:false); return; }
       if(e.key!=="Tab") return;
@@ -5410,7 +5635,7 @@ const SECTION_EL = {
   coins: "wz-4", pace: "wz-5", review: "wz-6",
   sign: "wz-7", start: "wz-8"
 };
-const wiz = { step: 1, status: null, maxDone: 0, selectedUtxos: new Set(), coinSelection: "all", scopeOff: new Set(), planMode: "configure", phonePlanSection: null };
+const wiz = { step: 1, status: null, maxDone: 0, selectedUtxos: new Set(), selectedTogether: 0, coinSelection: "all", scopeOff: new Set(), planMode: "configure", phonePlanSection: null };
 let reviewRequest=0, reviewReady=false, reviewedPlanId=null, lastPlanDetail=null;
 function setPlanMode(mode){
   wiz.planMode = mode === "review" ? "review" : "configure";
@@ -5565,11 +5790,13 @@ function wizApplyLocks(opts={}){
   const minEl = document.getElementById("min-output");
   const feeLo = document.getElementById("fee-lo");
   const feeHi = document.getElementById("fee-hi");
-  for(const el of [dialEl, splitEl, wholeEl, minEl, feeLo, feeHi]){
+  const keyFirstEl = document.getElementById("key-first");
+  for(const el of [dialEl, splitEl, wholeEl, minEl, feeLo, feeHi, keyFirstEl]){
     if(el) el.disabled = locked;
   }
   document.querySelectorAll('#plan-scope input[type="checkbox"]').forEach(cb => { cb.disabled = locked; });
   renderCoinMatch(); // the header box, the size fields and the filter buttons
+  renderKeyControls();
   document.querySelectorAll('#utxo-list input.pick').forEach(cb => {
     cb.disabled = locked || cb.dataset.planned === "1";
   });
@@ -5580,6 +5807,7 @@ function wizApplyLocks(opts={}){
       const dialV = document.getElementById("dial-v");
       if(dialV) dialV.textContent = String(lockedDial);
     }
+    if(d) keyFirstEl.checked = !!d.key_visible_first;
     if(d && d.output_shape && wholeEl && splitEl){
       const isWhole = d.output_shape === "whole";
       wholeEl.checked = isWhole;
@@ -5594,7 +5822,7 @@ function wizApplyLocks(opts={}){
       const minBtc = (minSats / 1e8).toFixed(8).replace(/\.?0+$/, "");
       minEl.value = minBtc;
       const minLbl = document.getElementById("min-output-summary");
-      if(minLbl) minLbl.textContent = minBtc;
+      if(minLbl){ minLbl.textContent = minBtc; minOutputEcho(); }
     }
     if(d && feeLo && feeHi){
       if(d.pace_spread && d.pace_spread.redraw === "manual_fee"){
@@ -5637,13 +5865,15 @@ function renderSavedPlanRail(locked, p, d){
     ["Transactions", n===null?"—":`<span class="num">${n}</span>`],
     ["Pace", dial===null?"—":`<span class="num">${dial}</span> of 10${shape}`],
     [usual!==null||!d?"Usually finishes in":"Start to last send", span===null?"—":`≈ ${esc(fmtSpan(span))}`],
-    ["Total fee", d&&isNum(d.total_fee_sats)?`<span class="num">${(+d.total_fee_sats).toLocaleString()}</span> sats`:"—"],
+    ["Total fee", d&&isNum(d.total_fee_sats)?cSats(+d.total_fee_sats):"—"],
   ];
   const html=rows.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
   const box=document.getElementById("plan-saved-figures"); if(box.innerHTML!==html) box.innerHTML=html;
+  const keyLine=keyLeavesLine(ps&&ps.last_key_visible_secs);
+  document.getElementById("plan-saved-key").innerHTML=keyLine;
   document.getElementById("dock-txs").textContent=n===null?"Saved plan":`${n} transaction${n===1?"":"s"}`;
   document.getElementById("dock-dur").textContent=span===null?"locked":`≈ ${fmtSpan(span)}`;
-  document.getElementById("plan-dock-detail").innerHTML=`<dl class="kv plan-saved-kv">${html}</dl>`;
+  document.getElementById("plan-dock-detail").innerHTML=`<dl class="kv plan-saved-kv">${html}</dl>${keyLine}`;
   document.getElementById("dial-guide").textContent="";
   document.getElementById("dial-fee-sub").textContent="saved with the plan";
   document.getElementById("dial-fee-src").textContent=(!ps?"saved with the plan":ps.redraw==="manual_fee"?"your manual range":"the fee estimate when the plan was created")+".";
@@ -5667,8 +5897,10 @@ function renderPlanCurrency(){
 // Sign are unreachable until genPlan, and when they come back they render fresh.
 function clearPlanViews(){
   reviewReady=false; reviewedPlanId=null; lastPlanDetail=null; startPlanDetail=null; startLastSt=null; startLastEng=null;
-  planNotes={planId:null, notes:[]}; reviewChartModel=null;
+  planNotes={planId:null, from:null}; reviewChartModel=null; renderPlanApart({});
   for(const id of ["p-amount","p-score","p-txs","p-fee","p-dur","p-outs"]) document.getElementById(id).textContent="—";
+  // The queue these views were drawn from goes with them: nothing may draw it again (hover-dollar-values review 1).
+  signData=null;
   signSelectedId=null; signDefaultPicked=false; placeSignOpen();
   for(const id of ["sign-sel-body","sign-sel-meta","sign-sel-actions"]) signSet(id,"");
   for(const id of ["p-dates","p-pace","p-timeline","p-fee-table","p-flows","p-notes","p-checks","plan-approve-msg","batch-msg","batch-results","sign-list","sign-phone-list","sign-now"]){
@@ -5692,7 +5924,7 @@ function wizGo(n, opts={}){
   // with "wait for the connection test to finish"; the connection was tested when the
   // wizard first passed wallets and is re-checked on the Overview / in the header).
   if(!opts.resume && wiz.step===1 && n>1 && (connState!=="ok" || wzConnDirty)){
-    toast(wzConnDirty?"Save & test your connection changes before continuing.":connState==="testing"?"Wait for the connection test to finish.":"The connection test must pass before continuing — see Connect.","warn",5000);
+    toast(wzConnDirty?"Save & test your connection changes before continuing.":connState==="testing"?"Wait for the connection test to finish.":connState==="none"?`${NO_SERVER_YET}. Choose one under Connection before continuing.`:"The connection test must pass before continuing — see Connect.","warn",5000);
     return;
   }
   const prevStep=wiz.step;
@@ -5725,7 +5957,7 @@ function wizGo(n, opts={}){
   // because wallets was re-entered — every test is another round of contacts — and one
   // still running is not started over.
   if(n===1) enterConnection();
-  if(n===2){ loadUtxos(); renderPlanScope().then(()=>loadDialPreview(true)); loadPlanSummary(); }
+  if(n===2){ loadUtxos(); renderPlanScope().then(()=>loadDialPreview(true)); loadPlanSummary(); minOutputEcho(); }
   if(n===3){ loadSign(); }
   if(n===4){ refreshWiz8(); }
 }
@@ -5794,6 +6026,7 @@ function updateWizardNavigation(){
   const hasSource=walletsHasSource(), hasDest=walletsHasDest();
   const step1Gate=n!==1?"":wzConnDirty?"Save & test your changes to continue"
     :connState==="testing"?"Testing the connection…"
+    :connState==="none"?"Choose a server under Connection to continue"
     :connState==="bad"?"The connection test must pass to continue"
     :connState!=="ok"?"Test the connection to continue"
     :(!hasSource && !hasDest)?"Import source and destination wallets to continue"
@@ -5844,7 +6077,7 @@ function syncWizardPrimary(){
     const all=["wallets-conn-open","old-import-key","old-import-device","old-import-multi","new-import-key","new-import-device","ms-import"].map(id=>document.getElementById(id)).filter(Boolean);
     all.forEach(b=>b.classList.add("ghost"));
     next.classList.add("ghost");
-    if(wzConnDirty || connState==="bad" || connState==="unknown") candidates=[connOpenBtn];
+    if(wzConnDirty || connState==="bad" || connState==="unknown" || connState==="none") candidates=[connOpenBtn];
     else if(oldImportOpen) candidates=["old-import-key","old-import-device","old-import-multi"].map(id=>document.getElementById(id));
     else if(newImportOpen) candidates=["new-import-key","new-import-device","ms-import"].map(id=>document.getElementById(id));
     else if(needOld) candidates=["old-import-key","old-import-device","old-import-multi"].map(id=>document.getElementById(id));
@@ -5927,6 +6160,7 @@ async function wizValidate(n){
           const warnText=wzConnDirty?"Save & test your connection changes in Connection before continuing."
             :connState==="testing"?"The connection test is still running — wait for the result."
             :connState==="unknown"?"Test the connection first."
+            :connState==="none"?`${NO_SERVER_YET}. Open Connection to choose one.`
             :"Fix the connection first: Reads must respond, and with a pool at least one server must — open Connection or press Test again.";
           toast(warnText,"warn",5000);
           const banner=document.getElementById("wallets-conn-banner");
@@ -6206,7 +6440,7 @@ async function refreshWiz8(){
     // MERGE over the last /engine/status: /setup/status's engine shape is thinner (no
     // broadcasting / signed_held / contested…) and would blank those chip fields for the
     // rest of every poll cycle (#15).
-    live.status={...(live.status||{}),...(engStatus||{}),...eng,plan_status:st.plan?.status,started_at:st.plan?.started_at,can_start:st.plan?.can_start,unsigned_count:st.plan?.unsigned_count??0,scheduler_live:st.scheduler_live,next_window_opens_at:st.next_window_opens_at,scheduler_last_beat_age_secs:st.scheduler_last_beat_age_secs};
+    live.status={...(live.status||{}),...(engStatus||{}),...eng,plan_status:st.plan?.status,started_at:st.plan?.started_at,can_start:st.plan?.can_start,unsigned_count:st.plan?.unsigned_count??0,scheduler_live:st.scheduler_live,next_window_opens_at:st.next_window_opens_at,scheduler_last_beat_age_secs:st.scheduler_last_beat_age_secs,scheduler_beat_running_secs:st.scheduler_beat_running_secs};
     live.at=nowS(); renderChip();
     const t=wbTrackCounts(st, rows);
     const done = pl.status==="completed" || (t.total>0 && (eng.confirmed||0)>=t.total);
@@ -6260,11 +6494,35 @@ async function refreshWiz8(){
     renderChip(); // the chip keeps the last good /engine/status; one failed /setup/status is not "no status"
   }
 }
+// D153: wallet software stops looking for coins after a run of unused addresses, and a plan's
+// coins do not arrive in address order. The server gives the gap limit that covers every
+// address the plan pays with the plan (`destination_gap_limit`; none when the usual 20 does,
+// or when it cannot tell). The page prints that number and works nothing out. Where the
+// setting is, in Sparrow's own words (its FAQ: "in the Settings tab by clicking Advanced").
+const GAP_LIMIT_WHERE="Sparrow: Settings tab → Advanced (default 20)";
+function planGapLimit(plan){ const n=plan?plan.destination_gap_limit:null; return Number.isInteger(n) && n>0 ? n : null; }
+// What the finished plan did for Key visible coins (key-exposure 09), from its completion record:
+// the coin rows are gone by then. No record (no such coin, or a plan from before): nothing. With a
+// Taproot destination the value is not said to be off visible keys, because it is not.
+const KEY_REMAINS={not_sent:"its transaction did not go through", uneconomical:"too small for its fee when the plan was made", unconfirmed:"not yet confirmed when the plan was made", not_in_plan:"not in this plan: not selected, or arrived later"};
+function renderKeyResult(k){
+  const el=document.getElementById("done-key-visible");
+  el.classList.toggle("hidden", !k);
+  if(!k){ el.replaceChildren(); delete el.dataset.shown; return; }
+  const btc=sats=>cAmt(sats,`${esc(satsToBtc(sats))} BTC`), left=k.remaining, n=left.length, known=isNum(k.moved_sats);
+  const moved=(known?btc(+k.moved_sats):"Coins")+(k.destination_taproot?" moved from old addresses with visible keys":" moved off visible keys")+(known?".":"; their total is not known.");
+  const coin=c=>`<li>${btc(+c.amount_sats)} · ${esc(KEY_REMAINS[c.reason]||KEY_REMAINS.not_in_plan)} ${entityRef(c.outpoint,"outpoint",true)}</li>`;
+  const html=`<p>${moved}${k.destination_taproot?" The new coins are on Taproot, so their public keys are visible.":""} ${n===1?"1 coin with a visible key remains":`${n} coins with visible keys remain`} in the old wallet.</p>`
+    +(n?`<ul>${left.slice(0,5).map(coin).join("")}</ul>`:"")
+    +(n>5?`<details><summary>${n-5} more</summary><ul>${left.slice(5).map(coin).join("")}</ul></details>`:"");
+  if(el.dataset.shown!==html){ el.innerHTML=html; el.dataset.shown=html; } // a refresh leaves an open list open
+}
 // The completion card says ONLY what was verified against the chain (the scheduler's
 // fresh source re-scan + destination-output check at depth, `plan.verification`). Every
 // tx reading "confirmed" is not, by itself, evidence that the funds are on the destination.
 function renderDoneCard(plan, eng, detail, rows){
   const v = plan.verification || null;
+  renderKeyResult(v && v.key_visible);
   const title = document.getElementById("wz-done-title");
   const body = document.getElementById("wz-done-body");
   const seal = document.getElementById("done-seal");
@@ -6279,12 +6537,14 @@ function renderDoneCard(plan, eng, detail, rows){
   const verified=v?.status==="verified", residual=verified?(+v.source_residual_sats||0):0;
   if(verified) lsLandfallMount(plan);
   else lsLandfallClear(true);
+  const gap=planGapLimit(plan);
+  document.getElementById("done-gap-limit").innerHTML=gap?`Set its gap limit to at least <span class="num">${gap}</span>, or it can show fewer coins than were sent. ${esc(GAP_LIMIT_WHERE)}.`:"";
   // D117: one block counts as confirmed, but erase waits until every transaction is past
   // the reorg watch — an orphaned block needs the signed bytes only this vault holds.
   const settledDepth=+eng.settled_depth||6;
   const settling=eng.settling!=null ? (+eng.settling||0) : (Array.isArray(rows) ? rows.filter(r=>r.state==="confirmed" && (+r.confirmations||0)<settledDepth).length : 0);
   document.getElementById("completion-erase").disabled=!verified||settling>0;
-  document.getElementById("cleanup-help").textContent=!verified?"Keep this vault: this migration has not been verified as complete. Review the outcome before any cleanup.":settling>0?`Keep this vault a little longer: ${settling} transaction${settling===1?" is":"s are"} not yet ${settledDepth} blocks deep (about an hour after the last confirmation). A block can still be orphaned until then, and this vault holds the only copy of the signed transactions. Erase becomes available on its own.`:residual>0?`Export labels and verify the destination in your own wallet before erasing. The source wallet still holds ${satsToBtc(residual)} BTC outside this plan — erasing forgets this vault's record of it, not the coins. Erasure still requires typing the vault name.`:"Export labels and verify the destination in your own wallet before erasing. Erasure still requires typing the vault name.";
+  document.getElementById("cleanup-help").innerHTML=!verified?"Keep this vault: this migration has not been verified as complete. Review the outcome before any cleanup.":settling>0?`Keep this vault a little longer: ${settling} transaction${settling===1?" is":"s are"} not yet ${settledDepth} blocks deep (about an hour after the last confirmation). A block can still be orphaned until then, and this vault holds the only copy of the signed transactions. Erase becomes available on its own.`:residual>0?`Export labels and verify the destination in your own wallet before erasing. The source wallet still holds ${cAmt(residual,`${esc(satsToBtc(residual))} BTC`)} outside this plan — erasing forgets this vault's record of it, not the coins. Erasure still requires typing the vault name.`:"Export labels and verify the destination in your own wallet before erasing. Erasure still requires typing the vault name.";
   if(seal){
     if(verified){
       seal.className="seal";
@@ -6318,10 +6578,10 @@ function renderDoneCard(plan, eng, detail, rows){
     const spanSecs = detail && isNum(detail.duration_secs) && detail.duration_secs > 0
       ? +detail.duration_secs
       : (detail && detail.end_unix && (detail.start_unix || plan.started_at) ? Math.max(0, detail.end_unix - (detail.start_unix || plan.started_at)) : null);
-    const tile=(val, lbl)=>`<div class="done-stat"><div class="done-stat-v">${esc(val)}</div><div class="done-stat-l">${esc(lbl)}</div></div>`;
+    const tile=(val, lbl, sats)=>`<div class="done-stat"><div class="done-stat-v"${amtAttrs(sats)}>${esc(val)}</div><div class="done-stat-l">${esc(lbl)}</div></div>`;
     stats.innerHTML = [
-      tile(confDestSats!=null ? (confDestSats/1e8).toFixed(8) : "—", "BTC in the new wallet"),
-      tile(feeSats!=null ? (+feeSats).toLocaleString("en-US") : "—", `sats in fees${feePct}`),
+      tile(confDestSats!=null ? (confDestSats/1e8).toFixed(8) : "—", "BTC in the new wallet", confDestSats),
+      tile(feeSats!=null ? (+feeSats).toLocaleString("en-US") : "—", `sats in fees${feePct}`, feeSats),
       tile(outCount!=null ? String(outCount) : "—", "fresh-address outputs"),
       tile(spanSecs!=null ? fmtSpan(spanSecs) : "—", "first window to last"),
     ].join("");
@@ -6329,7 +6589,7 @@ function renderDoneCard(plan, eng, detail, rows){
   if(v && v.status==="verified"){
     title.textContent = "Migration complete";
     body.innerHTML = `<p>All ${n} transactions confirmed at depth ${esc(String(v.depth||depth))} and <b>verified</b>: a fresh re-scan shows every migrated coin gone from the source wallet, and every one of the ${esc(String(v.outputs_checked||0))} destination outputs is committed by a transaction id that sits at depth in the verified chain — re-derived here from the signed bytes, without asking the server about any destination address. <b>Your funds are on the destination wallet.</b></p>`
-      + (v.source_residual_sats>0 ? `<p>⚠ The source wallet still holds ${esc(satsToBtc(v.source_residual_sats))} BTC that was <b>not</b> part of this plan (arrived later, or excluded as dust). Plan another migration for it before erasing anything.</p>` : "");
+      + (v.source_residual_sats>0 ? `<p>⚠ The source wallet still holds ${cAmt(v.source_residual_sats,`${esc(satsToBtc(v.source_residual_sats))} BTC`)} that was <b>not</b> part of this plan (arrived later, or excluded as dust). Plan another migration for it before erasing anything.</p>` : "");
   } else if(v && v.status==="archived"){
     title.textContent = "Plan archived";
     body.innerHTML = `<p>This plan was archived as a <b>partial</b> outcome (${esc(String(v.confirmed||0))} confirmed, ${esc(String(v.conflicts_released||0))} released as dead, ${esc(String(v.failed||0))} failed). It was <b>not</b> verified as a complete migration — check your destination wallet before erasing anything.</p>`;
@@ -6363,6 +6623,12 @@ function fmtCountdown(target, now){
   if(diff>-90) return "opening now";
   return "overdue by "+fmtSpan(-diff)+" — waiting for the next beat";
 }
+// D176: a beat that waits for a slow node is said to be running, with how long.
+function beatRunning(s){
+  if(s.scheduler_beat_running_secs==null) return "";
+  const m=Math.floor((+s.scheduler_beat_running_secs + nowS()-live.at)/60);
+  return m>=1?`one is running now, ${m} min so far`:"";
+}
 function beatAge(s){ return Math.max(0, Math.round((+s.scheduler_last_beat_age_secs||0) + (nowS()-live.at))); }
 function computeGlowMood(s){
   if(document.body.classList.contains("vault-gated") || !s || !(s.total>0) || s.plan_status==="completed") return "schedule";
@@ -6389,7 +6655,7 @@ function renderChip(){
     else if(s.plan_status==="completed"){ schedDot.className="dot"; schedVal.textContent="Idle"; }
     else if(s.paused){ schedDot.className="dot wn"; schedVal.textContent="Paused"; }
     else if(!s.started_at){ schedDot.className="dot off"; schedVal.textContent=s.can_start?"Waiting":"Off"; }
-    else if(s.scheduler_live){ schedDot.className="dot"; schedVal.textContent=`Beat ${beatAge(s)}s ago`; }
+    else if(s.scheduler_live){ schedDot.className="dot"; schedVal.textContent=beatRunning(s)?"Beat running":`Beat ${beatAge(s)}s ago`; }
     else { schedDot.className="dot bad"; schedVal.textContent="Stalled"; }
   }
   if(!chip){ syncSidebarNav(); return; }
@@ -6427,7 +6693,7 @@ function renderChip(){
   }
   document.getElementById("mig-main").textContent=main;
   document.getElementById("mig-sub").textContent=parts.join(" · ");
-  chip.title=(s.scheduler_live ? `scheduler alive — last beat ${beatAge(s)} s ago` : "scheduler not running (--tick-secs 0, or stalled)")
+  chip.title=(s.scheduler_live ? `scheduler alive — last beat ${beatAge(s)} s ago${beatRunning(s)?" · "+beatRunning(s):""}` : "scheduler not running (--tick-secs 0, or stalled)")
     + " · status refreshes every 15 s while this tab is visible; the countdown ticks locally · click for the Overview";
   syncSidebarNav();
 }
@@ -6453,7 +6719,7 @@ function tickCountdowns(){
   renderChip();
   const now=nowS();
   document.querySelectorAll("[data-countdown]").forEach(el=>{ el.textContent=fmtCountdown(+el.dataset.countdown, now); });
-  document.querySelectorAll("[data-beat-age]").forEach(el=>{ el.textContent = live.status ? `${beatAge(live.status)}s ago` : "—"; });
+  document.querySelectorAll("[data-beat-age]").forEach(el=>{ el.textContent = live.status ? `${beatAge(live.status)}s ago${beatRunning(live.status)?` (${beatRunning(live.status)})`:""}` : "—"; });
 }
 function startLiveUpdates(){
   if(liveTimer) return;
@@ -6462,8 +6728,20 @@ function startLiveUpdates(){
   tickTimer=setInterval(tickCountdowns, 1000);
 }
 function stopLiveUpdates(){ if(liveTimer){ clearInterval(liveTimer); liveTimer=null; } if(tickTimer){ clearInterval(tickTimer); tickTimer=null; } }
-// Coming back to the tab refreshes at once instead of waiting out the interval.
-document.addEventListener("visibilitychange", ()=>{ if(!document.hidden && liveTimer) pollStatus(); });
+// A hidden tab asks nothing, so it does not hear that its vault was closed in another tab,
+// or that another was opened. Coming back, it asks first which vault session is open (D156):
+// when it is not this page's, the vault list shows before a button is pressed. A press that
+// is faster than this answer is refused by the server, which is what makes it safe; this
+// only saves the user from reading a vault that is no longer open. A vault whose plan is
+// finished has no status poll that would find out.
+async function checkVaultSession(){
+  if(vaultSession===null || document.body.classList.contains("vault-gated")) return;
+  let s; try{ s=await api("/vault/status"); }catch(e){ return; } // offline: the next request says
+  if(vaultSession===null || document.body.classList.contains("vault-gated")) return;
+  if(!s.unlocked || s.generation!==vaultSession) showWelcome(true);
+}
+// Coming back to the tab also refreshes at once instead of waiting out the interval.
+document.addEventListener("visibilitychange", ()=>{ if(document.hidden) return; checkVaultSession(); if(liveTimer) pollStatus(); });
 function currentScreen(){
   const vis=[...document.querySelectorAll(".screen")].find(e=>!e.classList.contains("hidden"));
   return vis ? vis.id.slice(2) : "";
@@ -6545,7 +6823,10 @@ function syncVaultIdentity(){
     const lead = nonMain
       ? `Mainnet only: this vault is on ${esc(VAULT_NETWORKS[currentNetwork]?.label||currentNetwork)}, and test coins have no value.`
       : "Mainnet only: test coins have no value.";
-    pNote.innerHTML=`${lead} The price is used on the page only — never saved with a plan, written to the log or included in an export. Your own mempool on your network (a private IP, localhost or a <span class="mono">.local</span> name) is asked directly; anything else goes over Tor.`;
+    const own = inDockerVersion()
+      ? `a private IP, or <span class="mono">${DOCKER_HOST}</span> for this computer`
+      : 'a private IP, localhost or a <span class="mono">.local</span> name';
+    pNote.innerHTML=`${lead} The price is used on the page only — never saved with a plan, written to the log or included in an export. Your own mempool on your network (${own}) is asked directly; anything else goes over Tor.`;
   }
 }
 let onboardingCompleted=true, onboardingStep=1, onboardingSaving=false, obStep2Initialized=false;
@@ -6587,16 +6868,21 @@ const STARTOS_MEMPOOL_SOURCE="startos-mempool";
 function explorerPriceSource(c){
   return c.preset==="startos"?STARTOS_MEMPOOL_SOURCE:c.url;
 }
-// Step 2 offers a found StartOS Mempool pre-filled (first-box-run 10): links from the address
-// a browser can open, dollar values from the named source. Only fields the user has not
-// touched and the vault has not saved; nothing is saved before "Save & continue".
+// The found Mempool on the box or computer Longship runs on, where the address it asks and the
+// one a browser opens differ: on StartOS and in the Docker version. Null anywhere else.
+function detectedHostMempool(){
+  return detectedExplorerCandidates().find(c=>c.preset==="startos" || (inDockerVersion() && c.preset==="localhost")) || null;
+}
+// Step 2 offers that Mempool pre-filled (first-box-run 10): links from the address a browser
+// can open, dollar values from the one Longship asks. Only fields the user has not touched and
+// the vault has not saved; nothing is saved before "Save & continue".
 let obPriceTouched=false;
 function obPriceModeChanged(){
   obPriceTouched=true;
   renderOnboardingPriceForm();
 }
-function prefillOnboardingStartosMempool(){
-  const c=detectedExplorerCandidates().find(x=>x.preset==="startos");
+function prefillOnboardingHostMempool(){
+  const c=detectedHostMempool();
   if(!c) return;
   const expIn=document.getElementById("ob-explorer-base");
   if(expIn && c.link_url && !obExplorerTouched && !expIn.value.trim() && !localExplorerBase) expIn.value=c.link_url;
@@ -6605,11 +6891,29 @@ function prefillOnboardingStartosMempool(){
   const custom=document.getElementById("ob-price-custom");
   if(!off || !off.checked || !own || !custom || custom.value.trim()) return;
   own.checked=true;
-  custom.value=STARTOS_MEMPOOL_SOURCE;
+  custom.value=explorerPriceSource(c);
 }
-function syncObPriceStartosSay(){
-  const say=document.getElementById("ob-price-startos-say");
-  if(say) say.classList.toggle("hidden", (document.getElementById("ob-price-custom")?.value||"").trim()!==STARTOS_MEMPOOL_SOURCE);
+// What a name in the price field stands for, when it is one only Longship can use.
+function syncObPricePlaceSay(){
+  const say=document.getElementById("ob-price-place-say");
+  if(!say) return;
+  const value=(document.getElementById("ob-price-custom")?.value||"").trim();
+  const html=value===STARTOS_MEMPOOL_SOURCE
+    ? `<span class="mono">${STARTOS_MEMPOOL_SOURCE}</span> is the Mempool on this box. Longship looks up its address each time it asks for the price.`
+    : inDockerVersion() && urlHost(value)===DOCKER_HOST
+    ? `<span class="mono">${DOCKER_HOST}</span> is Docker's name for this computer. Longship asks for the price there; links open at localhost.`
+    : "";
+  say.innerHTML=html;
+  say.classList.toggle("hidden", !html);
+}
+function urlHost(raw){ try{ return new URL(raw).hostname; }catch(_){ return ""; } }
+// The address Longship asks for the price at an explorer the user typed for links. In the
+// Docker version localhost is the container there, and this computer has another name.
+function priceSourceForLink(link){
+  if(!inDockerVersion() || !/^(?:localhost|127(?:\.\d+){3}|\[::1\])$/.test(urlHost(link))) return link;
+  const u=new URL(link);
+  u.hostname=DOCKER_HOST;
+  return u.href;
 }
 function renderOnboardingPriceForm(){
   const mainnet=activeNetwork()==="bitcoin";
@@ -6631,51 +6935,56 @@ function renderOnboardingPriceForm(){
     if(custom && !custom.value.trim()){
       const expVal=(document.getElementById("ob-explorer-base")?.value||"").trim();
       const first=detectedExplorerCandidates()[0];
-      const suggestion=(first?explorerPriceSource(first):"") || expVal;
+      const suggestion=(first?explorerPriceSource(first):"") || priceSourceForLink(expVal);
       if(suggestion) custom.value=suggestion;
     }
   }
-  syncObPriceStartosSay();
+  syncObPricePlaceSay();
   const pm=document.getElementById("ob-price-msg");
   if(pm) pm.textContent="";
 }
 // The examples and the note name only what the machine Longship runs on can have: a StartOS
-// box has no umbrel.local, and only its user needs to hear which address links take.
+// box has no umbrel.local, and only its user needs to hear which address links take. In the
+// Docker version umbrel.local may not resolve, and this computer has a name of its own.
 function renderOnboardingStep2Place(){
-  const startos=detectOnStartos();
+  const startos=detectOnStartos(), docker=inDockerVersion();
   document.getElementById("ob-explorer-startos-note")?.classList.toggle("hidden", !startos);
   const expIn=document.getElementById("ob-explorer-base"), custom=document.getElementById("ob-price-custom");
-  if(expIn) expIn.placeholder=startos?"https://192.168.1.10:4080/":"http://umbrel.local:3006/ or https://192.168.1.10:4080/";
-  if(custom) custom.placeholder=startos?"http://192.168.1.10:4080/":"http://umbrel.local:3006/";
+  if(expIn) expIn.placeholder=startos?"https://192.168.1.10:4080/":`${docker?"http://localhost:3006/":"http://umbrel.local:3006/"} or https://192.168.1.10:4080/`;
+  if(custom) custom.placeholder=startos?"http://192.168.1.10:4080/":docker?`http://${DOCKER_HOST}:3006/`:"http://umbrel.local:3006/";
+}
+// The saved dollar-values setting, on step 2's form.
+function fillOnboardingPriceForm(){
+  const offRadio=document.querySelector('input[name="ob-price-mode"][value="off"]');
+  if(offRadio) offRadio.checked=true;
+  if(priceSetting && priceSetting.mode && priceSetting.mode!=="off"){
+    if(priceSetting.mode==="manual"){
+      const r=document.querySelector('input[name="ob-price-mode"][value="manual"]'); if(r) r.checked=true;
+      if(isNum(priceSetting.manual_usd)) document.getElementById("ob-price-manual").value=String(priceSetting.manual_usd);
+    } else if(priceSetting.mode==="fetch"){
+      const src=priceSetting.source||"kraken";
+      if(src==="kraken"||src==="coinbase"){
+        const r=document.querySelector('input[name="ob-price-mode"][value="fetch"]'); if(r) r.checked=true;
+        document.getElementById("ob-price-source").value=src;
+      } else {
+        const r=document.querySelector('input[name="ob-price-mode"][value="mempool"]'); if(r) r.checked=true;
+        document.getElementById("ob-price-custom").value=src;
+      }
+    }
+  }
 }
 function renderOnboardingStep2(){
   if(!obStep2Initialized){
     obStep2Initialized=true;
     const expIn=document.getElementById("ob-explorer-base");
     if(expIn) expIn.value=localExplorerBase||"";
-    const offRadio=document.querySelector('input[name="ob-price-mode"][value="off"]');
-    if(offRadio) offRadio.checked=true;
-    if(priceSetting && priceSetting.mode && priceSetting.mode!=="off"){
-      if(priceSetting.mode==="manual"){
-        const r=document.querySelector('input[name="ob-price-mode"][value="manual"]'); if(r) r.checked=true;
-        if(isNum(priceSetting.manual_usd)) document.getElementById("ob-price-manual").value=String(priceSetting.manual_usd);
-      } else if(priceSetting.mode==="fetch"){
-        const src=priceSetting.source||"kraken";
-        if(src==="kraken"||src==="coinbase"){
-          const r=document.querySelector('input[name="ob-price-mode"][value="fetch"]'); if(r) r.checked=true;
-          document.getElementById("ob-price-source").value=src;
-        } else {
-          const r=document.querySelector('input[name="ob-price-mode"][value="mempool"]'); if(r) r.checked=true;
-          document.getElementById("ob-price-custom").value=src;
-        }
-      }
-    }
+    fillOnboardingPriceForm();
   } else {
     const expIn=document.getElementById("ob-explorer-base");
     if(expIn && !obExplorerTouched && !expIn.value.trim() && localExplorerBase) expIn.value=localExplorerBase;
   }
   renderOnboardingStep2Place();
-  prefillOnboardingStartosMempool();
+  prefillOnboardingHostMempool();
   renderOnboardingMempoolSuggestions();
   renderOnboardingPriceForm();
 }
@@ -6683,17 +6992,21 @@ async function detectOnboardingMempool(btn){
   const st=document.getElementById("ob-detect-mempool-status");
   try{
     await probeLocalNodes(btn);
-    prefillOnboardingStartosMempool();
+    prefillOnboardingHostMempool();
     renderOnboardingPriceForm();
     const found=detectedExplorerCandidates();
     if(st){
       st.classList.remove("hidden");
       st.textContent=found.some(c=>c.preset==="startos")
         ? "Found the Mempool on this StartOS box."
+        : detectedHostMempool()
+        ? "Found the Mempool on this computer."
         : found.length
         ? `Found ${found.length} local Mempool instance${found.length===1?"":"s"} — click a chip above to fill.`
         : detectOnStartos()
         ? "No Mempool answered on this StartOS box."
+        : inDockerVersion()
+        ? "No Mempool answered on this computer, on port 3006 or 4080."
         : "No local Mempool server answered on localhost or your LAN.";
     }
   }catch(e){
@@ -6750,11 +7063,12 @@ function syncOnboardingControls(){
   // One button (first-box-run 08): it saves the draft and tests it, and once the saved
   // connection has passed it is the way on. It waits for a send route to be picked.
   const ready=obStep1Ready(), picked=!!wzSend(), testing=connState==="testing" && !wzConnDirty;
+  const noServer=connState==="none" && !document.getElementById("wz-node-url").value.trim();
   if(nextBtn){
     const label=!ready?"Save & test →":regtest?"Continue to Wallets →":"Continue →";
     if(nextBtn.querySelector(":scope > .ls-wait")) lsWaitSay(nextBtn, label);
     else if(nextBtn.textContent!==label) nextBtn.textContent=label;
-    if(!nextBtn.classList.contains("busy")) nextBtn.disabled=onboardingSaving || (!ready && (!picked || testing));
+    if(!nextBtn.classList.contains("busy")) nextBtn.disabled=onboardingSaving || (!ready && (noServer || !picked || testing));
   }
   if(btn2) btn2.disabled=!(onboardingStep===1 && !regtest && ready);
   const skipBtn=document.getElementById("ob-skip-btn"), finBtn=document.getElementById("ob-finish-btn"), backBtn=document.getElementById("ob-back-btn");
@@ -6762,7 +7076,8 @@ function syncOnboardingControls(){
   if(finBtn) finBtn.disabled=onboardingSaving;
   if(backBtn) backBtn.disabled=onboardingSaving;
   if(hint){
-    hint.textContent=!ready && !picked?"Pick how to send first."
+    hint.textContent=noServer?"Choose a server to read from first."
+      :!ready && !picked?"Pick how to send first."
       :testing?"Testing the connection…"
       :!ready && connState==="bad" && !wzConnDirty?"The connection is not working. Fix it above, then save & test again."
       :!ready?"Nothing is saved until you press the button."
@@ -7454,7 +7769,7 @@ async function boot(){
   const ship = lsShip();
   lsMovingMarks().forEach(el => { el.innerHTML = ship; });
   lsResetWaitSlots();
-  try{ const h=await fetch("/health").then(r=>r.json()); setNet(h.network); }catch(e){}
+  await placeKnown;
   hwInitUi();
   // Connection settings belong to the opened vault; do not probe boot defaults at the vault gate.
 }
@@ -7503,7 +7818,11 @@ function setNet(dbg){
     document.getElementById("wz-pool-src").textContent="";
     lastDiscovery=null;
     clearDetectedNodes();
-    loadServerDirectory(false); renderConnectionDraft(); resumeDiscoveryWatch();
+    renderConnectionDraft();
+    // The server list and a running search are a vault's (D156): not asked at the vault list,
+    // where the page names no vault session and the server would refuse. (Asked there, the
+    // answer was never heard anyway: opening a vault forgets what was asked before it, D151.)
+    if(vaultSession!==null){ loadServerDirectory(false); resumeDiscoveryWatch(); }
   }
 }
 
@@ -7524,7 +7843,19 @@ let torProbeSeq=0, torRetryTimer=null;
 // answer (and, with a pool, at least one pool server), "bad" otherwise. The wizard does not
 // leave step 1 while testing or bad — a migration on a half-working connection is exactly
 // the "node was down, then green a few seconds later" surprise Leo hit.
+// "none": no server is chosen yet (the Docker version only), so there is nothing to test and
+// nothing went wrong; saving one starts the first test.
 let connState="unknown";
+const NO_SERVER_YET="No server chosen yet";
+function noServerYet(s){ return !!s && s.server_chosen===false; }
+function showNoServerYet(s){
+  lastChainStatus=s;
+  connChecks=null; connReport=null; connRetryNote="";
+  document.getElementById("wz-node-current").replaceChildren();
+  setConnectionBadge("off","Not chosen yet","Not tested",`${NO_SERVER_YET}. Longship reads and sends nothing until you choose one.`,{node:"off",tor:"off"});
+  if(!wzConnDirty) fillConnectionForm(s);
+  setConnState("none");
+}
 function setHealthDots(nodeCls, torCls){
   for(const id of ["health-node-dot","rail-node-dot","phone-node-dot"]){
     const el=document.getElementById(id); if(el) el.className="dot"+(nodeCls?" "+nodeCls:"");
@@ -7549,9 +7880,10 @@ const CONNECT_FRESH_MS=5*60*1000;
 let connTestedAt=0;
 function connectionFresh(){ return connState==="ok" && Date.now()-connTestedAt<CONNECT_FRESH_MS; }
 // On a screen that shows the connection: a fresh result stands, a test still running (also one
-// waiting to try Tor again) is rejoined, and anything else is tested, quietly.
+// waiting to try Tor again) is rejoined, and anything else is tested, quietly. Without a server
+// there is nothing to test.
 function enterConnection(){
-  if(connectionFresh() || connState==="testing") renderConnectionDraft();
+  if(connectionFresh() || connState==="testing" || connState==="none") renderConnectionDraft();
   else loadChainStatus(false);
 }
 function torLooksBootstrapping(detail){
@@ -7663,6 +7995,13 @@ function savedOwnNodeUrl(){
 function detectOnStartos(){
   return !!(lastChainStatus && lastChainStatus.startos);
 }
+// The Docker version reaches the computer it runs on by one name only: 127.0.0.1 is the container's
+// own there, and .local names usually do not resolve.
+const DOCKER_HOST="host.docker.internal";
+const DOCKER_NODE_EXAMPLE=`tcp://${DOCKER_HOST}:50001`;
+function inDockerVersion(){
+  return document.body.classList.contains("docker") || !!(lastChainStatus && lastChainStatus.docker);
+}
 function detectReadoutState(){
   if(detectState.busy) return "busy";
   if(detectState.error) return "error";
@@ -7675,13 +8014,13 @@ function renderDetectReadout(){
   const state=detectReadoutState();
   nd.classList.remove("hidden");
   nd.dataset.state=state;
-  const startos=detectOnStartos();
+  const startos=detectOnStartos(), docker=inDockerVersion();
   let say="", right="", rowsHtml="", alsoHtml="", footHtml="";
   if(state==="idle"){
-    say=`<b>Running your own node?</b> Longship can check ${startos?"this StartOS box for your node and Mempool":"this machine and umbrel.local for it"}. Private addresses only, and no wallet data is sent.`;
+    say=`<b>Running your own node?</b> Longship can check ${startos?"this StartOS box for your node and Mempool":docker?"this computer for your node and Mempool":"this machine and umbrel.local for it"}. Private addresses only, and no wallet data is sent.`;
     right=`<button type="button" class="btn gh sm" id="conn-detect-btn"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-search"/></svg><span>Detect my node</span></button>`;
   }else if(state==="busy"){
-    say=startos?"Checking this StartOS box…":"Checking this machine and umbrel.local…";
+    say=startos?"Checking this StartOS box…":docker?"Checking this computer…":"Checking this machine and umbrel.local…";
   }else if(state==="error"){
     say="<b>Could not check.</b> Longship did not answer the request.";
     right=`<button type="button" class="btn gh sm" id="conn-detect-again">Try again</button>`;
@@ -7711,6 +8050,10 @@ function renderDetectReadout(){
     let noLink=false;
     // An explorer is shown and saved by the address a browser can open (`link_url`). For the
     // StartOS Mempool that is not the address the server probed, which is the container bridge.
+    // Nor is it in the Docker version, where one press therefore saves both: that one for links,
+    // the probed one for dollar values (on mainnet, where there are any).
+    const withDollars=docker && activeNetwork()==="bitcoin", use=withDollars?"links and dollar values":"links";
+    const savedPrice=priceSetting && priceSetting.mode==="fetch" ? normConnUrl(priceSetting.source) : "";
     const renderExplorerRow=(c, sep)=>{
       const link=c.link_url||"";
       const name=c.label||link;
@@ -7718,11 +8061,11 @@ function renderDetectReadout(){
         noLink=true;
         return `<li class="nd-row${sep?" sep":""}" data-detect-kind="explorer"><span class="nd-dot" aria-hidden="true"></span><span class="nd-name">${esc(name)}</span><span class="nd-url nd-nolink">found, no address your browser can open</span><span class="nd-note">${esc(c.note||"")}</span><span class="nd-act"></span></li>`;
       }
-      const inUse=!!savedExp && normConnUrl(link)===savedExp;
+      const inUse=!!savedExp && normConnUrl(link)===savedExp && (!withDollars || normConnUrl(c.url)===savedPrice);
       const act=inUse
-        ? `<span class="nd-tag">in use for links</span>`
-        : `<button type="button" class="btn gh sm" data-detect-apply="explorer" data-url="${esc(link)}" aria-label="${esc(`Use for links: ${name}`)}"${saving?" disabled":""}>Use for links</button>`;
-      return `<li class="nd-row${sep?" sep":""}" data-detect-kind="explorer" data-detect-url="${esc(link)}"><span class="nd-dot" aria-hidden="true"></span><span class="nd-name">${esc(name)}</span><span class="nd-url">${esc(link)}</span><span class="nd-note">${esc(c.note||"")}</span><span class="nd-act">${act}</span></li>`;
+        ? `<span class="nd-tag">in use for ${use}</span>`
+        : `<button type="button" class="btn gh sm" data-detect-apply="explorer" data-url="${esc(link)}"${withDollars?` data-price="${esc(c.url)}"`:""} aria-label="${esc(`Use for ${use}: ${name}`)}"${saving?" disabled":""}>Use for ${use}</button>`;
+      return `<li class="nd-row${sep?" sep":""}" data-detect-kind="explorer" data-detect-url="${esc(link)}"><span class="nd-dot" aria-hidden="true"></span><span class="nd-name">${esc(name)}</span><span class="nd-url">${esc(link)}</span><span class="nd-note">${esc(c.note||"")}</span><span class="nd-act${withDollars?" both":""}">${act}</span></li>`;
     };
     const rowParts=[];
     if(nodes.length){
@@ -7757,7 +8100,7 @@ function renderDetectReadout(){
       }
       explorers.forEach((c, idx)=>rowParts.push(renderExplorerRow(c, triedNodes.length>0 && idx===0)));
       if(report.startos) footHtml=`<p class="nd-foot">Is electrs installed and running on this box?</p>`;
-      footHtml+=`<p class="nd-foot">Running one somewhere else? Type its private address under Read server address, for example <span style="font-family:var(--font-mono);font-size:12.5px">tcp://192.168.1.50:50001</span>.</p>`;
+      footHtml+=`<p class="nd-foot">${docker?"Running one elsewhere at home? Type its IP address":"Running one somewhere else? Type its private address"} under Read server address, for example <span style="font-family:var(--font-mono);font-size:12.5px">tcp://192.168.1.50:50001</span>.${docker?" Names ending in .local may not work here.":""}</p>`;
     }
     if(rowParts.length) rowsHtml=`<ul class="nd-rows">${rowParts.join("")}</ul>`;
     if(noLink) footHtml+=`<p class="nd-foot">Give Mempool a LAN address in StartOS to use it for links.</p>`;
@@ -7908,7 +8251,8 @@ async function applyDetectedElectrum(url){
     }
   }
 }
-async function applyDetectedExplorer(url, btn){
+// `priceSource`: where dollar values are read from when the press is for both ("" = links only).
+async function applyDetectedExplorer(url, btn, priceSource=""){
   if(!url || detectState.savingUrl || detectState.checkingSaved) return;
   try{
     const r=await busy(btn, api("/settings/explorer",{method:"POST",body:JSON.stringify({explorer_base:url})}));
@@ -7916,7 +8260,16 @@ async function applyDetectedExplorer(url, btn){
     obExplorerTouched=false;
     renderExplorerSetting();
     renderDetectReadout();
-  }catch(e){ toast("Could not save explorer: "+e.message,"err"); }
+  }catch(e){ toast("Could not save explorer: "+e.message,"err"); return; }
+  if(!priceSource) return;
+  try{
+    priceSetting=await api("/settings/price",{method:"POST",body:JSON.stringify({mode:"fetch",source:priceSource})});
+    obPriceTouched=false;
+    fillOnboardingPriceForm();
+    renderPriceForm(true);
+    renderDetectReadout();
+    await refreshPrice();
+  }catch(e){ toast("Links are set. Could not save dollar values: "+e.message,"err"); }
 }
 const TOR_DOWN_ON_STARTOS="Tor is not answering. On StartOS, install and start the Tor service.";
 // The retries ran out with Tor still not carrying traffic: said on the Tor route line.
@@ -7927,6 +8280,7 @@ const TOR_GAVE_UP=`Still failing after ${TOR_RETRY_DELAYS_S.length} retries. Che
 async function loadSavedSendRoute(){
   try{
     const s=await api("/chain/status?probe=false");
+    if(noServerYet(s)){ showNoServerYet(s); return; }
     if(!s.broadcast || !s.broadcast.saved) return;
     obSendSaved=true;
     fillConnectionForm(s);
@@ -7972,6 +8326,7 @@ async function loadChainStatus(loud, attempt=0, wholePool=loud, again=false){
     const s=await api(`/chain/status?pool=${wholePool?"true":"false"}&test=${testId}`);
     if(seq!==torProbeSeq) return; // a newer probe superseded this one
     connPollStop(testId);
+    if(noServerYet(s)){ showNoServerYet(s); return; } // the server contacted nothing
     lastChainStatus=s;
     if(!wholePool && s.broadcast && s.broadcast.split && s.broadcast.electrum && !s.broadcast.electrum.ok){
       return loadChainStatus(loud, attempt, true, true);
@@ -8258,6 +8613,7 @@ async function loadRotationStatus(elId){
   const el=document.getElementById(elId); if(!el) return;
   try{
     const s=await api("/chain/status?probe=false");
+    if(noServerYet(s)){ el.textContent=NO_SERVER_YET+"."; return; }
     const isTor=(s.transport||"")==="tor";
     const tv = isTor ? (s.transport_verified?`<span class="pill ok" style="font-size:11px">transport: tor (verified)</span>`:`<span class="pill warn" style="font-size:11px">transport: tor (unverified)</span> <span class="muted" style="font-size:12px">— press Test again in Connection to prove the route</span>`) : `<span class="muted" style="font-size:12px">transport: ${esc(s.transport||"—")}</span>`;
     el.innerHTML = tv+`<br>`+rotationLine(s);
@@ -8419,11 +8775,11 @@ async function useOfferedNode(btn){
 }
 function renderConnectStatus(){
   const strip=document.getElementById("connect-apply");
-  const tested=wzConnDirty?"draft":["ok","bad","testing"].includes(connState)?connState:"unknown";
+  const tested=wzConnDirty?"draft":["ok","bad","testing","none"].includes(connState)?connState:"unknown";
   // Before a vault in setup has a send route, the strip names the step: it does not report
   // on a connection the user has not chosen. A failing saved connection is still said.
   const onboardingMode=connPanelMode()==="onboarding";
-  const state=onboardingMode && sendUnchosen() && tested!=="draft" && tested!=="bad"?"intro":tested;
+  const state=onboardingMode && sendUnchosen() && !["draft","bad","none"].includes(tested)?"intro":tested;
   strip.dataset.state=state;
   lsWaiting(document.getElementById("connect-status-wrap"), state==="testing" && !connChecks);
   document.getElementById("send-sub").textContent=onboardingMode?"Pick one. You can change it later under Connection.":"Where signed transactions are handed to the network.";
@@ -8438,6 +8794,10 @@ function renderConnectStatus(){
   }else if(state==="intro"){
     title="Connect to Bitcoin";
     detail=(isRegtestNetwork()?"":"Step 1 of 2 · ")+"where balances are read and how signed transactions reach the network.";
+  }else if(state==="none"){
+    // Signet has no bundled Tor servers to pick from.
+    title=NO_SERVER_YET;
+    detail=(onboardingMode && !isRegtestNetwork()?"Step 1 of 2 · ":"")+`Press Detect my node, or ${["bitcoin","testnet"].includes(activeNetwork())?"pick one with Choose a Tor server":"type a server's address below"}. Longship contacts nothing until you do.`;
   }else if(state==="testing"){
     title="Testing the connection…";
     detail="This can take up to two minutes.";
@@ -8456,7 +8816,7 @@ function renderConnectStatus(){
   document.getElementById("connect-save").classList.toggle("hidden",state!=="draft");
   document.getElementById("connect-discard").classList.toggle("hidden",state!=="draft"||!savedConnectionValues);
   const retest=document.getElementById("connect-retest");
-  retest.classList.toggle("hidden",state==="draft"||state==="testing"||state==="intro");
+  retest.classList.toggle("hidden",["draft","testing","intro","none"].includes(state));
   retest.classList.toggle("qt",state==="ok");
   retest.classList.toggle("ghost",false);
   retest.textContent=state==="unknown"?"Test connection":"Test again";
@@ -8471,12 +8831,13 @@ function renderConnectStatus(){
       const wTitle=document.getElementById("wallets-conn-title");
       const wDetail=document.getElementById("wallets-conn-detail");
       const wRetest=document.getElementById("wallets-conn-retest");
-      if(wTitle) wTitle.textContent=wzConnDirty?"Unsaved connection changes":connState==="testing"?"Checking Bitcoin node connection…":"Bitcoin node not connected";
+      if(wTitle) wTitle.textContent=wzConnDirty?"Unsaved connection changes":connState==="testing"?"Checking Bitcoin node connection…":connState==="none"?NO_SERVER_YET:"Bitcoin node not connected";
       if(wDetail) wDetail.textContent=wzConnDirty?"Save and test your draft in Connection before continuing."
         :connState==="testing"?(connRetryNote||"Waiting for the read server and sending route to answer.")
         :connState==="unknown"?"Test your connection before continuing."
+        :connState==="none"?"Choose where balances are read and how transactions are sent."
         :(r&&(r.error||r.lines?.join(" · ")))||"Check your node or Tor settings in Connection.";
-      if(wRetest) wRetest.disabled=connState==="testing";
+      if(wRetest){ wRetest.disabled=connState==="testing"; wRetest.classList.toggle("hidden", connState==="none"); }
     }
   }
   renderConnChecks();
@@ -8530,7 +8891,9 @@ function wzConnChanged(user){
   const read=wzRead(), send=wzSend(), net=activeNetwork();
   const url=document.getElementById("wz-node-url"), hint=document.getElementById("wz-node-url-hint"), note=document.getElementById("wz-read-note");
   if(read==="local"){
-    url.placeholder="tcp://10.0.3.1:50001"; hint.textContent="A private IP address, including your Start9 electrs service.";
+    const docker=inDockerVersion();
+    url.placeholder=docker?DOCKER_NODE_EXAMPLE:"tcp://10.0.3.1:50001";
+    hint.textContent=docker?`A node on this computer: ${DOCKER_NODE_EXAMPLE}. One elsewhere at home: its IP address, since .local names may not work here.`:"A private IP address, including your Start9 electrs service.";
     note.textContent="Your own node keeps address queries under your control.";
   }else if(read==="tor"){
     url.placeholder="tcp://….onion:50001"; hint.textContent="Prefer .onion. For a public hostname reached through a Tor exit, use ssl://.";
@@ -8858,62 +9221,149 @@ function discoveryLines(disc, utxos){
     const stop=(d.stopped_at===null||d.stopped_at===undefined)
       ? `reached the cap of ${d.cap} accounts with every one in use — accounts from ${d.cap} up were NOT looked at (import them one by one with a specific address type + account)`
       : `stopped at account ${d.stopped_at} (no history)`;
-    const fb=d.empty_fallback ? ` <span class="muted">— no history on any address type: account 0 imported so plan can re-scan</span>` : "";
-    return `<div style="font-size:12px"><b>${esc(stLabel(d.script_type))}</b>: ${range} imported (${n} coin${n===1?"":"s"}, ${satsToBtc(sats)} BTC); ${stop}. Cap ${d.cap}.${fb}</div>`;
+    const fb=d.empty_fallback ? ` <span class="muted">— no history on any address type: account 0 imported so it can be scanned</span>` : "";
+    return `<div style="font-size:12px"><b>${esc(stLabel(d.script_type))}</b>: ${range} imported (${n} coin${n===1?"":"s"}, ${cAmt(sats,`${satsToBtc(sats)} BTC`)}); ${stop}. Cap ${d.cap}.${fb}</div>`;
   }).join("");
 }
 // After a successful SOURCE import: immediately run the same chain scan as plan's Coins
 // section and show what it found right here. A scan failure is NOT an import failure — the
-// wallet is saved either way, and plan can retry. The discovery (whole-wallet imports) is
-// only known here; it is kept for the step's re-renders until the next import.
+// wallet is saved either way, and the failed step offers the scan again. The discovery
+// (whole-wallet imports) is only known here; it is kept for the step's re-renders until the
+// next import.
 let srcDiscovery=null, srcScanning=false;
 const fmtClock=secs=>{ const t=Math.max(0,Math.floor(secs)); return `${Math.floor(t/60)}:${String(t%60).padStart(2,"0")}`; };
-// `steps` is the import's step list; the key is saved by now. Order: the card first (the
-// stored key, "scanning for coins"), then the scan as the list's last step, then one line
-// saying what was found. Only the scan request's own answer ends the step: the progress route
-// feeds the count, which never goes down, and an answer that arrives after the end is dropped.
+// The line under the scan step names the route the reads take (paste-key-account 03), from
+// the status route's quick answer (no probe) asked as the scan starts: the backend the scan
+// itself uses. No answer: nothing is said about the route.
+function scanRouteLine(s){
+  if(!s || !s.transport || noServerYet(s)) return "";
+  if(s.electrum_local && s.transport==="local node") return "Asking your own node.";
+  if(s.transport==="tor") return "Over Tor this can take a few minutes.";
+  return "Asking the read server directly, without Tor.";
+}
+// ---------- One source scan at a time, one progress display (paste-key-account 04) ----------
+// `sourceScan` shows the source scan as the "scan" step of a step list and resolves with the
+// scan request's answer. Every scan on this page goes through it, so a scan in flight is
+// shown, never doubled:
+// - one this page started (the other screen's button): the caller's list joins it, and shares
+//   its one request and its one progress loop;
+// - one the progress route reports as running (after a reload, or another tab's): it is
+//   watched until that route says it ended. Such a scan has no answer here; the route's same
+//   answer says how it ended (`last`, vault-and-scan-follow-ups 02). A failure is thrown with
+//   the words its own request got, so every caller shows it as it shows a failed scan of its
+//   own. Otherwise the promise resolves with null and the coin list says what the scan left.
+//   Only a scan this page saw running is ever shown that way: an outcome found with no scan
+//   running (a page loaded after the end) is not drawn.
+// `opts.own` skips that question: an import's key is new, so its scan must be too.
+// `opts.watch` never sends the request: a scan seen running as the page loaded is watched,
+// and if it has ended by now nothing is started in its place.
+// The step shows the addresses checked (the count never goes down, and an answer that
+// arrives after the end is dropped), the time, under it the read route and the caller's own
+// `opts.note`, and as the step's words what the progress answer has to say (`scanWords`).
+// Only the scan request's own answer, or the end of a watched scan, ends it.
+let scanRun=null;
+// What a running scan's progress answer says in words, beside its count: that the scan is
+// on a second try after one that got no answer (paste-key-account 06), or nothing.
+const scanWords=progress=>progress && progress.second_try ? "No answer, trying once more…" : "";
+// With those words, one sentence after the read route on how long the second try can run
+// (the server is given the same time to answer again). The Tor line already says it.
+const SCAN_SECOND_TRY_WAIT="This can take a few minutes.";
+const scanWaitLine=(progress,route)=>progress && progress.second_try && !route.includes("a few minutes") ? SCAN_SECOND_TRY_WAIT : "";
+function beginSourceScan(own, watch){
+  const run={views:new Set(), top:0, t0:Date.now(), route:"", words:"", wait:"", over:false};
+  run.draw=()=>{
+    const count=run.top?`${run.top} checked`:"", time=fmtClock((Date.now()-run.t0)/1000);
+    for(const v of run.views){ v.steps.progress(count,time); v.steps.note([run.route, run.wait, v.note].filter(Boolean).join(" ")); v.steps(run.words); }
+  };
+  const ask=()=>api("/wallets/old/sync/progress").catch(()=>null);
+  const take=p=>{
+    if(run.over || !p || !p.running) return;
+    if(+p.checked>run.top) run.top=+p.checked;
+    run.words=scanWords(p); run.wait=scanWaitLine(p, run.route); run.draw();
+  };
+  let others=false;
+  run.ready=(async()=>{
+    const [status, p]=await Promise.all([api("/chain/status?probe=false").catch(()=>null), own?null:ask()]);
+    run.route=scanRouteLine(status); run.t0=Date.now();
+    others=watch || !!(p && p.running); take(p);
+  })();
+  run.result=(async()=>{
+    await run.ready;
+    run.tick=setInterval(()=>{ run.draw(); if(!others) ask().then(take); }, 1000);
+    try{
+      if(!others){ ask().then(take); return await api("/wallets/old/sync",{method:"POST",body:"{}"}); }
+      // Another's scan. Three reads in a row without an answer end the wait as well.
+      let ended=null;
+      for(let missed=0; missed<3 && !ended;){
+        await vaultWait(1000);
+        const p=await ask();
+        if(p && !p.running) ended=p;
+        else{ missed=p?0:missed+1; take(p); }
+      }
+      if(ended && ended.last && ended.last.ok===false) throw new Error(ended.last.error||"The scan failed.");
+      return null;
+    } finally { run.over=true; clearInterval(run.tick); if(scanRun===run){ scanRun=null; srcScanning=false; } }
+  })();
+  return run;
+}
+async function sourceScan(steps, opts={}){
+  const run=scanRun||(scanRun=beginSourceScan(opts.own, opts.watch));
+  srcScanning=true;
+  await run.ready;
+  steps.enter("scan");
+  run.views.add({steps, note:opts.note||""}); run.draw();
+  return run.result;
+}
+// `steps` is the import's step list; the key is saved by now. A scan of the key this import
+// replaced is waited for first; `showSourceScan` then draws the card, the scan and its result.
 async function scanSourceCoins(steps, discovery, opts={}){
   srcDiscovery=discovery||null;
+  if(scanRun) await scanRun.result.catch(()=>{}); // a scan of the key this import replaced
+  await showSourceScan(steps, {...opts, own:true});
+}
+// The Source card's scan, in its message line: after an import, from "Scan again" (the failed
+// step's button, or the stored card's while the source has no coins), and for a scan found
+// running when the page loads.
+async function showSourceScan(steps, opts={}){
   srcScanning=true;
-  let r=null, failed=null, tick=null, over=false;
-  try{
-    await loadWallets();
-    steps.enter("scan");
-    steps.note("Over Tor this can take a few minutes."+(opts.device?" You can unplug the device.":""));
-    const t0=Date.now(); let top=0;
-    const show=()=>steps.progress(top?`${top} checked`:"", fmtClock((Date.now()-t0)/1000));
-    const poll=async()=>{
-      try{
-        const p=await api("/wallets/old/sync/progress");
-        if(!over && p && p.running && +p.checked>top){ top=+p.checked; show(); }
-      }catch(_){}
-    };
-    show(); poll();
-    tick=setInterval(()=>{ show(); poll(); }, 1000);
-    r=await api("/wallets/old/sync",{method:"POST",body:"{}"});
-  }catch(e){ failed=e; }
-  finally{ over=true; if(tick) clearInterval(tick); srcScanning=false; }
-  if(failed){
-    steps.fail(`${failed.message} — the wallet is saved; scan again in plan.`);
-    toast("Source wallet saved — the coin scan failed, scan again in plan","warn",6500);
+  await loadWallets();
+  let r=null;
+  try{ r=await sourceScan(steps, {own:opts.own, watch:opts.watch, note:opts.device?"You can unplug the device.":""}); }
+  catch(e){
+    steps.fail(`${e.message} — the wallet is saved.`, {label:"Scan again", press:()=>showSourceScan(steps, {...opts, own:false, watch:false, again:true})});
+    toast("Source wallet saved — the coin scan failed","warn",6500);
     await loadWallets();
     return;
   }
   await loadWallets();
   // What the card now shows, so the line and the card cannot disagree; the scan's own count
   // only if the coin list could not be read.
+  if(!r || r.not_recorded){ msg("old-msg", scanEndedLine(srcCoins, r), "note"); return; }
   const n=srcCoins?srcCoins.length:(+r.utxos||0);
   const sats=srcCoins?srcCoins.reduce((a,x)=>a+x.amount_sats,0):(+r.total_sats||0);
   const addrs=srcCoins?new Set(srcCoins.map(x=>x.address)).size:0;
   const after=r.checked>0?` after checking ${+r.checked} address${+r.checked===1?"":"es"}`:"";
   if(n>0){
     msg("old-msg", `Found ${n} coin${n===1?"":"s"}${addrs?` on ${addrs} address${addrs===1?"":"es"}`:""}${after}.`, true);
-    toast(`Source wallet saved — ${n} coin${n===1?"":"s"} · ${satsToBtc(sats)} BTC`,"ok");
+    toast(opts.again?`Found ${n} coin${n===1?"":"s"} · ${satsToBtc(sats)} BTC`:`Source wallet saved — ${n} coin${n===1?"":"s"} · ${satsToBtc(sats)} BTC`,"ok");
   } else {
-    msg("old-msg", `Found no coins${after}. If you expected funds, ${opts.multisig?"compare its addresses above with Sparrow":`try the "Scan all types" option`}, or scan again in plan.`, "note");
-    toast("Source wallet saved — no coins found yet","warn",6500);
+    msg("old-msg", `Found no coins${after}. If you expected funds, ${opts.multisig?"compare its addresses above with Sparrow":`try the "Scan all types" option`}.`, "note");
+    toast(opts.again?"No coins found yet":"Source wallet saved — no coins found yet","warn",6500);
   }
 }
+// A scan this page only watched and that did not fail (or whose outcome the server did not
+// give) has no answer here: the line says that it ended and what the coin list (null =
+// unreadable) holds now. A scan whose list the server did not record, because the coin list
+// changed while it read (D155), answers with the server's words for that (`r.not_recorded`):
+// they stand in place of "The scan has ended.", before what the list holds.
+function scanEndedLine(coins, r){
+  const n=(coins||[]).length;
+  return `${r&&r.not_recorded?r.not_recorded:"The scan has ended."} ${n?`${n} coin${n===1?" is":"s are"}`:"No coins are"} recorded.`;
+}
+// The stored card's scan has no import to tell it what was imported: a source of multisig
+// rows only gets the multisig hint when it finds nothing.
+const sourceIsMultisigOnly=()=>walletsRows.old.length>0 && walletsRows.old.every(r=>r.script_type==="wsh");
+function scanSourceAgain(btn){ if(btn) btn.disabled=true; return showSourceScan(importSteps("old-msg"), {again:true, multisig:sourceIsMultisigOnly()}); }
 let oldImportOpen=false, newImportOpen=false, oldImportIntent="replace";
 function openWalletImport(role, method){
   if(role==="old"){
@@ -8997,7 +9447,7 @@ function syncImportPanels(){
 }
 function chooseImportMethod(role,method){
   const device=method==="device", multi=method==="multi";
-  for(const [id,visible] of [[role+"-key-entry",!device],[role+"-key-intro",!device],[role+"-device-intro",device],[role+"-hw-picker-wrap",device],[role+"-import-key",!device],[role+"-import-device",device],["hw-note-"+role,device]])
+  for(const [id,visible] of [[role+"-key-entry",!device],[role+"-key-intro",!device],[role+"-device-intro",device],[role+"-hw-picker-wrap",device],[role+"-import-key",!device],[role+"-import-device",device],["hw-note-"+role,device],[role+"-acct-field",device],[role+"-acct-why",device]])
     document.getElementById(id).classList.toggle("hidden",!visible);
   if(role==="old"){
     document.getElementById("old-fingerprint-field").classList.toggle("hidden",device);
@@ -9016,14 +9466,25 @@ function chooseImportMethod(role,method){
   document.getElementById(role+"-method-device").setAttribute("aria-pressed",String(device));
   syncWizardPrimary();
 }
+// Key exposure, decision 19: a Taproot destination is imported only after this question, for a
+// pasted key and for a device alike; Cancel has the focus, and nothing is asked of the device
+// or the server before the answer. The sentence is the server's own, as its import answer has it.
+async function taprootConfirmed(role, st){
+  if(role!=="new" || st!=="tr") return true;
+  return !!await dlg({title:"Import a Taproot destination?",
+    body:"{{TAPROOT_DESTINATION_WARNING}}",
+    okText:"Import Taproot"});
+}
 async function importWallet(role, btn){
   try{
     const xpub=document.getElementById(role+"-xpub").value.trim();
     const st=document.getElementById(role+"-st").value;
     const label=document.getElementById(role+"-label").value.trim();
     const fp=(document.getElementById(role+"-fp")||{}).value||"";
-    const account=acctOf(role);
-    const r=await busy(btn, api("/wallets/"+role+"/import",{method:"POST",body:JSON.stringify({xpub,script_type:st,label:label||null,fingerprint:fp.trim()||null,account})}));
+    if(xpub && !await taprootConfirmed(role, st)) return;
+    // D148: a pasted key holds its own account. The request names none (the account field is
+    // for a device and may hold a number typed there); the answer says which account the key is.
+    const r=await busy(btn, api("/wallets/"+role+"/import",{method:"POST",body:JSON.stringify({xpub,script_type:st,label:label||null,fingerprint:fp.trim()||null})}));
     if(r.warning) toast("⚠ "+r.warning,"warn",14000);
     if(r.replaced) toast(`previous ${role==="old"?"source":"destination"} wallet replaced — only this latest import is used`,"warn",8000);
     if(role==="old"){
@@ -9032,8 +9493,8 @@ async function importWallet(role, btn){
       await scanSourceCoins(steps, null);
     } else {
       newImportOpen=false;
-      msg("new-msg", `Destination wallet imported (${stLabel(st)}, account ${account}). Compare the fingerprint and first receive address above with your wallet software.`, true);
-      toast(`Destination wallet imported (${stLabel(st)}, account ${account})`,"ok");
+      msg("new-msg", `Destination wallet imported (${stLabel(st)}, account ${r.account} · ${r.path}). Compare the fingerprint above with your wallet software, and the first receive address ${SEE_FIRST_ADDRESS}.`, true);
+      toast(`Destination wallet imported (${stLabel(st)}, account ${r.account})`,"ok");
     }
     if(role!=="old") loadWallets();
     refreshWiz();
@@ -9169,7 +9630,7 @@ async function msFetchCosigner(btn){
           return {xpub, fingerprint, path, account};
         }finally{ hwFree(c); }
       })());
-    } else if(!d.serverUsbFallback){
+    } else if(!hwServerUsb(d)){
       msg("new-msg", hwTransportUnavailableMsg(d.id));
       return;
     } else {
@@ -9211,28 +9672,23 @@ async function importMultisig(btn){
     if(r.replaced) toast("previous destination wallet replaced — only this latest import is used","warn",8000);
     const ms=r.multisig||{};
     newImportOpen=false;
-    msg("new-msg", `Multisig destination imported (${ms.label||"k-of-n"} P2WSH). Now VERIFY it below: the first receive address must match your coordinator's receive tab, and your hardware wallet screen.`, true);
-    toast(`Destination wallet imported (${ms.label||"multisig"} P2WSH multisig) — verify it below`,"ok");
-    renderMultisigVerify(ms, ms.descriptor);
+    msg("new-msg", `Multisig destination imported (${ms.label||"k-of-n"} P2WSH). Now VERIFY it: the first receive address ${SEE_FIRST_ADDRESS} must match your coordinator's receive tab, and your hardware wallet screen.`, true);
+    toast(`Destination wallet imported (${ms.label||"multisig"} P2WSH multisig) — verify it before you migrate`,"ok");
+    msLast=ms;
     loadWallets(); refreshWiz();
   }catch(e){ msg("new-msg", e.message); }
 }
-// The verification block under the card: canonical descriptor, cosigners (right after an
-// import), the first receive addresses, and a "Show the address on my <device>" per address. `ms` is the
-// import response's summary, or null on a page reload (addresses are then re-derived
-// offline via /wallets/new/addresses).
+// How the page's own sentences say where the first receive address is (D172).
+const SEE_FIRST_ADDRESS="(press “Verify on hardware wallet” to see it)";
+// What a multisig destination is, on its card: the canonical descriptor and, right after an
+// import, its cosigners, to compare with the coordinator. The addresses are in the check that
+// "Verify on hardware wallet" opens (D172).
 let msLast=null; // the last import's summary, so a wallet-list refresh keeps its cosigner lines
-async function renderMultisigVerify(ms, descriptor){
-  const el=document.getElementById("new-ms-verify"); if(!el) return;
-  if(ms) msLast=ms; else if(msLast && msLast.descriptor===descriptor) ms=msLast;
-  let addrs=(ms&&ms.first_addresses)||null;
-  if(!addrs){ try{ addrs=(await api("/wallets/new/addresses?start=0&count=3")).addresses; }catch(_){ addrs=[]; } }
-  const cos=(ms&&ms.cosigners)||[];
-  el.innerHTML=`<dl class="c-kv wza-kv">
+function renderMultisigVerify(descriptor){
+  const cos=(msLast && msLast.descriptor===descriptor && msLast.cosigners)||[];
+  document.getElementById("new-ms-verify").innerHTML=`<dl class="c-kv wza-kv">
     <dt>Descriptor</dt><dd><code>${esc(descriptor||"")}</code> <button type="button" class="wza-copy" data-copy="${esc(descriptor||"")}" data-copy-kind="descriptor" aria-label="Copy the full descriptor">copy</button><span class="wza-why">the canonical form, as the vault stores it</span></dd>
     ${cos.length?`<dt>Cosigners</dt><dd>${cos.map(c=>`<div><code>${esc(c.position)}. ${c.fingerprint?esc(c.fingerprint)+" ":""}<span class="c-faint">${esc(c.path||"(no origin)")}</span> ${esc(short(c.xpub,24))}</code></div>`).join("")}<span class="wza-why">sorted by key — the order the descriptor stores</span></dd>`:""}
-    <dt>First addresses</dt><dd>${addrs.map((a,i)=>`<div class="wza-addr"><span class="pill">${i}</span><code>${esc(a)}</code><button type="button" class="wza-copy" data-copy="${esc(a)}" data-copy-kind="address" aria-label="Copy address ${i}">copy</button><button type="button" class="btn gh sm" data-ms-verify-btn="${i}" onclick="msVerifyOnDevice(${i},this)">${esc(hwMsVerifyBtnLabel())}</button><span class="ms-verify-${i}" style="font-size:12px"></span></div>`).join("")||`<span class="c-faint">not derived — reload this step</span>`}
-      <span class="wza-why"><b>Verify before migrating.</b> Address 0 must match the FIRST receive address your coordinator shows for this wallet, and the device screen (Ledger and BitBox02 register the wallet policy and display the address over WebHID; Trezor uses a cosigner plugged into the computer running longship${hwAvailable("trezor")?", not this browser's device picker,":""} to re-derive it from the full cosigner set). If either differs, do not proceed.</span></dd>
   </dl>`;
 }
 function hwRenderAddrComparison(shown, expected, d, confirmedDetail, setOut){
@@ -9252,55 +9708,48 @@ function hwRenderAddrComparison(shown, expected, d, confirmedDetail, setOut){
   toast(`${d.label} showed a DIFFERENT address — do not migrate to this destination`,"err",12000);
   return false;
 }
-async function verifyMultisigDestAddress(index, btn, outEl, expectedHint){
-  const d=hwDevice();
-  const setOut=html=>{ if(outEl) outEl.innerHTML=html; };
-  const status=t=>{ if(outEl) outEl.textContent=t; };
+// One address of the multisig destination `w` on the device `d`, for `destVerifyCheck`: true for
+// a match, false for a wrong answer, null when nothing was compared. `current()` is false once
+// the card shows another destination: what the device says then is about no wallet on screen.
+async function verifyMultisigDestAddress({w, d, index, btn, expected, setOut, current}){
+  const status=t=>setOut(esc(t));
   if(hwSupportsMultisigPolicy(d.id)){
     if(!hwAvailable(d.id)){
       setOut(`<span class="s o"><i></i>not checked</span> <span class="muted">${esc(hwTransportUnavailableMsg(d.id))}</span>`);
-      return;
+      return null;
     }
     status(`connecting to ${d.label}…`);
     try{
-      const w=await hwActiveMultisigWallet("new");
-      if(!w) throw new Error("no multisig destination wallet stored");
-      let expected=String(expectedHint||"").trim();
-      if(!expected){
-        const r=await api(`/wallets/new/addresses?start=${+index}&count=1`);
-        expected=String((r.addresses||[])[0]||"").trim();
-      }
       const shown=await busy(btn, hwVerifyMultisigAddress(w, +index, false, d.id, status));
-      hwRenderAddrComparison(shown, expected, d, `multisig receive #${+index}`, setOut);
+      return current() ? hwRenderAddrComparison(shown, expected, d, `multisig receive #${+index}`, setOut) : null;
     }catch(e){
       setOut(`<span class="s o"><i></i>not checked</span> <span class="muted">${esc(hwErr(e, d.id))}</span>`);
     }
-    return;
+    return null;
   }
-  if(d.serverUsbFallback){
+  if(hwServerUsb(d)){
     status(`connecting — the ${d.label} will show "Multisig k of n" and address #${+index} on its screen…`);
     try{
       const r=await busy(btn, api("/wallets/new/verify-address",{method:"POST",body:JSON.stringify({index:+index})}));
-      setOut(`<span class="s ok"><i></i>device matches</span> <span class="muted">cosigner ${esc(r.cosigner_fingerprint)} at ${esc(r.cosigner_path)} · firmware ${esc(r.firmware)}${r.ordering?` · ${esc(r.ordering)} key order`:""}</span>`);
-      toast(`Destination address #${+index} confirmed on ${d.label}`,"ok");
+      // The server checks the destination that is active now, which another tab may have replaced:
+      // the address the device gave counts only when it is the one on the card.
+      return current() ? hwRenderAddrComparison(r.device, expected, d, `multisig receive #${+index} · cosigner ${r.cosigner_fingerprint} at ${r.cosigner_path} · firmware ${r.firmware}${r.ordering?` · ${r.ordering} key order`:""}`, setOut) : null;
     }catch(e){
+      if(!current()) return null;
       // Only a 409 is the device disagreeing; anything else (no USB on this machine, no
       // device, locked, a cosigner not plugged in) is "not checked", never a verdict.
       if(e.status===409){
         setOut(`<span class="s bad"><i></i>address mismatch</span> <span class="muted">${esc(e.message)}</span>`);
         toast(`${d.label} did NOT confirm the address — do not migrate to this destination`,"err",12000);
+        return false;
       }else{
         setOut(`<span class="s o"><i></i>not checked</span> <span class="muted">${esc(e.message)}</span>`);
       }
     }
-    return;
+    return null;
   }
   setOut(`<span class="s o"><i></i>not checked</span> <span class="muted">Browser multisig address verification is supported on Ledger and BitBox02; for ${esc(d.label)}, compare address ${+index} in your coordinator (Sparrow) or on the device itself.</span>`);
-}
-async function msVerifyOnDevice(index, btn){
-  const out=document.querySelector(".ms-verify-"+index);
-  const expected=btn?.closest(".wza-addr")?.querySelector("code")?.textContent?.trim()||"";
-  return verifyMultisigDestAddress(index, btn, out, expected);
+  return null;
 }
 // ---------- Hardware wallets from the browser (bhwi WASM, D59 / D144) ----------
 // The server drives USB only on the machine it runs on; on a StartOS box there is no
@@ -9329,9 +9778,6 @@ const hwPolicyRegistrations=new Map();
 function hwClearPolicyRegistrations(){ hwPolicyRegistrations.clear(); }
 function hwDevice(id){ return HW_DEVICES[id||hwSelectedDevice]||HW_DEVICES.trezor; }
 function hwSupportsMultisigPolicy(deviceId){ return !!hwDevice(deviceId).multisigPolicy; }
-function hwMsVerifyBtnLabel(deviceId){
-  return `Show the address on my ${hwDevice(deviceId).label}`;
-}
 function hwCanSignTx(tx, deviceId){ return !isCoord(tx) || hwSupportsMultisigPolicy(deviceId); }
 function hwMultisigPolicyName(wallet){
   const raw=String((wallet&&wallet.label)||"").replace(/[^\x20-\x7e]/g,"").trim();
@@ -9339,16 +9785,16 @@ function hwMultisigPolicyName(wallet){
   const k=descriptorThreshold(wallet&&wallet.descriptor), n=descriptorCosigners(wallet&&wallet.descriptor).length;
   return (k&&n ? `longship-${k}of${n}` : "longship-multisig").slice(0,30);
 }
-async function hwActiveMultisigWallet(role, fp){
+async function hwActiveMultisigSource(fp){
   const want=fp?String(fp).toLowerCase():"";
   const matchOf=list=>want ? list.find(w=>descriptorCosigners(w.descriptor).some(c=>c.fingerprint===want)) : null;
-  let rows=((walletsRows&&walletsRows[role])||[]).filter(x=>x.script_type==="wsh" && x.active!==false);
+  let rows=((walletsRows&&walletsRows.old)||[]).filter(x=>x.script_type==="wsh" && x.active!==false);
   if(!rows.length || (want && !matchOf(rows))){
     try{
       const ws=await api("/wallets");
       const active=r=>ws.filter(x=>x.role===r && x.active!==false);
       walletsRows={old:active("old"), new:active("new")};
-      rows=walletsRows[role].filter(x=>x.script_type==="wsh");
+      rows=walletsRows.old.filter(x=>x.script_type==="wsh");
     }catch(_){}
   }
   return (want && matchOf(rows)) || rows[0] || null;
@@ -9379,6 +9825,61 @@ async function hwEnsurePolicyRegistration(c, deviceId, wallet, status, cachedFp)
   hwPolicyRegistrations.set(cacheKey, reg);
   return reg;
 }
+// What a Ledger is given besides the PSBT to sign a coin of a single-key `source`
+// ({script_type, descriptor}, from /txs/awaiting; D173): the wallet as a policy with an empty
+// name and no HMAC. Its Bitcoin app takes the standard accounts 0 to 100 that way, with no
+// registration on the device. `refusal` is the line shown instead when it is not asked. A
+// Taproot source passes here; what decides it is the app on the device (`ledgerTaprootRefusal`).
+function ledgerDefaultPolicy(source){
+  const refuse=refusal=>({refusal});
+  if(!source || !["pkh","sh-wpkh","wpkh","tr"].includes(source.script_type)) return refuse("longship cannot tell which source wallet this coin belongs to. Scan the source, then try again.");
+  const origin=/\[[0-9a-f]{8}\/\d+'\/\d+'\/(\d+)'\]/i.exec(source.descriptor);
+  if(!origin) return refuse("This source was imported without its master fingerprint, so a Ledger cannot tell that the coins are its own. Reset the plan (Edit plan…), import the source again from the Ledger, then plan again.");
+  if(+origin[1]>100) return refuse(`This source is account ${+origin[1]}. A Ledger signs accounts above 100 only for a wallet registered on it, which longship does not do. Sign it through External PSBT.`);
+  return {policyName:"", walletDescriptor:source.descriptor, walletHmacHex:null};
+}
+// D174: a Ledger's Bitcoin app before 2.6.0 makes Taproot signatures that leak the key. On the
+// Nano S line (2.2.x) the fix is in 2.2.10. The page's texts take both from here. `info` is what the device that is about to sign
+// answers to get_info; with no app open that is "BOLOS" and the version of its OS.
+const LEDGER_TAPROOT_FIXED="2.6.0", LEDGER_TAPROOT_FIXED_NANO_S="2.2.10";
+function ledgerTaprootApp(info){
+  const numbers=version=>(/^(\d+)\.(\d+)\.(\d+)$/.exec(version)||[]).slice(1).map(Number);
+  const has=info && ["Bitcoin","Bitcoin Test"].includes(info.firmware) ? numbers(info.version) : [];
+  if(!has.length) return "unknown";
+  const needs=numbers(has[0]===2 && has[1]===2 ? LEDGER_TAPROOT_FIXED_NANO_S : LEDGER_TAPROOT_FIXED);
+  const differs=has.findIndex((n,i)=>n!==needs[i]);
+  return differs<0 || has[differs]>needs[differs] ? "fixed" : "affected";
+}
+// Why that device is not given a Taproot source, or null when it is.
+function ledgerTaprootRefusal(info){
+  return {fixed:null,
+    affected:`The Bitcoin app on this Ledger is ${info&&info.version}. Signing a Taproot source needs ${LEDGER_TAPROOT_FIXED} or newer (Nano S: ${LEDGER_TAPROOT_FIXED_NANO_S}). Update the app, then sign again.`,
+    unknown:"longship could not read the version of the Ledger’s Bitcoin app, which it needs to sign a Taproot source. Open the Bitcoin app on the Ledger, then sign again."}[ledgerTaprootApp(info)];
+}
+// What is said about a Taproot source beforehand, on its card and where signing starts, or null.
+// Only a known other device rules a Ledger out: a pasted key names no signer, and neither does
+// a device import from before the vault recorded the device. It never says the account is safe:
+// the check above sees the app as it is now, not the signatures already made.
+function ledgerTaprootNote(sources){
+  const importDevices=sources.filter(w=>w.script_type==="tr").map(importedDevice).filter(d=>!d || d.id==="ledger");
+  if(!importDevices.length) return null;
+  return `<svg class="ic" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-alert"/></svg><span><b>${importDevices.some(Boolean)
+    ? "Update the Ledger Bitcoin app before you sign this Taproot source."
+    : "If this Taproot source is on a Ledger, update its Bitcoin app before you sign."}</b> An app older than ${LEDGER_TAPROOT_FIXED} (Nano S: ${LEDGER_TAPROOT_FIXED_NANO_S}) makes Taproot signatures that leak the private key: a few dozen are enough to work it out, and fewer may be. If this account ever sent with an older app, Ledger says to move its coins the same day; a schedule of weeks is not that. longship reads the app’s version when it signs on a Ledger in this page. It cannot check the app with External PSBT, and it cannot see what the account signed before.</span>`;
+}
+// Whether a transaction of the plan spends a Taproot coin, by its address (bc1p…, tb1p…, bcrt1p…).
+// A coin whose address is not known may be one.
+function maySpendTaproot(tx){
+  const coins=tx.inputs||[];
+  return !coins.length || coins.some(c=>!c.address || /^(bc|tb|bcrt)1p/i.test(c.address));
+}
+function renderLedgerTaprootNotes(){
+  const note=ledgerTaprootNote(walletsRows.old), {st,rows}=signData||{st:null,rows:[]};
+  const toSign=rows.some(x=>!signedLike(x) && maySpendTaproot(x)) && !planIsHistory(st&&st.plan);
+  const draw=(id,shown)=>{ const el=document.getElementById(id); el.innerHTML=shown&&note||""; el.classList.toggle("hidden", !(shown&&note)); };
+  draw("old-taproot-note", true);
+  signKeepBelow(()=>draw("sign-taproot-note", toSign));
+}
 async function hwVerifyMultisigAddress(wallet, index, change, deviceId, status){
   const d=hwDevice(deviceId);
   const c=await hwOpenDevice(d.id, status);
@@ -9406,79 +9907,146 @@ function hwRecordConnectedInfo(deviceId, info){
 }
 // The picker is drawn once, in each of its six places. After that only `checked` changes:
 // redrawing a group would drop keyboard focus in the middle of an arrow-key move.
+// One device is picked for the whole page, except in the destination's address check: that
+// picker starts with nothing checked and holds its own choice (`destVerify.device`, D172).
 function hwDrawDevicePickers(){
   for(const el of document.querySelectorAll(".hw-pick")){
-    const compact=el.classList.contains("sm");
+    const compact=el.classList.contains("sm"), forCheck=el.id==="verify-hw-device", picked=forCheck?destVerify.device:hwSelectedDevice;
     el.innerHTML=`<div class="hw-pick-row">${Object.values(HW_DEVICES).map(d=>{
       const viaId=`${el.id}-${d.id}-via`;
-      return `<label class="hw-box"><input type="radio" name="${el.id}-choice" value="${d.id}" aria-label="${esc(d.label)}"${compact?"":` aria-describedby="${viaId}"`}${d.id===hwSelectedDevice?" checked":""}>`
+      return `<label class="hw-box"><input type="radio" name="${el.id}-choice" value="${d.id}" aria-label="${esc(d.label)}"${compact?"":` aria-describedby="${viaId}"`}${d.id===picked?" checked":""}>`
         +`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true" focusable="false">${d.mark}</svg>`
         +`<b>${esc(d.label)}</b>${compact?"":`<small id="${viaId}">${esc(d.via)}</small>`}</label>`;
     }).join("")}</div>`;
-    el.onchange=e=>{ if(e.target.checked) selectHwDevice(e.target.value); };
+    el.onchange=e=>{ if(!e.target.checked) return; if(forCheck) destVerify.device=e.target.value; selectHwDevice(e.target.value); };
   }
 }
 function selectHwDevice(id){
   const next=HW_DEVICES[id]?id:"trezor";
   if(next!==hwSelectedDevice){ hwSelectedDevice=next; hwLastConnectedInfo=null; }
-  for(const r of document.querySelectorAll(".hw-pick input[type=radio]")) r.checked=r.value===hwSelectedDevice;
+  for(const r of document.querySelectorAll(".hw-pick:not(#verify-hw-device) input[type=radio]")) r.checked=r.value===hwSelectedDevice;
   hwSyncUi();
 }
-// The destination's address check (first-box-run 12). What it offers follows where the key
-// came from: a pasted key folds the check behind one line, a device import offers one button
-// for that device, a multisig keeps the picker beside its own verify flow.
-// `picker` is true once "use another device" was pressed for the destination in `key`.
-const destVerify={key:null, picker:false, wallet:null};
+// The destination's address check (D172). The card shows no address and asks for none until
+// "Verify on hardware wallet" is pressed. One object holds the check of the stored destination
+// `wallet`, and another destination gets a new one, so an answer that comes late (from the
+// server or from a device) finds that its check is no longer this one. `open`; `picker`, once
+// "use another device" was pressed; `device`, the one picked in the check (null: none, nothing
+// is picked for the user); `addrs`, null until they came, or `error`; `request`, the request
+// for them that is waited for (null: none, or the check was closed); `wrong`, the addresses
+// whose last answer from a device was a wrong one; and `checked`, the device that last showed
+// a matching address in this page session (null while any address is in `wrong`).
+function destVerifyNew(wallet){ return {wallet, open:false, picker:false, device:null, addrs:null, error:null, request:null, wrong:new Set(), checked:null}; }
+let destVerify=destVerifyNew(null);
 function destVerifyMode(w){
   if(!w) return null;
   if(w.script_type==="wsh") return "multi";
   return w.source==="trezor-usb"||w.source==="trezor-browser"||w.source==="hw-browser" ? "device" : "pasted";
 }
-// The device the check asks: the one the wallet row says it was imported from, until "use
-// another device". A row from before the vault recorded it names a device only through the
-// source `trezor-usb`; for any other the check asks the device picked on this page.
+// The device the stored wallet `w` was imported from, or null when its row does not say. A row
+// from before the vault recorded it names a device only through the source `trezor-usb`.
+function importedDevice(w){ return (w && HW_DEVICES[w.device || (w.source==="trezor-usb" ? "trezor" : "")]) || null; }
+// The device the check asks: the one the destination was imported from, until "use another
+// device"; otherwise the one picked in the check. Null: none yet.
 function destVerifyDevice(){
-  const w=destVerify.wallet, imported=w && (w.device || (w.source==="trezor-usb" ? "trezor" : null));
-  return imported && !destVerify.picker ? hwDevice(imported) : hwDevice();
+  return (!destVerify.picker && importedDevice(destVerify.wallet)) || HW_DEVICES[destVerify.device] || null;
 }
-// Draw the check for the stored destination `w` (null: none). The fold and the opened
-// picker are kept across redraws of the same destination and reset for a new one.
+// The check for the stored destination `w` (null: none). A redraw of the same wallet row leaves
+// it as it is; another row starts from nothing, and every import is a row of its own.
 function destVerifyRender(w){
-  destVerify.wallet=w||null;
-  const key=w?w.descriptor:null, fold=document.getElementById("new-verify-fold"), out=document.getElementById("new-verify-device-msg");
-  if(destVerify.key!==key){
-    destVerify.key=key; destVerify.picker=false;
-    if(fold) fold.open=false;
-    if(out) out.innerHTML="";
+  if((destVerify.wallet&&destVerify.wallet.id)===(w&&w.id)) destVerify.wallet=w;
+  else {
+    destVerify=destVerifyNew(w);
+    document.getElementById("new-verify-device-msg").innerHTML="";
+    // A device may still be asked about the old destination: that press keeps its own button.
+    const btn=document.getElementById("new-verify-device-btn"), fresh=btn.cloneNode();
+    fresh.classList.remove("busy"); fresh.removeAttribute("aria-busy");
+    btn.replaceWith(fresh);
+    destVerifyDrawAddrs();
   }
   hwSyncDestVerify();
+}
+function destVerifyToggle(){
+  destVerify.open=!destVerify.open;
+  if(!destVerify.open) destVerify.request=null; // an answer still on its way is for nobody
+  else if(!destVerify.addrs) destVerifyLoad();
+  hwSyncDestVerify();
+}
+// The addresses, derived by the server from the stored key: nothing is asked of the network.
+async function destVerifyLoad(){
+  const request=destVerify.request={};
+  destVerify.addrs=null; destVerify.error=null; destVerifyDrawAddrs();
+  let addrs=[], error="the server gave no address";
+  try{ addrs=(await api(`/wallets/new/addresses?start=0&count=${destVerifyMode(destVerify.wallet)==="multi"?3:1}`)).addresses||[]; }catch(e){ error=e.message; }
+  if(request!==destVerify.request) return;
+  if(addrs.length) destVerify.addrs=addrs; else destVerify.error=error;
+  destVerifyDrawAddrs(); hwSyncDestVerify();
+}
+function destVerifyRetry(){
+  document.getElementById("new-verify-toggle").focus(); // the pressed button goes with the error
+  destVerifyLoad();
+}
+// Drawn when the addresses change, and only then: a multisig's results stand in its rows.
+function destVerifyDrawAddrs(){
+  const el=document.getElementById("new-verify-addrs"), {addrs, error, open}=destVerify;
+  if(!addrs){
+    el.innerHTML=error ? `<span class="err">could not derive it: ${esc(error)}</span> <button type="button" class="linkbtn" onclick="destVerifyRetry()">Try again</button>` : open ? `<span class="c-faint">deriving…</span>` : "";
+  } else if(destVerifyMode(destVerify.wallet)==="multi"){
+    el.innerHTML=addrs.map((a,i)=>`<div class="wza-addr"><span class="pill">${i}</span><code>${esc(a)}</code><button type="button" class="wza-copy" data-copy="${esc(a)}" data-copy-kind="address" aria-label="Copy address ${i}">copy</button><button type="button" class="btn gh sm" data-ms-verify-btn="${i}" onclick="destVerifyCheck(${i},this)"></button><span class="ms-verify-${i}" style="font-size:12px"></span></div>`).join("")
+      +`<span class="wza-why"><b>Verify before migrating.</b> Address 0 must match the FIRST receive address your coordinator shows for this wallet, and the device screen (Ledger and BitBox02 register the wallet policy and display the address over WebHID; Trezor uses a cosigner plugged into the computer running longship${hwAvailable("trezor")?", not this browser's device picker,":""} to re-derive it from the full cosigner set). If either differs, do not proceed.</span>`;
+  } else {
+    el.innerHTML=`<div class="wz-addr-hero"><code id="new-first-addr" class="mono">${esc(addrs[0])}</code><button type="button" class="wza-copy" data-copy="${esc(addrs[0])}" data-copy-kind="address" aria-label="Copy the first receive address">copy</button></div>`;
+  }
 }
 function destVerifyUseAnother(){
   destVerify.picker=true;
   hwSyncDestVerify();
-  document.querySelector("#verify-hw-device input:checked")?.focus();
+  (document.querySelector("#verify-hw-device input:checked")||document.querySelector("#verify-hw-device input"))?.focus();
 }
+// Everything about the check but its addresses, put as `destVerify` says.
 function hwSyncDestVerify(){
-  const mode=destVerifyMode(destVerify.wallet), d=destVerifyDevice(), pickerOpen=mode!=="device"||destVerify.picker;
-  const btn=document.getElementById("new-verify-device-btn"), facts=document.getElementById("new-facts");
-  if(btn && !btn.classList.contains("busy")) btn.textContent=`Show the address on my ${d.label}`;
-  if(facts && mode==="device") facts.textContent=`First receive address. Check it on your ${d.label}'s own screen: a compromised computer cannot draw there.`;
-  if(facts && mode==="pasted") facts.textContent="First receive address. Compare it with the one your wallet shows for this seed.";
-  const fold=document.getElementById("new-verify-fold"), controls=document.getElementById("new-verify-controls");
-  if(!fold || !controls) return;
-  fold.classList.toggle("hidden", mode!=="pasted");
-  const home=mode==="pasted" ? document.getElementById("new-verify-fold-slot") : document.getElementById("new-addr-verify");
-  if(controls.parentNode!==home) home.appendChild(controls);
-  document.getElementById("verify-hw-device").classList.toggle("hidden", !pickerOpen);
-  document.getElementById("new-verify-other-btn").classList.toggle("hidden", pickerOpen);
+  const {wallet, open, addrs, checked}=destVerify, mode=destVerifyMode(wallet), d=destVerifyDevice(), $=id=>document.getElementById(id);
+  const pickerOpen=destVerify.picker || !importedDevice(wallet);
+  $("new-verify-toggle").setAttribute("aria-expanded",String(open));
+  $("new-verify-body").classList.toggle("hidden",!open);
+  const said=checked?`<span class="s ok"><i></i>checked on ${esc(checked)}</span>`:`<span class="s o"><i></i>not checked on a device</span>`;
+  if($("new-verify-status").innerHTML!==said) $("new-verify-status").innerHTML=said;
+  $("new-verify-help").textContent=mode==="device"
+    ? `First receive address. ${d?`Check it on your ${d.label}'s own screen`:"Pick your device and check it on the device's own screen"}: a compromised computer cannot draw there.`
+    : mode==="pasted" ? "First receive address. Compare it with the one your wallet shows for this seed." : "";
+  $("new-verify-help").classList.toggle("hidden",mode==="multi");
+  $("new-verify-explain").classList.toggle("hidden",mode!=="pasted");
+  // A multisig picks the device first: each address below it has its own button.
+  const controls=$("new-verify-controls"), list=$("new-verify-addrs"), [first,then]=mode==="multi"?[controls,list]:[list,controls];
+  if(first.nextElementSibling!==then) then.before(first);
+  $("verify-hw-device").classList.toggle("hidden",!pickerOpen);
+  $("new-verify-other-btn").classList.toggle("hidden",pickerOpen);
+  for(const r of document.querySelectorAll("#verify-hw-device input")) r.checked=r.value===destVerify.device;
+  for(const b of document.querySelectorAll("#new-verify-device-btn, [data-ms-verify-btn]")){
+    if(b.classList.contains("busy")) continue;
+    b.textContent=`Show the address on my ${d?d.label:"device"}`;
+    b.disabled=!d || !addrs;
+  }
+}
+// Address `index` of the destination on the device, compared with the one on the card.
+async function destVerifyCheck(index, btn){
+  const check=destVerify, w=check.wallet, d=destVerifyDevice(), expected=(check.addrs||[])[index];
+  if(!w || !d || !expected) return;
+  const out=btn.hasAttribute("data-ms-verify-btn") ? document.querySelector(".ms-verify-"+index) : document.getElementById("new-verify-device-msg");
+  const current=()=>check===destVerify, setOut=html=>{ if(current()) out.innerHTML=html; };
+  const matches=await (destVerifyMode(w)==="multi" ? verifyMultisigDestAddress : verifySingleDestAddress)({w, d, index, btn, expected, setOut, current});
+  // A wrong answer takes back what an earlier match said, and stands until that address matches.
+  if(matches!==null){
+    if(matches) check.wrong.delete(index); else check.wrong.add(index);
+    check.checked=matches && !check.wrong.size ? d.label : null;
+  }
+  hwSyncDestVerify();
 }
 function hwSyncUi(){
   const d=hwDevice();
   hwSyncDestVerify();
   const usbName=document.getElementById("usb-device-name");
   if(usbName) usbName.textContent=hwConnectedName(d.id, hwLastConnectedInfo);
-  const msLbl=hwMsVerifyBtnLabel(d.id);
-  for(const btn of document.querySelectorAll("[data-ms-verify-btn]")) btn.textContent=msLbl;
   hwRenderNotes();
   if(typeof renderExternalSignHelp==="function") renderExternalSignHelp((signData&&signData.rows)||[]);
   if(typeof wbSignSummary==="function") wbSignSummary();
@@ -9490,20 +10058,37 @@ function hwAvailable(deviceId){
   const d=hwDevice(deviceId);
   return !!(navigator && navigator[d.api]);
 }
+// Whether longship itself can reach the device over the USB of the computer it runs on. Never in
+// the Docker version: its container has no USB.
+function hwServerUsb(d){ return !!d.serverUsbFallback && !inDockerVersion(); }
 function hwAnyAvailable(){ return !!(navigator && (navigator.usb || navigator.hid || navigator.serial)); }
 function hwTransportUnavailableMsg(deviceId){
   const d=hwDevice(deviceId);
   return `${d.apiLabel} is not available in this browser for ${d.label}: open this page in Chrome, Chromium, Brave or Edge over HTTPS or localhost, or use External PSBT paste.`;
 }
 async function hwClient(){
+  const asked=viewGeneration;
   if(!hwMod){
     const m=await import("/hw/bhwi_wasm.js");
     await m.default();
     try{ m.initialize_logging("warn"); }catch(_){}
     hwMod=m;
   }
-  return new hwMod.Client();
+  const c=hwForVault(new hwMod.Client(), asked); hwOpenClients.add(c); return c;
 }
+// A device session belongs to the vault it was opened under: whatever a call on it waits
+// for (the user at the device, for minutes) is waited for through `forVault`. A device that
+// answers after its vault closed is not heard, so its key or signature is neither drawn nor
+// sent to the vault opened next (review 2 and note 9).
+function hwForVault(client, asked){
+  return new Proxy(client,{get(c,name){
+    const v=c[name];
+    if(typeof v!=="function") return v;
+    return (...args)=>{ const r=v.apply(c,args); return r && typeof r.then==="function" ? forVault(r, asked) : r; };
+  }});
+}
+// Every device session not yet freed: a closed vault's sessions are freed with it (D151).
+const hwOpenClients=new Set();
 function hwNet(){
   return activeNetwork()||"regtest";
 }
@@ -9583,7 +10168,7 @@ async function hwConnect(c, status){
 const hwIsThp=c=>{ try{ return c.trezor_protocol()==="thp"; }catch(_){ return false; } };
 function hwFree(c){
   if(!c || c.__freed) return;
-  c.__freed=true;
+  c.__freed=true; hwOpenClients.delete(c);
   try{ if(typeof c.free==="function") c.free(); }catch(_){}
 }
 // Connect + unlock; `status(text)` narrates the device steps into the card's message line.
@@ -9689,28 +10274,15 @@ async function hwOpenDevice(deviceId, status, opts={}){
   if(info) hwStepTail(status,"connect",hwConnectedName(d.id, info));
   return c;
 }
-async function verifyDestAddressOnDevice(btn){
-  const out=document.getElementById("new-verify-device-msg");
-  const d=destVerifyDevice();
-  const setOut=html=>{ if(out) out.innerHTML=html; };
+// The same for a single-sig destination `w` (see verifyMultisigDestAddress).
+async function verifySingleDestAddress({w, d, index, btn, expected, setOut, current}){
   const status=t=>setOut(esc(t));
-  const w=(walletsRows.new||[])[0];
-  if(!w){
-    setOut(`<span class="err">No destination wallet stored yet.</span>`);
-    return;
-  }
-  if(w.script_type==="wsh") return verifyMultisigDestAddress(0, btn, out, "");
   if(!hwAvailable(d.id)){
     setOut(`<span class="err">${esc(hwTransportUnavailableMsg(d.id))}</span>`);
-    return;
+    return null;
   }
   try{
-    let expected=document.getElementById("new-first-addr")?.textContent?.trim()||"";
-    if(!expected || expected==="deriving…" || expected==="not derived"){
-      const r=await api("/wallets/new/addresses?start=0&count=1");
-      expected=(r.addresses||[])[0]||"";
-    }
-    const path=`${hwPath(w.script_type, w.account||0)}/0/0`;
+    const path=`${hwPath(w.script_type, w.account||0)}/0/${+index}`;
     const fmt=HW_ADDR_FORMAT[w.script_type]||"native-segwit";
     const shown=await busy(btn, (async()=>{
       const c=await hwOpenDevice(d.id, status);
@@ -9719,10 +10291,11 @@ async function verifyDestAddressOnDevice(btn){
         return await c.display_address_by_path(path, true, fmt);
       }finally{ hwFree(c); }
     })());
-    hwRenderAddrComparison(shown, expected, d, path, setOut);
+    return current() ? hwRenderAddrComparison(shown, expected, d, path, setOut) : null;
   }catch(e){
     setOut(`<span class="err">${esc(d.label)} verification failed: ${esc(hwErr(e, d.id))}</span>`);
-  }finally{ hwSyncDestVerify(); }
+    return null;
+  }
 }
 async function hwTrezor(status, opts={}){
   if(!hwAvailable("trezor")) throw new Error(hwTransportUnavailableMsg("trezor"));
@@ -9747,7 +10320,7 @@ async function hwTrezor(status, opts={}){
       } else status("continuing with the standard wallet — passphrase protection stays OFF");
     } else {
       status("connected — passphrase protection is OFF on this device: standard wallet, no passphrase prompt (change it from a card's \"passphrase protection\" link).");
-      await new Promise(r=>setTimeout(r,1500));
+      await vaultWait(1500);
     }
   }
   // The model is known only now; and a device with passphrase protection ON that takes the
@@ -9807,6 +10380,8 @@ async function hwPassphraseSetting(btn, msgId){
         status("turning passphrase protection "+(on?"OFF":"ON")+" — confirm on the device…");
         await hwSetPassphraseProtection(c, !on, status);
       })());
+    } else if(!hwServerUsb(hwDevice("trezor"))){
+      throw new Error(hwTransportUnavailableMsg("trezor"));
     } else {
       status("reading the device plugged into the computer running longship…");
       const r=await busy(btn, api("/tools/trezor/passphrase-protection"));
@@ -9826,7 +10401,7 @@ function hwPreload(){ if(hwAnyAvailable() && !hwMod) setTimeout(()=>{ hwClient()
 function hwRenderNotes(){
   const d=hwDevice(), ok=hwAvailable(d.id);
   const signNote=`${d.label} connects over ${d.apiLabel} in this browser (a device picker opens).`+(d.browserPassphrase?" Hidden wallet (passphrase)? The device asks on its own screen — use the same passphrase for the import and later for signing.":"");
-  const missing = d.serverUsbFallback
+  const missing = hwServerUsb(d)
       ? `${d.apiLabel} is not available in this browser for ${d.label}. Buttons fall back to a ${d.label} plugged into the computer running longship; for a device on THIS computer, open this page in Chrome, Chromium, Brave or Edge over HTTPS or localhost, or paste a public key / use External PSBT paste.`
       : `${d.apiLabel} is not available in this browser for ${d.label}. Open this page in Chrome, Chromium, Brave or Edge over HTTPS or localhost, or paste a public key / use External PSBT paste.`;
   // Before an import: a numbered list of what the device will ask (first-box-run 07). The sign
@@ -9853,9 +10428,10 @@ function hwInitUi(){
   chooseSigningMethod(signingMethod);
 }
 async function importHwWallet(role, btn){
-  const d=hwDevice();
-  if(hwAvailable(d.id)) return importHwBrowser(role, btn);
-  if(!d.serverUsbFallback){ msg(role+"-msg", hwTransportUnavailableMsg(d.id)); return; }
+  const d=hwDevice(), inBrowser=hwAvailable(d.id);
+  if(!inBrowser && !hwServerUsb(d)){ msg(role+"-msg", hwTransportUnavailableMsg(d.id)); return; }
+  if(!await taprootConfirmed(role, document.getElementById(role+"-st").value)) return;
+  if(inBrowser) return importHwBrowser(role, btn);
   // The device is plugged into the computer running longship: the page sees one request, so
   // the list has one device step, then the save.
   const steps=importSteps(role+"-msg");
@@ -9884,10 +10460,11 @@ async function importHwBrowser(role, btn){
   const d=hwDevice();
   const steps=importSteps(role+"-msg");
   steps.enter("connect");
-  let discovery=null, r, st;
+  // The address type the user was asked about (Taproot), read before anything is waited for.
+  const st=document.getElementById(role+"-st").value;
+  let discovery=null, r;
   try{
     const vaultGeneration=(await vaultStatus()).generation ?? null;
-    st=document.getElementById(role+"-st").value;
     const label=document.getElementById(role+"-label").value.trim();
     const account=acctOf(role);
     const types = st==="all" ? HW_ALL_TYPES : [st];
@@ -10000,6 +10577,7 @@ async function applyHwImport(role, st, r, steps, discovery, deviceId){
 // the source, its synced coins. Called on resume and after every import.
 let srcCoins=null, walletsRows={old:[], new:[]};
 async function loadWallets(){
+  const firstLoad=!walletsState;
   if(!walletsState){
     for(const id of ["old-status-pill","new-status-pill"]){
       const p=document.getElementById(id);
@@ -10025,14 +10603,23 @@ async function loadWallets(){
   if(oldRows.length){ try{ srcCoins=await api("/wallets/old/utxos"); }catch(_){ srcCoins=null; } }
   renderSourceStep(oldRows, srcCoins);
   renderDestinationStep(newRows);
+  renderLedgerTaprootNotes();
+  renderKeyControls(); // what the switch on the Pace card says depends on the destination
   updateWizardNavigation();
+  // A scan that is running as the vault's page loads (it was reloaded, or another tab
+  // started it) is shown on the Source card and waited for (paste-key-account 04).
+  if(firstLoad && oldRows.length && !scanRun && !srcScanning){
+    api("/wallets/old/sync/progress").then(p=>{ if(p && p.running && !scanRun && !srcScanning) showSourceScan(importSteps("old-msg"), {watch:true}); }).catch(()=>{});
+  }
 }
 // ---------- Coins (step 4): one selection model shared by the chart and the list ----------
 // wiz.coinSelection: "all" = every available (unplanned) coin, wiz.selectedUtxos ignored;
 // "custom" = exactly wiz.selectedUtxos (an empty custom set plans nothing — the Pace step
 // refuses it, never silently meaning "all"). Step 5 reads both through coinSelectionBody().
+// Coins on one address move together (ADR 0001): every change of the selection goes through
+// withAddressMates(), so no address is ever half selected.
 let utxoCache = [];
-let utxoError=null, coinFilter="all", coinsExpanded=false, coinsLastScan=null, coinChartBound=false;
+let utxoError=null, coinFilter="all", coinsExpanded=false, coinsLastScan=null;
 const COINS_TOP=10, COINS_CHART_MAX=60;
 async function loadUtxos(){
   const was = new Set(utxoCache.filter(x=>!x.planned).map(x=>x.outpoint));
@@ -10040,7 +10627,8 @@ async function loadUtxos(){
   catch(e){ utxoError=e.message; utxoCache=[]; }
   // Prune selected set to outpoints that still exist & are unclaimed.
   const live = new Set(utxoCache.filter(x=>!x.planned).map(x=>x.outpoint));
-  wiz.selectedUtxos = new Set([...wiz.selectedUtxos].filter(o=>live.has(o)));
+  // A coin that arrived on a selected address joins the others there.
+  wiz.selectedUtxos = new Set(withAddressMates([...wiz.selectedUtxos].filter(o=>live.has(o))));
   // "Selected by size, …" holds while the selection is what the filter found. A coin that
   // became available since was never offered to it, so the summary returns to its plain words.
   if([...live].some(o=>!was.has(o))) wiz.selectedBy=null;
@@ -10050,10 +10638,35 @@ async function loadUtxos(){
   try{ const r=await api("/events?kind=wallet.synced&limit=1"); const e=(r.events||[])[0]; coinsLastScan=e&&e.created_at?e.created_at:null; }catch(_){ coinsLastScan=null; }
   renderCoinsSummary();
 }
-const COIN_FILTERS=[["all","All",()=>true],["avail","Available",c=>!c.planned],["planned","Planned",c=>!!c.planned],["flag","Reused address",c=>coinReused(c)]];
+const COIN_FILTERS=[["all","All",()=>true],["avail","Available",c=>!c.planned],["planned","Planned",c=>!!c.planned],["flag","Reused address",c=>coinReused(c)],["key","Key visible",c=>coinExposure(c)===KEY_VISIBLE]];
+// Key exposure (GLOSSARY.md): what a scan found out about a coin's public key. A fact beside
+// the reused-address flag, never an alarm: no warning colour, no banner.
+const KEY_EXPOSURES=[
+  {is:c=>c.key_visible===true, label:"Key visible", why:"This address has been spent from before, or it is Taproot, so its public key is on the chain."},
+  {is:c=>c.key_visible===false, label:"Key hidden", why:"No spend from this address was found. The check does not see forks such as Bitcoin Cash, or an xpub you shared."},
+  {is:()=>true, label:"Key exposure not known", why:"The exposure check did not finish for this coin. Scan again to check."},
+];
+const KEY_VISIBLE=KEY_EXPOSURES[0], KEY_HIDDEN=KEY_EXPOSURES[1], KEY_NOT_KNOWN=KEY_EXPOSURES[2];
+function coinExposure(c){ return KEY_EXPOSURES.find(k=>k.is(c)); }
+// The source card's one line about it (HTML); empty without coins.
+function exposureLine(coins){
+  if(!coins.length) return "";
+  const all=`${coins.length} coin${coins.length===1?"":"s"}`, seen=coins.filter(c=>coinExposure(c)===KEY_VISIBLE), unknown=coins.filter(c=>coinExposure(c)===KEY_NOT_KNOWN).length;
+  if(!seen.length) return !unknown ? "No visible keys found." : `Key exposure not known${unknown<coins.length?` for ${unknown} of ${all}`:""}. Scan again to check.`;
+  const sats=seen.reduce((a,c)=>a+c.amount_sats,0);
+  return `Key visible: ${seen.length} of ${all}, ${cAmt(sats,`${satsToBtc(sats)} BTC`)}.`+(unknown?` Not known: ${unknown} coin${unknown===1?"":"s"}. Scan again to check.`:"");
+}
 function coinReused(c){ return c.coins_on_address>1 || (c.address_history_count!=null && c.address_history_count>1); }
 function coinOrder(){ return [...utxoCache].sort((a,b)=>b.amount_sats-a.amount_sats); }
 function coinSelectedSet(){ return wiz.coinSelection==="all" ? new Set(utxoCache.filter(x=>!x.planned).map(x=>x.outpoint)) : wiz.selectedUtxos; }
+// The available coins on the addresses of these coins, themselves included: what a tick, a filter
+// button or a scan selects together. A coin in a plan already is not one of them.
+function withAddressMates(ops){
+  const on=new Set(ops), addresses=new Set(utxoCache.filter(c=>on.has(c.outpoint)&&c.address).map(c=>c.address));
+  return utxoCache.filter(c=>!c.planned && (on.has(c.outpoint) || addresses.has(c.address))).map(c=>c.outpoint);
+}
+// Why several coins changed on one tick (key-exposure 06).
+function togetherLine(n){ return `These ${n} coins share an address, so they move together.`; }
 // A typed BTC amount in whole sats, read from its digits (no float multiply): "" is no bound,
 // null is not an amount. A comma counts as the decimal point.
 function btcFieldSats(v){
@@ -10085,22 +10698,54 @@ function coinListNarrowed(){ return coinSizeFilter().on || coinOtherFilters(); }
 function coinOtherFilters(){ return coinFilter!=="all" || ["uf-conf","uf-type","uf-addr"].some(id=>{ const v=document.getElementById(id).value.trim(); return v!=="" && v!=="0"; }); }
 // What a filter action works on: the available coins the list shows, also those past the top ten.
 function coinMatches(){ return utxoFiltered().filter(x=>!x.planned); }
+// The coins a filter action selects: the matches, and the other coins on their addresses.
+function coinPicks(){ return withAddressMates(coinMatches().map(x=>x.outpoint)); }
 // How a filter action's selection was made, for the summary: the size range as typed.
 function coinFilterWords(){
   const z=coinSizeFilter(), other=coinOtherFilters();
   if(!z.on) return "Selected by the list filters.";
   const range=z.fromText&&z.toText ? `${z.fromText} to ${z.toText}` : z.fromText ? `from ${z.fromText}` : `up to ${z.toText}`;
-  return `Selected by size, ${range} BTC${other?", and the other list filters":""}.`;
+  return `Selected by size, ${range} BTC${other?", and the other list filters":""}${coinPicks().length>coinMatches().length?", with the other coins on their addresses":""}.`;
 }
-// The filter actions: the selection becomes, gains or loses exactly the matching available coins.
+// The filter actions: the selection becomes, gains or loses the matching available coins and
+// the others on their addresses.
 function selectMatching(how){
   if(wizLockedAt()) return;
-  const ops=coinMatches().map(x=>x.outpoint); if(!ops.length) return;
+  const ops=coinPicks(); if(!ops.length) return;
   const next=how==="only" ? new Set() : new Set(coinSelectedSet());
   for(const op of ops){ if(how==="remove") next.delete(op); else next.add(op); }
-  wiz.selectedUtxos=next; wiz.coinSelection="custom"; wiz.selectedBy=how==="only" ? coinFilterWords() : null;
+  wiz.selectedUtxos=next; wiz.coinSelection="custom"; wiz.selectedBy=how==="only" ? coinFilterWords() : null; wiz.selectedTogether=0;
   renderUtxoTable(); schedulePlanPreview();
 }
+// "Select only key-visible coins" (key-exposure 03): the available Key visible coins of the
+// ticked source accounts, whatever the list shows.
+function keyVisibleToSelect(){ return utxoCache.filter(c=>!c.planned && !wiz.scopeOff.has(c.wallet_id) && coinExposure(c)===KEY_VISIBLE); }
+function selectKeyVisible(){
+  if(wizLockedAt()) return;
+  const coins=keyVisibleToSelect(); if(!coins.length) return;
+  wiz.selectedUtxos=new Set(withAddressMates(coins.map(c=>c.outpoint))); wiz.coinSelection="custom"; wiz.selectedBy="Only key-visible coins are selected."; wiz.selectedTogether=0;
+  renderUtxoTable(); schedulePlanPreview();
+}
+// The two controls that exist only for such coins: the button above, there while a press would
+// select something, and the switch "Send key-visible coins first" on the Pace card.
+const KEY_FIRST_GAIN=document.getElementById("key-first-gain").textContent; // as the page is served
+function renderKeyControls(){
+  document.getElementById("coin-key-pick").classList.toggle("hidden", !!wizLockedAt() || !keyVisibleToSelect().length);
+  document.getElementById("key-first-box").classList.toggle("hidden", !keyFirstOffered());
+  // Taproot shows the key on arrival: with such a destination the coins do not get off visible keys.
+  document.getElementById("key-first-gain").textContent=walletsRows.new.some(w=>w.script_type==="tr")
+    ? "Moves them from their old addresses sooner; the new coins are on Taproot, so their keys are visible too."
+    : KEY_FIRST_GAIN;
+}
+// Whether the switch has anything to order: a Key visible or Not known coin in the selection
+// or, once a plan is saved, in one of its sends. A plan from before the switch recorded none.
+function keyFirstOffered(){
+  if(wizLockedAt()){ const d=currentPlanDetail(); return !!d && (!!d.key_visible_first || (d.txs||[]).some(t=>t.key_exposure==="visible" || t.key_exposure==="not_known")); }
+  const sel=coinSelectedSet();
+  return utxoCache.some(c=>!c.planned && sel.has(c.outpoint) && !wiz.scopeOff.has(c.wallet_id) && coinExposure(c)!==KEY_HIDDEN);
+}
+// What a request says: a switch that is not shown is off, however it stood.
+function keyFirstOn(){ return keyFirstOffered() && document.getElementById("key-first").checked; }
 // "Move everything": the size fields go out of view with this mode, so they are emptied first.
 function moveEverything(){ if(wizLockedAt()) return; document.getElementById("cf-from").value=""; document.getElementById("cf-to").value=""; selAll(true); }
 // "Clear filter": both size fields empty, the selection as it was.
@@ -10114,15 +10759,17 @@ function renderCoinMatch(){
   from.setAttribute("aria-invalid",String(z.badFrom)); to.setAttribute("aria-invalid",String(z.badTo)); from.disabled=to.disabled=document.getElementById("cf-clear").disabled=locked;
   document.getElementById("coin-match").classList.toggle("hidden",!utxoCache.length || !narrowed);
   const sats=m.reduce((a,x)=>a+x.amount_sats,0), on=m.filter(x=>sel.has(x.outpoint)).length, one=m.length===1;
+  const picks=coinPicks().length, more=picks-m.length; // `more`: not listed, but on a listed coin's address
   document.getElementById("coin-match-say").innerHTML = !m.length ? "No coins match."
-    : `<b>${m.length} ${one?"coin matches":"coins match"}</b> · ${cBtc(sats)} · ${one?(on?"selected now":"not selected now"):`${on} of them selected now`}`;
+    : `<b>${m.length} ${one?"coin matches":"coins match"}</b> · ${cBtc(sats)} · ${one?(on?"selected now":"not selected now"):`${on} of them selected now`}`
+      +(more ? ` · ${more} more coin${more===1?"":"s"} on ${one?"its address":"their addresses"} move${more===1?"s":""} with ${one?"it":"them"}` : "");
   const only=document.getElementById("coin-match-only");
-  only.textContent=!m.length ? "Select only these" : one ? "Select only this coin" : `Select only these ${m.length}`;
+  only.textContent=!m.length ? "Select only these" : picks===1 ? "Select only this coin" : `Select only these ${picks}`;
   for(const id of ["coin-match-only","coin-match-add","coin-match-remove"]) document.getElementById(id).disabled=locked || !m.length;
   const note=document.getElementById("coin-filter-note");
   note.classList.toggle("hidden", !utxoCache.length || (!narrowed && wiz.coinSelection==="all"));
   note.textContent="The filter changes what is listed. Your selection changes only when you press a button or tick a box."
-    +(narrowed && m.length ? ` The box in the header ticks the ${m.length} ${one?"coin":"coins"} shown, not all ${utxoCache.filter(x=>!x.planned).length}.` : "");
+    +(narrowed && m.length ? ` The box in the header ticks the ${m.length} ${one?"coin":"coins"} shown${more?` and the ${more} more on ${one?"its address":"their addresses"}`:""}, not all ${utxoCache.filter(x=>!x.planned).length}.` : "");
   // The box in the header: with a filter on it stands for the coins shown, otherwise for every available coin.
   const pa=document.getElementById("pick-all"), avail=utxoCache.filter(x=>!x.planned), of=narrowed?m:avail, ticked=narrowed?on:sel.size;
   if(pa){
@@ -10139,14 +10786,18 @@ function coinSelectionBody(){
 function renderUtxoTable(){ renderCoinsSummary(); renderCoinPreviewBars(); renderCoinList(); updateCoinChartSelection(); }
 function pickUtxo(op,on){
   if(wizLockedAt()) return;
+  const ops=withAddressMates([op]);
   if(wiz.coinSelection==="all") wiz.selectedUtxos=new Set(utxoCache.filter(x=>!x.planned).map(x=>x.outpoint));
-  wiz.coinSelection="custom"; wiz.selectedBy=null;
-  if(on) wiz.selectedUtxos.add(op); else wiz.selectedUtxos.delete(op);
+  wiz.coinSelection="custom"; wiz.selectedBy=null; wiz.selectedTogether=ops.length>1?ops.length:0;
+  for(const o of ops){ if(on) wiz.selectedUtxos.add(o); else wiz.selectedUtxos.delete(o); }
   renderUtxoTable(); schedulePlanPreview();
+  // The card says why under its headline; far down the list or the chart that is out of view.
+  const said=document.getElementById("utxo-sel-bar").getBoundingClientRect();
+  if(wiz.selectedTogether && (said.bottom<=0 || said.top>=innerHeight)) toast(togetherLine(ops.length));
 }
 function selAll(on){
   if(wizLockedAt()) return;
-  wiz.coinSelection=on?"all":"custom"; wiz.selectedUtxos=new Set(); wiz.selectedBy=null;
+  wiz.coinSelection=on?"all":"custom"; wiz.selectedUtxos=new Set(); wiz.selectedBy=null; wiz.selectedTogether=0;
   renderUtxoTable(); schedulePlanPreview();
 }
 async function genPlan(btn){
@@ -10154,6 +10805,7 @@ async function genPlan(btn){
     const dial=+document.getElementById("dial").value;
     const body={dial, fee_budget_sats:null, whole_coins: wholeCoinsChecked()};
     const minOut=minOutputSats(); if(minOut!==null) body.min_output_sats=minOut;
+    if(keyFirstOn()) body.key_visible_first=true;
     const selected=coinSelectionBody(); if(selected) body.selected_outpoints=selected;
     const range=feeRangeFromInputs(); if(range) body.fee_range_sat_per_vb=range;
     const scope=scopeWalletIds();
@@ -10168,7 +10820,7 @@ async function afterPlanGenerated(p){
   showPlanSummary(p);
   // Nothing stays under the Create button but a failure (first-box-run 16).
   const under=document.getElementById("plan-gen-msg"); under.textContent=""; under.className=""; under.setAttribute("role","status");
-  planNotes={planId:p.plan_id??null, notes:planNotesFrom(p)};
+  planNotes={planId:p.plan_id??null, from:p};
   // D65 / D68: coins left behind are never silent; the toasts say it at once, the notes keep it.
   const {une,unc}=planSkipped(p);
   if(une.count) toast(`⚠ ${une.count} coin${une.count===1?"":"s"} (${(+une.sats).toLocaleString()} sats) skipped as uneconomical at this fee rate — not moved`,"warn",9000);
@@ -10187,7 +10839,7 @@ async function afterPlanGenerated(p){
 // message under the Create button. The vault keeps the facts with the plan, so GET /plan
 // gives the same notes on every visit (none for a plan made before it kept them). So a note
 // speaks of when the plan was made: its words stay true however long ago that was.
-let planNotes={planId:null, notes:[]};
+let planNotes={planId:null, from:null};
 function planSkipped(p){
   const sk=p.skipped_coins||{count:(p.skipped_dust||[]).length,sats:0};
   return {une:sk.uneconomical||{count:sk.count,sats:sk.sats,outpoints:p.skipped_dust||[]}, unc:sk.unconfirmed||{count:0,sats:0,outpoints:[]}}; // D65, D68
@@ -10196,12 +10848,18 @@ function planNotesFrom(p){
   const notes=[], warn=(lead,body,coins)=>notes.push({level:"warn",lead,body,coins:coins||[]});
   const {une,unc}=planSkipped(p), rate=esc(String(+p.fee_sat_per_vb)), sats=x=>(+x.sats).toLocaleString();
   const stale=(p.stale_addresses_skipped||[]).length;
+  // Of the coins left behind, those on an address the plan spends from (ADR 0001).
+  const sharing=g=>{ const k=(g.on_planned_address||[]).length; return !k?"":` ${+g.count===1?"It shares":k===+g.count?"They share":`${k} of them ${k===1?"shares":"share"}`} an address with coins this plan moves.`; };
   if(stale) warn(stale===1?"1 destination address was skipped.":`${stale} destination addresses were skipped.`,
     `${stale===1?"It":"They"} already had history on the chain, so the plan started at the next unused address. Is the destination wallet in use somewhere else?`);
   if(une.count) warn(`${+une.count} coin${une.count===1?" was":"s were"} left out as uneconomical.`,
-    `At ${rate} sat/vB ${une.count===1?"it":"each"} would lose too much to fees, so ${sats(une)} sats were left on the source wallet.`, une.outpoints);
+    `At ${rate} sat/vB ${une.count===1?"it":"each"} would lose too much to fees, so ${cAmt(+une.sats,`${sats(une)} sats`)} were left on the source wallet.${sharing(une)}`, une.outpoints);
   if(unc.count) warn(`${+unc.count} unconfirmed coin${unc.count===1?" was":"s were"} set aside.`,
-    `${sats(unc)} sats. A coin is planned only once a block includes it. After that, sync the source wallet and ${unc.count===1?"it":"they"} can go into a later plan.`, unc.outpoints);
+    `${cAmt(+unc.sats,`${sats(unc)} sats`)}. A coin is planned only once a block includes it. After that, sync the source wallet and ${unc.count===1?"it":"they"} can go into a later plan.${sharing(unc)}`, unc.outpoints);
+  const rest=p.skipped_coins&&p.skipped_coins.not_selected;
+  if(rest&&rest.count) notes.push({level:"info", coins:rest.outpoints||[],
+    lead:`${+rest.count} coin${rest.count===1?"":"s"} on an address this plan spends from ${rest.count===1?"was":"were"} not in the plan.`,
+    body:`${cAmt(+rest.sats,`${sats(rest)} sats`)} stayed on the source wallet. Coins on one address usually move together: spending from an address shows its public key.`});
   if(p.fee_warning) warn("The fees in this plan are above the guard.", esc(p.fee_warning)+".");
   if(p.fee_source==="fallback") warn("No fee estimate: planned at the 5 sat/vB default.",
     `${esc(p.fee_note||"The fee estimate was unavailable")}. On mainnet a fee this far off can leave a send stuck in its send window. Until Start, Edit plan… can set a fee range.`);
@@ -10217,7 +10875,7 @@ function planNotesFrom(p){
 function renderPlanNotes(){
   const card=document.getElementById("plan-notes"), p=wiz.status&&wiz.status.plan;
   const mine=planIsCurrent(p) && (p.id==null || planNotes.planId==null || p.id===planNotes.planId);
-  const html=mine?planNotes.notes.map(n=>`<div class="note ${n.level==="warn"?"wn ":""}plan-note" data-level="${n.level}"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-${n.level==="warn"?"alert":"info"}"/></svg><span><b>${n.lead}</b> ${n.body}${
+  const html=mine&&planNotes.from?planNotesFrom(planNotes.from).map(n=>`<div class="note ${n.level==="warn"?"wn ":""}plan-note" data-level="${n.level}"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-${n.level==="warn"?"alert":"info"}"/></svg><span><b>${n.lead}</b> ${n.body}${
     n.coins.length?`<details class="advanced"><summary>Show the ${n.coins.length===1?"coin":`${n.coins.length} coins`}</summary>${n.coins.map(op=>`<div class="tx-io-item">${entityRef(op,"outpoint",true)}</div>`).join("")}</details>`:""}</span></div>`).join(""):"";
   const list=document.getElementById("plan-notes-list");
   if(list.innerHTML!==html) list.innerHTML=html;
@@ -10229,7 +10887,7 @@ function showPlanSummary(p){
   document.getElementById("p-history").textContent="";
   document.getElementById("p-score").textContent=isNum(p.privacy_score)?(+p.privacy_score).toFixed(2):"—";
   document.getElementById("p-txs").textContent=p.tx_count;
-  document.getElementById("p-fee").textContent=satsOr(p.total_fee_sats)+partialNote(p);
+  document.getElementById("p-fee").innerHTML=(isNum(p.total_fee_sats)?cSats(+p.total_fee_sats):"unknown")+esc(partialNote(p));
   document.getElementById("p-notes").textContent=p.privacy_notes;
 }
 // The plan id the Review step last rendered successfully: Continue acts only on a plan the
@@ -10240,13 +10898,18 @@ function clearReviewNumbers(){
   for(const id of ["p-amount","p-score","p-txs","p-fee","p-dur","p-outs"]) document.getElementById(id).textContent="—";
   for(const id of ["p-dates","p-pace","p-timeline","p-fee-table","p-flows","p-notes","p-checks"]) document.getElementById(id).replaceChildren();
   document.getElementById("p-pace").className="card hidden";
-  planNotes={planId:null, notes:[]}; reviewChartModel=null;
+  planNotes={planId:null, from:null}; reviewChartModel=null; renderPlanApart({});
   document.getElementById("p-amount-l").textContent="in the plan"; document.getElementById("p-fee-l").textContent=""; document.getElementById("p-outs-l").textContent="outputs";
   document.getElementById("p-score-sub").textContent="heuristic score · not a measure of anonymity";
 }
 // D104 + first-box-run 18: Saved review as rows — the summary's four figures, Schedule beside
 // Usual range (.gz visual gauge + Plan-gated Redraw), the notes, Privacy estimate and limits,
 // Transactions.
+// The Review's two amounts. Their dollar values are printed under them (renderPlanStats).
+function renderPlanAmounts(d){
+  document.getElementById("p-amount").innerHTML=isNum(d.total_input_sats)?cBtc(+d.total_input_sats,{usd:"near"}):"unknown";
+  document.getElementById("p-fee").innerHTML=isNum(d.total_fee_sats)?cAmt(+d.total_fee_sats,`<span class="num">${(+d.total_fee_sats).toLocaleString()}</span> <span class="unit">sats</span>`,{usd:"near"}):"unknown";
+}
 async function loadPlanSummary(){
   const request=++reviewRequest, context=viewContext(), status=document.getElementById("review-status");
   reviewReady=false; renderPlanCurrency(); status.textContent="Refreshing the saved plan…"; status.className="c-hint";
@@ -10267,16 +10930,15 @@ async function loadPlanSummary(){
     // D125: Start → the last window's close, the measure the dial screen and the range use
     // (duration_secs starts at the first window and leaves out the wait before it).
     document.getElementById("p-dur").textContent=fmtDur(planFromStart(d));
-    document.getElementById("p-amount").innerHTML=isNum(d.total_input_sats)?cBtc(+d.total_input_sats):"unknown";
-    document.getElementById("p-fee").innerHTML=isNum(d.total_fee_sats)?`<span class="num">${(+d.total_fee_sats).toLocaleString()}</span> <span class="unit">sats</span>`:"unknown";
+    renderPlanAmounts(d);
     document.getElementById("p-score").textContent=isNum(p.privacy_score)?(+p.privacy_score).toFixed(2):"—";
     document.getElementById("p-score-sub").textContent=(isNum(p.privacy_score)?"/ 1.0 ":"")+"heuristic score · not a measure of anonymity";
     document.getElementById("p-notes").textContent=p.privacy_notes||"";
-    planNotes={planId:p.plan_id??null, notes:planNotesFrom(p)};
+    planNotes={planId:p.plan_id??null, from:p};
     const schedKind=document.getElementById("p-sched-kind");
     if(schedKind) schedKind.textContent=d.started_at?"send windows, local times":"send windows, counted from Start";
     document.getElementById("p-sched-sub").textContent=d.started_at?"started":"not started";
-    renderPlanStats(d, setup.plan); renderPaceCompare(d); renderTimelineInto("p-timeline",d); wbPlanChecks(d); renderFeeTable(d); renderFlowRows(d);
+    renderPlanStats(d, setup.plan); renderPaceCompare(d); renderTimelineInto("p-timeline",d); renderPlanApart(d); wbPlanChecks(d); renderFeeTable(d); renderFlowRows(d);
     reviewReady=true; reviewedPlanId=d.plan_id??setup.plan.id??null;
     wizApplyLocks({fromSummary:true});
     status.textContent="Saved plan refreshed · "+new Date().toLocaleTimeString();
@@ -10293,22 +10955,22 @@ async function loadPlanSummary(){
   }
 }
 // The facts under the headline and the top state banner metadata, from the ACTUAL plan
-// (D55/#1): outputs per coin, fee share (flagged above the guard, D65), the schedule's
+// (D55/#1): outputs per transaction, fee share (flagged above the guard, D65), the schedule's
 // offsets from Start, and the saved summary line (when, pace, shape, fee bands).
 function renderPlanStats(d, planRow){
   const txs=d.txs||[], n=txs.length;
   const inSum=+d.total_input_sats||0, fee=+d.total_fee_sats||0;
-  const oneCoin=n>0 && txs.every(t=>(t.inputs||[]).length===1);
+  const several=txs.some(severalCoins);
+  const coins=txs.reduce((a,t)=>a+Math.max(1,(t.inputs||[]).length),0);
   // Under each figure: what it is made of. Dollars only when a price is set (D110).
-  const under=parts=>parts.filter(Boolean).join(" · ");
-  document.getElementById("p-amount-l").innerHTML=under([isNum(d.total_input_sats)?esc(usdText(+d.total_input_sats)):"", n?`in ${n} coin${n===1?"":"s"}${oneCoin?", one coin per transaction":""}`:"in the plan", d.amounts_complete===false?"partial":""]);
+  document.getElementById("p-amount-l").innerHTML=usdLine([], d.total_input_sats, [n?`in ${coins} coin${coins===1?"":"s"}`:"in the plan", d.amounts_complete===false?"partial":""]);
   const pct=inSum&&d.amounts_complete!==false ? (100*fee/inSum).toFixed(2) : null;
   const limit=+d.fee_limit_pct||0;
   const overGuard=limit && inSum && d.amounts_complete!==false && fee*100 > inSum*limit;
-  document.getElementById("p-fee-l").innerHTML=under([pct!==null?`${esc(pct)}% of the amount`:"", isNum(d.total_fee_sats)?esc(usdText(+d.total_fee_sats)):"", overGuard?`<span class="wb-warn">above the ${esc(String(limit))}% guard — committed only because a manual fee range was set</span>`:"", esc(partialNote(d)).trim()]);
+  document.getElementById("p-fee-l").innerHTML=usdLine([pct!==null?`${esc(pct)}% of the amount`:""], d.total_fee_sats, [overGuard?`<span class="wb-warn">above the ${esc(String(limit))}% guard — committed only because a manual fee range was set</span>`:"", esc(partialNote(d)).trim()]);
   const per=txs.map(t=>(t.outputs||[]).length), outs=per.reduce((a,b)=>a+b,0);
   document.getElementById("p-outs").textContent=n?String(outs):"—";
-  document.getElementById("p-outs-l").textContent=n?`outputs · ${Math.max(...per)===1?"one":`${Math.min(...per)}–${Math.max(...per)}`} per coin${d.output_shape==="whole"?" · whole coins":""}`:"outputs";
+  document.getElementById("p-outs-l").textContent=n?`outputs · ${Math.max(...per)===1?"one":`${Math.min(...per)}–${Math.max(...per)}`} per ${several?"transaction":"coin"}${d.output_shape==="whole"?" · whole coins":""}`:"outputs";
   const anchor=d.started_at?d.started_at:d.plan_created_at;
   const opens=txs.map(t=>t.not_before).sort((a,b)=>a-b);
   const span=opens.length?opens[opens.length-1]-opens[0]:0, gap=n>1?span/(n-1):0;
@@ -10321,7 +10983,8 @@ function renderPlanStats(d, planRow){
   const dialVal=currentPlanPaceDial(planRow, d);
   if(planRow&&planRow.created_at) saved.push(`Saved ${esc(cDayFull(planRow.created_at))} <span class="num">${esc(cHM(planRow.created_at))}</span>`);
   if(dialVal!==null) saved.push(`pace <span class="num">${esc(String(dialVal))}</span> of 10`);
-  saved.push(d.output_shape==="whole"?"whole coins":isNum(d.min_output_sats)&&+d.min_output_sats>546?`split outputs, none under <span class="num">${esc(satsToBtc(+d.min_output_sats))}</span> BTC`:"split outputs");
+  saved.push(d.output_shape==="whole"?"whole coins":isNum(d.min_output_sats)&&+d.min_output_sats>546?`split outputs, none under ${cAmt(+d.min_output_sats,`<span class="num">${esc(satsToBtc(+d.min_output_sats))}</span> BTC`)}`:"split outputs");
+  if(d.key_visible_first) saved.push("key-visible coins first");
   if(bands.length) saved.push(`fee bands <span class="num">${esc(Math.min(...bands.map(b=>b[0])).toFixed(1))}–${esc(Math.max(...bands.map(b=>b[1])).toFixed(1))}</span> sat/vB`);
   const summaryHtml=saved.join(" · ");
   const lockMeta=document.getElementById("plan-lock-meta");
@@ -10331,6 +10994,8 @@ function renderPlanStats(d, planRow){
   if(draftMeta && summaryHtml) draftMeta.innerHTML=summaryHtml;
   if(cfgLockMeta && summaryHtml) cfgLockMeta.innerHTML=summaryHtml+" · use Edit plan… to change settings";
 }
+// The Redraw button, in the Usual range card or in the note of a plan that sends an address apart.
+const REDRAW_BUTTON='<button type="button" class="btn ghost gh sm" data-redraw onclick="redrawPlan(this)"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-dice"/></svg>Redraw</button>';
 // D125 + Redesign 06: Usual range visual gauge (.gz) before Start. Redraw appears ONLY
 // when the draw lands outside the Usual range AND Engine::plan_gate allows redraw
 // (`pace_spread.redraw === "available"` — Spec Reconciliation #2).
@@ -10358,10 +11023,10 @@ function renderPaceCompare(d){
     shorter:"This draw's last send lands sooner than the usual range",
     longer:"This draw's last send lands later than the usual range"
   }[verdict];
-  const explain=`The last send closes ≈ ${esc(fmtSpan(mine))} after Start.${verdict==="shorter"?" Less spread in time than this pace usually gives.":""} At pace <span class="num">${esc(String(ps.dial))}</span> with <span class="num">${esc(String(n))}</span> send${n===1?"":"s"}, 8 of 10 draws land between ${esc(cSpan(lo))} and ${esc(cSpan(hi))}, typically ≈ ${esc(fmtSpan(typ))}.`;
-  const redrawSection=verdict==="usual" ? ""
+  const explain=`The last send closes ≈ ${esc(fmtSpan(mine))} after Start.${verdict==="shorter"?" Less spread in time than this pace usually gives.":""} At pace <span class="num">${esc(String(ps.dial))}</span> with <span class="num">${esc(String(n))}</span> send${n===1?"":"s"}, 8 of 10 draws land between ${esc(cSpan(lo))} and ${esc(cSpan(hi))}, typically ≈ ${esc(fmtSpan(typ))}.${isNum(ps.last_key_visible_secs)?` Last key-visible coin usually leaves in ${fmtAbout(+ps.last_key_visible_secs)}.`:""}`;
+  const redrawSection=verdict==="usual" || d.address_apart ? "" // the note above has the button then
     : ps.redraw==="available"
-      ? `<div class="hr gz-hr"></div><div class="rw gz-redraw"><p class="sub">Redraw makes a new plan from the same coins, pace and outputs. The amounts can differ, and anything signed is signed again.</p><button type="button" class="btn ghost gh sm" data-redraw onclick="redrawPlan(this)"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-dice"/></svg>Redraw</button></div>`
+      ? `<div class="hr gz-hr"></div><div class="rw gz-redraw"><p class="sub">Redraw makes a new plan from the same coins, pace and outputs. The amounts can differ, and anything signed is signed again.</p>${REDRAW_BUTTON}</div>`
       : `<div class="hr gz-hr"></div><p class="sub" style="margin:0">Made with a manual fee range, which is not saved with the plan: to redraw, use Edit plan… and create with your range.</p>`;
   el.className="card";
   el.style.marginTop="";
@@ -10371,6 +11036,18 @@ function renderPaceCompare(d){
     +`<p class="gz-verdict"><span class="s ${verdictTone} b"><i></i>${esc(verdictLabel)}</span></p>`
     +`<p class="sub gz-explain">${explain}</p>`
     +redrawSection;
+}
+// A plan made before coins on one address moved together (ADR 0001), not started yet: the server
+// says so (`address_apart`), and the note offers the Redraw that groups them. Nothing is changed
+// without it. A started plan is never marked.
+function renderPlanApart(d){
+  const el=document.getElementById("plan-apart"), manual=d.pace_spread&&d.pace_spread.redraw==="manual_fee";
+  el.classList.toggle("hidden", !d.address_apart);
+  if(!d.address_apart){ el.replaceChildren(); return; }
+  const lead="This plan sends coins of one address at different times.";
+  el.innerHTML='<svg class="ic" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-alert"/></svg>'
+    +(manual ? `<span>${lead} It was made with a manual fee range, which is not saved with the plan: to move them together, use Edit plan… and create with your range.</span>`
+      : `<span class="plan-bar-copy">${lead} Redraw to move them together.</span>${REDRAW_BUTTON}`);
 }
 async function redrawPlan(btn){
   const was=(wiz.status&&wiz.status.plan)||{}, n=+was.tx_count||0;
@@ -10399,7 +11076,7 @@ function spanRange(lo,hi){
 // The fold's own sub-line: how many, and the fees across them.
 function renderFeeTable(d){
   const el=document.getElementById("p-fee-table");
-  el.textContent=(d.txs||[]).length?`${d.tx_count} · ${(+d.total_fee_sats||0).toLocaleString()} sats in fees${partialNote(d)}`:"";
+  el.innerHTML=(d.txs||[]).length?`${esc(d.tx_count)} · ${cAmt(+d.total_fee_sats||0,`${(+d.total_fee_sats||0).toLocaleString()} sats`)} in fees${esc(partialNote(d))}`:"";
 }
 // ---------- the schedule chart, shared by the Review step and the Timeline (D104) ----------
 // `renderTimelineInto(id, p)` keeps its old contract: `p` is a GET /plan/detail payload
@@ -10454,8 +11131,8 @@ function cFlow(t){
   const fit=(label,amt)=>{ const n=Math.max(8,Math.floor((boxW-36-amt.length*7.4)/7.4)); if(label.length<=n) return label;
     const head=Math.ceil((n-1)*0.6); return label.slice(0,head)+"…"+label.slice(label.length-(n-1-head)); };
   const box=(x,y,it)=>{ const amt=amount(it.sats); return `<g class="nd ${it.k}"><rect class="bg" x="${x}" y="${y-21}" width="${boxW}" height="42" rx="10"/><rect class="bar" x="${x}" y="${y-13}" width="3" height="26" rx="1.5"/>`
-    +`<text x="${x+14}" y="${y-4}"${it.k==="fee"?"":' class="mono"'}>${esc(it.k==="fee"?it.label:fit(it.label,amt))}</text><text x="${x+boxW-12}" y="${y-4}" text-anchor="end" class="num mono">${esc(amt)}</text>`
-    +`<text x="${x+14}" y="${y+13}" class="sub">${esc(it.sub)}</text><text x="${x+boxW-12}" y="${y+13}" text-anchor="end" class="sub">${esc(usdText(it.sats))}</text></g>`; };
+    +`<text x="${x+14}" y="${y-4}"${it.k==="fee"?"":' class="mono"'}>${esc(it.k==="fee"?it.label:fit(it.label,amt))}</text><text x="${x+boxW-12}" y="${y-4}" text-anchor="end" class="num mono"${amtSvg(it.sats,{usd:"near"}).attrs}>${esc(amt)}</text>`
+    +`<text x="${x+14}" y="${y+13}" class="sub">${esc(it.sub)}</text><text x="${x+boxW-12}" y="${y+13}" text-anchor="end" class="sub"${isNum(it.sats)?` data-usd-of="${Math.round(+it.sats)}"`:""}>${esc(usdText(it.sats))}</text></g>`; };
   let legs="", nodes="";
   left.forEach((it,i)=>{ const y=yOf(i,left.length), x0=pad+boxW;
     legs+=`<path class="leg in" d="M ${x0} ${y} C ${x0+72} ${y}, ${cx-72} ${cy}, ${cx} ${cy}" stroke-width="${thick(it.sats)}"/>`;
@@ -10475,7 +11152,21 @@ function usdText(sats){
   return "≈ $"+v.toLocaleString(undefined,{maximumFractionDigits:v<100?2:0,minimumFractionDigits:v<100?2:0});
 }
 // The same as a small faint tag after an amount ("" without a price).
-function cUsd(sats){ const t=usdText(sats); return t?`<span class="usd">${esc(t)}</span>`:""; }
+// It is an element that is always there, empty without a price (`.usd:empty` takes no room), so a
+// price that arrives or changes fills it where it stands (priceApply).
+function cUsd(sats){ return usdSlot(sats,{cls:"usd"}); }
+// A printed dollar value inside a line of text. `pre` / `post` are the separators it brings with
+// it (" · "): they are part of its text, and gone with it when there is no price.
+function usdSlot(sats,o={}){
+  if(!isNum(sats)) return "";
+  const t=usdText(+sats);
+  return `<span${o.cls?` class="${o.cls}"`:""} data-usd-of="${Math.round(+sats)}"${o.pre?` data-usd-pre="${esc(o.pre)}"`:""}${o.post?` data-usd-post="${esc(o.post)}"`:""}>${t?esc((o.pre||"")+t+(o.post||"")):""}</span>`;
+}
+// A line of parts joined by " · " with a dollar value among them: `before` · dollars · `after`.
+function usdLine(before,sats,after){
+  before=before.filter(Boolean); after=after.filter(Boolean);
+  return before.join(" · ")+usdSlot(sats,{pre:before.length?" · ":"", post:!before.length&&after.length?" · ":""})+(after.length?(before.length?" · ":"")+after.join(" · "):"");
+}
 // Step 6 (D104): the per-transaction list is one `.c-table` folded away — a row per
 // transaction (opens-after-Start, window, in → out, fee band, fee, amount) that opens into
 // the inputs → outputs block with every value copyable. Rows the user opened stay open
@@ -10488,7 +11179,7 @@ function renderFlowRows(d){
   const rows=txs.map(tx=>{
     const isOpen=open.has(String(tx.id)), band=Array.isArray(tx.fee_band_sat_per_vb)&&tx.fee_band_sat_per_vb.length===2?tx.fee_band_sat_per_vb:null;
     const opens=started?`${esc(cDay(tx.not_before))} ${esc(cHM(tx.not_before))}`:`+${esc(fmtSpan(Math.max(0,tx.not_before-anchor)))}`;
-    return `<tr class="c-row${isOpen?" open":""}" data-tx="${+tx.id}" tabindex="0" aria-expanded="${isOpen}"><td class="num st">${txNo(tx)}</td><td><span class="num">${opens}</span></td><td><span class="num">${esc(fmtSpan(Math.max(0,tx.not_after-tx.not_before)))}</span></td><td>${(tx.inputs||[]).length} → ${(tx.outputs||[]).length}</td><td class="band">${band?`<span class="num">${esc(band[0].toFixed(1))}–${esc(band[1].toFixed(1))}</span>`:"—"}</td><td class="r">${isNum(tx.fee_sats)?`<span class="num">${Number(tx.fee_sats).toLocaleString()}</span> <span class="unit">sats</span>`:"unknown"}</td><td class="r">${isNum(tx.input_sats)?cBtc(tx.input_sats):"unknown"}</td></tr>`+
+    return `<tr class="c-row${isOpen?" open":""}" data-tx="${+tx.id}" tabindex="0" aria-expanded="${isOpen}"><td class="num st">${txNo(tx)}</td><td><span class="num">${opens}</span></td><td><span class="num">${esc(fmtSpan(Math.max(0,tx.not_after-tx.not_before)))}</span></td><td>${(tx.inputs||[]).length} → ${(tx.outputs||[]).length}</td><td class="band">${band?`<span class="num">${esc(band[0].toFixed(1))}–${esc(band[1].toFixed(1))}</span>`:"—"}</td><td class="r">${isNum(tx.fee_sats)?cAmt(tx.fee_sats,`<span class="num">${Number(tx.fee_sats).toLocaleString()}</span> <span class="unit">sats</span>`):"unknown"}</td><td class="r">${isNum(tx.input_sats)?cBtc(tx.input_sats):"unknown"}</td></tr>`+
       `<tr class="c-detail${isOpen?"":" hidden"}"><td colspan="7">${wbTxDetail(d,tx)}</td></tr>`;
   }).join("");
   el.innerHTML=`<div class="c-table-wrap"><table class="c-table plan-rev-table"><thead><tr><th>#</th><th>${started?"Opens":"Opens after Start"}</th><th>Window</th><th>In → out</th><th>Fee band · sat/vB</th><th class="r">Fee</th><th class="r">Amount</th></tr></thead><tbody>${rows}</tbody></table></div>`;
@@ -10520,8 +11211,60 @@ function cWhen(t){ return `${cDay(t)} ${cHM(t)}`; }
 function cSpan(secs){ const m=Math.max(0,Math.round(secs/60)); if(m>=1440) return `${Math.floor(m/1440)}d ${Math.floor(m%1440/60)}h`; return m>=60?`${Math.floor(m/60)}h ${pad2(m%60)}m`:`${m}m`; }
 // Exact to the satoshi (Leo, 2026-10-10: "exact"): eight decimals, so a column of amounts
 // lines up on the decimal point.
-function cBtc(sats){ return `<span class="num">${(Number(sats||0)/1e8).toFixed(8)}</span> <span class="unit">BTC</span>`; }
-function cSats(n){ return `<span class="num">${Number(n||0).toLocaleString()}</span> sats`; }
+//
+// D150: the one place an amount is drawn. Every bitcoin or sats amount on a screen is an element
+// that carries `data-sats`, and its dollar value: as the browser's own hover text (`title`) when
+// a price is set, unless the dollar value is printed in the same cell, where saying it twice
+// would be noise. `o.usd`: "beside" prints the dollar value after the amount (cUsd); "near" says
+// the caller prints it in the same cell. `o.title` is hover text the element already has (it is
+// kept, the dollar value follows it). Without a price nothing but `data-sats` is written.
+//   amtAttrs(sats,o)   the attributes, for an element the caller writes itself
+//   cAmt(sats,html,o)  a span around the caller's own way of writing the amount
+//   cBtc / cSats       the two usual ways: "0.00165940 BTC", "103 sats"
+//   amtSvg(sats,o)     the same for an SVG element: {attrs, title}, the `<title>` child SVG needs
+//   amtSet(el,sats,o)  the same set on an element that is already on the page
+// Text that is not an element (a toast, a message, an aria-label) has no hover: satsToBtc, btc8.
+// The hover text of an amount, "" for none: this is the one statement of the rule.
+function amtHover(sats,o={}){ return isNum(sats) ? [o.title||"", o.usd?"":usdText(+sats)].filter(Boolean).join(" · ") : ""; }
+// What the rule reads is kept on the element beside `data-sats` (`data-usd`, `data-hover`), so
+// the hover text can be worked out again from the element alone when the price changes.
+function amtMark(sats,o={}){ return isNum(sats) ? ` data-sats="${Math.round(+sats)}"${o.usd?` data-usd="${esc(o.usd)}"`:""}${o.title?` data-hover="${esc(o.title)}"`:""}` : ""; }
+function amtAttrs(sats,o={}){
+  if(!isNum(sats)) return "";
+  const title=amtHover(sats,o);
+  return `${amtMark(sats,o)}${title?` title="${esc(title)}"`:""}`;
+}
+function amtSvg(sats,o={}){
+  const title=amtHover(sats,o);
+  return {attrs:amtMark(sats,o), title:title?`<title>${esc(title)}</title>`:""};
+}
+function amtSet(el,sats,o={}){
+  if(!el) return;
+  const title=amtHover(sats,o);
+  for(const [name,value] of [["data-sats",isNum(sats)?String(Math.round(+sats)):""],["data-usd",isNum(sats)&&o.usd||""],["data-hover",isNum(sats)&&o.title||""]]){
+    if(value) el.setAttribute(name,value); else el.removeAttribute(name);
+  }
+  if(el instanceof SVGElement){
+    el.querySelector(":scope > title")?.remove();
+    if(title){ const t=document.createElementNS("http://www.w3.org/2000/svg","title"); t.textContent=title; el.appendChild(t); }
+  }else if(title) el.title=title; else el.removeAttribute("title");
+}
+// A price that arrives, changes or goes changes dollar text and nothing else (hover-dollar-values
+// review 1 to 5). Nothing is drawn again and nothing is asked of the server: every amount on the
+// page, in view or not, gets its hover text again by the rule above, read from the element, and
+// every printed dollar value its text. What is on the page stays as the user has it (focus, typed
+// text, open rows and folds, a running scan, the signing panel), and nothing the page holds from
+// an earlier request is drawn, so nothing of a closed vault can come back this way.
+function priceApply(){
+  for(const el of document.querySelectorAll("[data-sats]")) amtSet(el, +el.dataset.sats, {usd:el.dataset.usd, title:el.dataset.hover});
+  for(const el of document.querySelectorAll("[data-usd-of]")){
+    const t=usdText(+el.dataset.usdOf), text=t?(el.dataset.usdPre||"")+t+(el.dataset.usdPost||""):"";
+    if(el.textContent!==text) el.textContent=text;
+  }
+}
+function cAmt(sats,html,o={}){ return `<span${amtAttrs(sats,o)}>${html}</span>${o.usd==="beside"?cUsd(sats):""}`; }
+function cBtc(sats,o){ return cAmt(Number(sats||0), `<span class="num">${(Number(sats||0)/1e8).toFixed(8)}</span> <span class="unit">BTC</span>`, o); }
+function cSats(n,o){ return cAmt(Number(n||0), `<span class="num">${Number(n||0).toLocaleString()}</span> sats`, o); }
 // A table row that opens: `tr.c-row` followed by its `tr.c-detail` (hidden until opened).
 // Click, Enter or Space toggles; the page's own controls inside the row are left alone.
 function cToggleRow(tr){
@@ -10857,13 +11600,14 @@ async function exportActivity(diagnostic=false){
   const btn=document.getElementById(diagnostic?"activity-export-diagnostic":"activity-export"), status=document.getElementById("activity-export-status");
   btn.disabled=true;
   try{
-    const r=await fetch(diagnostic?"/api/events/export/diagnostic":"/api/events/export", { headers: H() });
+    const r=await forVault(fetch(diagnostic?"/api/events/export/diagnostic":"/api/events/export", { headers: H() })); // not through `api`: bound to its vault here
     if(!r.ok){
+      if(vaultRefused(r.status)) await NO_ANSWER;
       const body=await r.json().catch(()=>({}));
       if(r.status===401){ sessionStorage.removeItem("longship_token"); promptToken(); }
       throw new Error(body.error || (r.status+" "+r.statusText));
     }
-    const text=await r.text();
+    const text=await forVault(r.text());
     const name=((r.headers.get("Content-Disposition")||"").match(/filename="([A-Za-z0-9._-]+)"/)||[])[1]||(diagnostic?"longship-diagnostic.json":"longship-activity.json");
     const url=URL.createObjectURL(new Blob([text], {type:"application/json"}));
     const a=document.createElement("a"); a.href=url; a.download=name;
@@ -10889,21 +11633,29 @@ const TX_LABELS={queued:"To prepare",building:"Preparing",awaiting_signature:"Ne
 const TX_SENT_STATES=["broadcasting","confirming","confirmed","conflicted"];
 const TX_STOPPED_LABEL="Stopped: address used";
 function txStateLabel(t){ return (t && t.state==="signed" && t.address_used) ? TX_STOPPED_LABEL : (TX_LABELS[t?.state]||t?.state||""); }
+// A send can hold several coins of one address (ADR 0001). A sentence about a send's coins holds
+// both forms where they differ, `{one coin|several coins}`, and `forCoins` keeps the one that fits.
+function severalCoins(tx){ return ((tx && tx.inputs)||[]).length>1; }
+// From this many coins on, a send says that signing may be slow. The number is a guess, not
+// measured on a device.
+const LARGE_GROUP_COINS=20;
+function largeGroupNote(coins){ return coins>=LARGE_GROUP_COINS ? `<p class="c-hint" style="margin:0">This send spends ${coins} coins. Signing on the device may be slow.</p>` : ""; }
+function forCoins(sentence, tx){ const several=severalCoins(tx); return sentence.replace(/\{([^{}|]*)\|([^{}|]*)\}/g,(_,one,many)=>several?many:one); }
 const D124_COPY={
   dontSendLabel:"Don't send…",
-  dontSendTitle:"Mark it failed without sending; the coin stays in the old wallet.",
-  dontSendDetail:"marks it failed without it ever leaving this machine. Its coin stays in the old wallet.",
+  dontSendTitle:"Mark it failed without sending; the {coin stays|coins stay} in the old wallet.",
+  dontSendDetail:"marks it failed without it ever leaving this machine. Its {coin stays|coins stay} in the old wallet.",
   sendAnywayLabel:"Send anyway…",
   sendAnywayTitle:"Send it as signed; the address reuse is accepted.",
   sendAnywayDetail:"sends it as signed and accepts the reuse. A send time that has passed moves to now; nothing else moves.",
   notSentSummary:"a new address it pays had already been used",
-  notSentAfter:"Its coin stays in the old wallet. Once nothing else is moving, archive the plan as a partial outcome and make a new plan for this coin so it gets fresh addresses.",
+  notSentAfter:"Its {coin stays|coins stay} in the old wallet. Once nothing else is moving, archive the plan as a partial outcome and make a new plan for {this coin so it gets|these coins so they get} fresh addresses.",
   stoppedKeepSchedule:"Nothing was sent, this is not a failed attempt, and the other transactions keep their schedule.",
 };
-function d124ActionButtonsHtml(txId){
+function d124ActionButtonsHtml(txId, tx){
   // Reconciliation #3: Don't send… is the calm safe neutral choice (.btn.gh); Send anyway…
   // is an explicit caution/warning-outlined choice (.btn.wn-out), never solid primary blue.
-  return `<button type="button" class="btn ghost gh" data-dont-send="${+txId}" title="${esc(D124_COPY.dontSendTitle)}">${esc(D124_COPY.dontSendLabel)}</button>`
+  return `<button type="button" class="btn ghost gh" data-dont-send="${+txId}" title="${esc(forCoins(D124_COPY.dontSendTitle, tx))}">${esc(D124_COPY.dontSendLabel)}</button>`
     + `<button type="button" class="btn wn-out" data-send-anyway="${+txId}" title="${esc(D124_COPY.sendAnywayTitle)}">${esc(D124_COPY.sendAnywayLabel)}</button>`;
 }
 function d128RetryCopy(exposed, paceWord){
@@ -10982,11 +11734,13 @@ async function retryTx(id){
 // had a transaction from outside the plan. Send anyway accepts the reuse; Don't send gives
 // it up (the coin stays in the old wallet).
 function stoppedAddrs(x){ return (x?.address_used?.addresses||[]).map(a=>`<span class="mono">${esc(a)}</span>`).join(", "); }
+// The transaction with the coins it spends, from whichever page's data holds it.
+function txCoins(id){ return (overviewSnapshot?.detail?.txs||[]).find(x=>+x.id===+id) || (vizData?.txs||[]).find(x=>+x.id===+id) || null; }
 async function sendAnyway(id){
   const known=(overviewSnapshot?.txs||[]).find(x=>+x.id===+id) || (vizData?.txs||[]).find(x=>+x.id===+id);
   const label=known?`Transaction ${txNo(known)}`:`Transaction ${id}`;
   const ok=await dlg({title:known?`Send transaction ${txNo(known)} anyway?`:"Send this transaction anyway?",
-    body:"A new address it pays already has a transaction from outside this plan. Sending it reuses that address: anyone looking at the chain can then link this coin to that payment. If its send time has passed, it goes out at the next scheduler beat; no other transaction moves.",
+    body:forCoins("A new address it pays already has a transaction from outside this plan. Sending it reuses that address: anyone looking at the chain can then link {this coin|these coins} to that payment. If its send time has passed, it goes out at the next scheduler beat; no other transaction moves.", txCoins(id)),
     okText:"Send anyway"});
   if(!ok) return;
   try{
@@ -11000,23 +11754,31 @@ async function dontSend(id){
   const known=(overviewSnapshot?.txs||[]).find(x=>+x.id===+id) || (vizData?.txs||[]).find(x=>+x.id===+id);
   const label=known?`Transaction ${txNo(known)}`:`Transaction ${id}`;
   const ok=await dlg({title:known?`Don't send transaction ${txNo(known)}?`:"Don't send this transaction?",
-    body:(known?.exposed_at?"It is marked failed and not sent again (a server was handed it once and refused it; if it shows up in a block anyway, the app records it). ":"It is marked failed without ever leaving this machine. ")+"Its coin stays in the old wallet. Once nothing else is moving, archive the plan as a partial outcome and make a new plan for that coin: it gets fresh addresses.",
+    body:(known?.exposed_at?"It is marked failed and not sent again (a server was handed it once and refused it; if it shows up in a block anyway, the app records it). ":"It is marked failed without ever leaving this machine. ")+forCoins("Its {coin stays|coins stay} in the old wallet. Once nothing else is moving, archive the plan as a partial outcome and make a new plan for {that coin: it gets|those coins: they get} fresh addresses.", txCoins(id)),
     okText:"Don't send"});
   if(!ok) return;
   try{
     await api(`/txs/${id}/dont-send`,{method:"POST",body:"{}"});
-    toast(`${label} will not be sent — its coin stays in the old wallet`,"ok");
+    toast(forCoins(`${label} will not be sent — its {coin stays|coins stay} in the old wallet`, txCoins(id)),"ok");
     loadTxs();
     if(currentScreen()==="viz") loadViz();
   }catch(e){ toast("don't send failed: "+e.message,"err",6500); }
 }
+// The plan step's scan: the same step and progress as the import's (`sourceScan`), in the
+// line under the coins. A failure stays there as the red step; the button is the one button.
 async function syncOld(btn){
-  try{ const r=await busy(btn, api("/wallets/old/sync",{method:"POST",body:"{}"}));
-    msg("sync-msg",`Scan complete — found ${r.utxos} coin${r.utxos===1?"":"s"} totaling ${satsToBtc(r.total_sats)} BTC.`,true);
-    toast(`Found ${r.utxos} coin${r.utxos===1?"":"s"} · ${satsToBtc(r.total_sats)} BTC`,"ok");
-    await loadUtxos(); loadWallets(); // the Source step's coin list too
+  const steps=importSteps("sync-msg");
+  try{
+    const r=await busy(btn, sourceScan(steps));
+    await loadUtxos();
+    if(r && !r.not_recorded) loadWallets(); else await loadWallets(); // the Source step's coin list too; a watched scan's result, and one that was not recorded, is read from it
+    if(!r || r.not_recorded) msg("sync-msg",scanEndedLine(srcCoins, r),"note");
+    else{
+      msg("sync-msg",`Scan complete — found ${r.utxos} coin${r.utxos===1?"":"s"} totaling ${satsToBtc(r.total_sats)} BTC.`,true);
+      toast(`Found ${r.utxos} coin${r.utxos===1?"":"s"} · ${satsToBtc(r.total_sats)} BTC`,"ok");
+    }
     if(wiz.step===2){ renderPlanScope().then(()=>loadDialPreview(false)); }
-  }catch(e){ msg("sync-msg",e.message); toast("scan failed: "+e.message,"err",6500); }
+  }catch(e){ steps.fail(e.message); toast("scan failed: "+e.message,"err",6500); }
 }
 let signDockTab="prep", signDockUserPicked=false, signDockSheetOpen=false;
 let signingMethod=null, signingPlanStarted=false;
@@ -11350,7 +12112,9 @@ function renderSignSelected(){
   if(view && view.matches_plan===false) warnings.push(`<p class="err" style="margin:0">These outputs do NOT match your plan. Do not confirm on the device — cancel there and reset the plan.</p>`);
   // When active Trezor signing is displaying full device-order I/O in #sign-now for this tx,
   // keep the box-and-arrow UTXO flow below without duplicating the text I/O lines.
-  signSet("sign-sel-body", warnings.join("")+(has?wbTxFlow(flowSource):'<p class="c-hint" style="margin:0">Input and output details unavailable.</p>'));
+  // While the device is asked, the panel above says it.
+  const slow=history||onDevice||signedLike(tx) ? "" : largeGroupNote((flowSource.inputs||[]).length);
+  signSet("sign-sel-body", warnings.join("")+slow+(has?wbTxFlow(flowSource):'<p class="c-hint" style="margin:0">Input and output details unavailable.</p>'));
   const meta=[];
   if(isNum(tx.not_before) && isNum(tx.not_after)){
     const len=esc(fmtSpan(Math.max(0, tx.not_after-tx.not_before)));
@@ -11358,8 +12122,8 @@ function renderSignSelected(){
       ? `<span>Window opens ${esc(cDayFull(tx.not_before))} <span class="num">${esc(cHM(tx.not_before))}</span> and stays open <span class="num">${len}</span></span>`
       : `<span>Window opens ≈ <span class="num">${esc(fmtSpan(Math.max(0, tx.not_before-anchor)))}</span> after Start and stays open <span class="num">${len}</span></span>`);
   }
-  if(isNum(flowSource.fee_sats)) meta.push(`<span>Fee <span class="wn num">${Number(flowSource.fee_sats).toLocaleString()} sats</span></span>`);
-  if(isNum(flowSource.input_sats)) meta.push(`<span>Total spent <span class="b num">${btc8(flowSource.input_sats)} BTC</span></span>`);
+  if(isNum(flowSource.fee_sats)) meta.push(`<span>Fee <span class="wn num"${amtAttrs(flowSource.fee_sats)}>${Number(flowSource.fee_sats).toLocaleString()} sats</span></span>`);
+  if(isNum(flowSource.input_sats)) meta.push(`<span>Total spent <span class="b num"${amtAttrs(flowSource.input_sats)}>${btc8(flowSource.input_sats)} BTC</span></span>`);
   if(tx.txid) meta.push(`<span>Txid ${entityRef(tx.txid,"tx",true)}</span>`);
   // Multisig: how many signatures it has and the plain next step (decision #20).
   if(coord && tx.state==="awaiting_signature"){
@@ -11433,6 +12197,7 @@ let priceSetting=null, priceTimer=null;
 async function loadPriceSetting(){
   try{ priceSetting=await api("/settings/price"); }catch(_){ priceSetting=null; }
   renderPriceForm(true);
+  renderDetectReadout();
   await refreshPrice();
 }
 async function refreshPrice(){
@@ -11442,9 +12207,11 @@ async function refreshPrice(){
     try{ raw=await api("/price"); if(raw && isNum(raw.usd)) next=raw; }catch(e){ raw={error:e.message}; }
     if(priceSetting.mode==="fetch") priceTimer=setTimeout(refreshPrice, 600000);
   }
-  const changed=JSON.stringify(next)!==JSON.stringify(priceInfo);
+  // Only a different price changes the dollar text on the page (priceApply): its time and
+  // source are in the status line.
+  const changed=(next?+next.usd:null)!==(priceInfo?+priceInfo.usd:null);
   priceInfo=next; priceStatus(raw);
-  if(changed) rerenderForPrice();
+  if(changed) priceApply();
 }
 function priceStatus(raw){
   const el=document.getElementById("price-status"); if(!el) return;
@@ -11458,13 +12225,9 @@ function priceStatus(raw){
     if(mode==="off"){ badge.className="s o"; badge.innerHTML="<i></i>off"; }
     else if(priceSetting && priceSetting.mainnet===false){ badge.className="s o"; badge.innerHTML="<i></i>mainnet only"; }
     else if(mode==="manual"){ badge.className="s ok"; badge.innerHTML="<i></i>manual"; }
-    else { badge.className="s ok"; badge.innerHTML="<i></i>over Tor"; }
+    else if(!priceInfo){ badge.className="s o"; badge.innerHTML="<i></i>no price"; }
+    else { badge.className="s ok"; badge.innerHTML=`<i></i>${priceInfo.over_tor?"over Tor":"direct"}`; }
   }
-}
-// Re-draw the screen in view, so its amounts gain (or lose) their dollar values.
-function rerenderForPrice(){
-  const vis=[...document.querySelectorAll(".screen")].find(e=>!e.classList.contains("hidden"))?.id?.slice(2);
-  if(vis==="dash") loadTxs(); else if(vis==="wizard") refreshWiz(); else if(vis==="viz") loadViz();
 }
 function renderPriceForm(fromServer=false){
   const radios=[...document.querySelectorAll('input[name="price-mode"]')]; if(!radios.length) return;
@@ -11500,6 +12263,7 @@ async function savePriceSetting(btn){
   try{
     priceSetting=await busy(btn, api("/settings/price",{method:"POST",body:JSON.stringify(built.body)}));
     renderPriceForm(true);
+    renderDetectReadout();
     msg("price-msg", mode==="off"?"Dollar values are off.":"Saved for this vault.", true);
     await refreshPrice();
   }catch(e){ msg("price-msg", e.message); }
@@ -11562,9 +12326,12 @@ async function copyAddr(el,text){
     setTimeout(()=>{if(el.isConnected && el.dataset.copyRevision===revision){el.innerHTML=idle;delete el.dataset.copied;}},1800);
   }catch(_){
     el.innerHTML=idle; delete el.dataset.copied;
-    const value=el.closest(".entity-ref")?.querySelector(".entity-value");
+    // The value the control stands by: an entity's own, or the element the control names in
+    // `data-copy-select`. A value shortened on screen is written whole first, and marked.
+    const value=el.closest(".entity-ref")?.querySelector(".entity-value") || (el.dataset.copySelect ? document.getElementById(el.dataset.copySelect) : null);
     if(value){
-      value.textContent=text; value.tabIndex=0; value.focus();
+      if(value.textContent!==text){ value.textContent=text; value.dataset.copyWhole="true"; }
+      value.tabIndex=0; value.focus();
       const range=document.createRange(); range.selectNodeContents(value);
       const selection=window.getSelection(); selection?.removeAllRanges(); selection?.addRange(range);
     }
@@ -11573,8 +12340,8 @@ async function copyAddr(el,text){
 }
 function copyableAddr(text){ return entityRef(text); }
 function transactionReferences(tx){
-  const inputs=(tx.inputs||[]).map(i=>`<div class="tx-io-item">${entityRef(i.outpoint,"outpoint",true)}${i.address?`<div class="field-help">Source address</div>${entityRef(i.address,"address",true)}`:""}<div class="field-help">${btcOr(i.amount_sats)}</div></div>`).join("");
-  const outputs=(tx.outputs||[]).map(o=>`<div class="tx-io-item">${entityRef(o.to_address,"address",true)}<div class="field-help">${btcOr(o.amount_sats)}</div></div>`).join("");
+  const inputs=(tx.inputs||[]).map(i=>`<div class="tx-io-item">${entityRef(i.outpoint,"outpoint",true)}${i.address?`<div class="field-help">Source address</div>${entityRef(i.address,"address",true)}`:""}<div class="field-help"${amtAttrs(i.amount_sats)}>${btcOr(i.amount_sats)}</div></div>`).join("");
+  const outputs=(tx.outputs||[]).map(o=>`<div class="tx-io-item">${entityRef(o.to_address,"address",true)}<div class="field-help"${amtAttrs(o.amount_sats)}>${btcOr(o.amount_sats)}</div></div>`).join("");
   return `<div class="tx-io-grid"><div><h4>Inputs</h4>${inputs||'<span class="muted">Details unavailable</span>'}</div><div><h4>Destination outputs</h4>${outputs||'<span class="muted">Details unavailable</span>'}</div></div>`;
 }
 // One PSBT as a binary .psbt file — what Sparrow's File → Open Transaction and a Coldcard's
@@ -11640,7 +12407,7 @@ async function holdSignedFiles(fileList){
       msg("batch-msg",`Checking ${file.name} (${i+1} of ${files.length})…`,"note");
       let res;
       try{
-        const lines=await signedLinesOf(file);
+        const lines=await forVault(signedLinesOf(file)); // a file read is no request: a closed vault's file is not sent to the next
         res=(await api("/txs/submit-batch",{method:"POST",body:JSON.stringify({items:lines.map(l=>({result:l}))})})).results||[];
       }catch(e){ refuse(file, e.message); continue; }
       batchTally(res, tally);
@@ -11675,11 +12442,53 @@ function signingView(d){
   if(!d) return null;
   const v=d.signing_view, src=v||d;
   return {id:d.id, seq:d.id, exact:!!v, matches_plan:v?v.matches_plan:null,
-    inputs:(src.inputs||[]).map(i=>({outpoint:String(i.outpoint||"unknown input"), address:i.address||null, amount_sats:i.amount_sats})),
+    inputs:(src.inputs||[]).map(i=>({outpoint:String(i.outpoint||"unknown input"), address:i.address||null, address_shown:String(i.address||"address not known"), amount_sats:i.amount_sats})),
     outputs:(src.outputs||[]).map(o=>({to_address:String(o.to_address||"script without an address"), amount_sats:o.amount_sats})),
     input_sats:src.input_sats, fee_sats:src.fee_sats};
 }
-function signingAmount(sats){ return isNum(sats) ? `${satsToBtc(+sats)} BTC · ${(+sats).toLocaleString("en-US")} sats` : "amount unknown"; }
+// An amount of the signing panel as its two figures, bitcoin and sats: written once, for the
+// element on the screen and for the text that is copied. Null when the amount is not known.
+function signingFigures(sats){ return isNum(sats) ? {btc:satsToBtc(+sats), sats:(+sats).toLocaleString("en-US")} : null; }
+// The same as an element on the screen (D150), bitcoin above sats (D159).
+function svAmount(sats){
+  const f=signingFigures(sats);
+  if(!f) return `<span class="sv-amt"><b>${esc(signingAmount(sats))}</b></span>`;
+  return `<span class="sv-amt"${amtAttrs(sats)}><b>${esc(f.btc)} <i>BTC</i></b><small>${esc(f.sats)} sats</small></span>`;
+}
+// An address in groups of four characters, bright and dim by turns (D159). The grouping is for
+// the eye: nobody checked how each device groups an address on its screen, and the page does not
+// say it matches. It stays one value for the browser: nothing stands between the groups, so text
+// selected here is the address, and its name is the whole address, not sixteen fragments. A value
+// that is no address (the words for a script without one) is written as it is.
+// An address or a coin id is one unbroken run of characters; what `signingView` writes where one
+// is missing ("unknown input", "script without an address", "address not known") is words.
+function svUnbroken(v){ return !!v && !/\s/.test(v); }
+function svAddress(v,id){
+  const s=String(v||"");
+  if(!svUnbroken(s)) return `<span class="sv-addr plain">${esc(s)}</span>`;
+  return `<span class="sv-addr" id="${id}" role="img" aria-label="${esc(s)}">${s.match(/.{1,4}/gu).map(g=>`<span>${esc(g)}</span>`).join("")}</span>`;
+}
+// The body of the panel shown while a device signs (signing-values-layout 01, D159): one column,
+// the outputs, the fee, the total, then the input. The heading names the device's order only when
+// the order was read from what the device is handed (`exact`). The coin id is shortened
+// on screen and whole in its title and in what "copy coin" copies.
+function signingValues(t){
+  const ins=t.inputs||[], outs=t.outputs||[];
+  // A copy link says what it copies (`data-copy`), what the toast calls it (`data-copy-kind`) and
+  // which element holds the value on screen (`data-copy-select`), for a browser with no clipboard.
+  const copy=(v,kind,name,text,shownIn)=>svUnbroken(v)?`<button type="button" class="wza-copy" data-copy="${esc(v)}" data-copy-kind="${kind}" data-copy-select="${shownIn}" aria-label="${esc(name)}">${text}</button>`:"";
+  const row=(n,addrId,address,sats,sub)=>`<div class="sv-row"><span class="sv-n">${n}</span>${svAddress(address,addrId)}${svAmount(sats)}<span class="sv-sub">${sub}</span></div>`;
+  const outputs=outs.map((o,n)=>row(n+1, `sv-out-${n+1}`, o.to_address, o.amount_sats, `<span>new wallet · fresh address</span>${copy(o.to_address,"address",`Copy address of output ${n+1}`,"copy",`sv-out-${n+1}`)}`)).join("");
+  const inputs=ins.map((i,n)=>row(n+1, `sv-in-${n+1}`, i.address_shown, i.amount_sats,
+    `<span>old wallet · coin <span class="mono" id="sv-coin-${n+1}" title="${esc(i.outpoint)}">${esc(shortMid(i.outpoint))}</span></span>${copy(i.address,"address",`Copy address of input ${n+1}`,"copy address",`sv-in-${n+1}`)}${copy(i.outpoint,"coin id",`Copy coin id of input ${n+1}`,"copy coin",`sv-coin-${n+1}`)}`)).join("");
+  return `<div class="sv">
+    <h4 class="sv-sec"><span>Outputs · to the new wallet${t.exact?", in the device’s order":""}</span><span>${outs.length} to compare</span></h4>${outputs}
+    <div class="sv-tot sv-fee"><span>Fee · to the miners</span>${svAmount(t.fee_sats)}</div>
+    <div class="sv-tot sv-total"><span>Total leaving the old wallet</span>${svAmount(t.input_sats)}</div>
+    <h4 class="sv-sec"><span>${ins.length===1?"Input · the coin being spent":"Inputs · the coins being spent"}</span></h4>${inputs}
+  </div>`;
+}
+function signingAmount(sats){ const f=signingFigures(sats); return f ? `${f.btc} BTC · ${f.sats} sats` : "amount unknown"; }
 function signingText(t){
   const lines=[`longship — transaction #${t.id}, as handed to the signing device`, "", "Inputs (spent from the old wallet):"];
   t.inputs.forEach((i,n)=>lines.push(`  ${n+1}. ${i.outpoint}`, ...(i.address?[`     address ${i.address}`]:[]), `     ${signingAmount(i.amount_sats)}`));
@@ -11706,13 +12515,28 @@ function showSigningNow(d, position, total, state, why){
   el.setAttribute("data-signing-state", state);
   el.innerHTML=`<div class="signing-now" data-signing-state="${esc(state)}" data-signing-tx="${esc(t.id)}">
     <div class="signing-now-head"><b>Transaction #${esc(t.id)} · ${esc(position)} of ${esc(total)}</b><span class="wb-dev-status ${esc(state)}"><i></i>${esc(devStatus)}</span>${badge}</div>
-    ${why?`<p class="err" style="margin:6px 0 0">${esc(why)}</p>`:""}${note}
-    ${has?wbIo(t,{full:true,signing:true})+`<div class="wb-tot signing-now-total"><span class="fee">Fee <b>${esc(signingAmount(t.fee_sats))}</b></span><span>Total spent <b>${esc(signingAmount(t.input_sats))}</b></span></div>`:""}
+    ${why?`<p class="err" style="margin:6px 0 0">${esc(why)}</p>`:""}${note}${state==="confirm"?largeGroupNote(t.inputs.length):""}
+    ${has?signingValues(t):""}
   </div>`;
   el.classList.remove("hidden");
   wbSignSummary(); wbSignTable(); renderSignSelected(); wbSignStrip();
   // The values to compare with the device are in the open row: bring it into view.
   if(state==="confirm") document.getElementById("sign-open").scrollIntoView({block:"nearest", behavior:"instant"});
+}
+// What a batch does not hand to the Ledger: each reason with its number of transactions.
+function ledgerLeftOut(){
+  const reasons=new Map();
+  return {
+    // The items it is given, without those `reasonOf` has a reason for; those are counted.
+    keep(items, reasonOf){
+      return items.filter(it=>{ const why=reasonOf(it); if(why) reasons.set(why,(reasons.get(why)||0)+1); return !why; });
+    },
+    any:()=>reasons.size>0,
+    // Alone, when nothing is left to sign.
+    text:()=>[...reasons.keys()].join(" "),
+    // After the batch's count.
+    note:()=>[...reasons].map(([why,n])=>` · ${n} transaction${n===1?"":"s"} not sent to the Ledger: ${why}`).join(""),
+  };
 }
 // Batch: every PSBT awaiting signature through one device session (one confirmation each).
 // Stops at a rejection/disconnect, or after the current one when the user asks ("Stop
@@ -11720,15 +12544,23 @@ function showSigningNow(d, position, total, state, why){
 async function signAllHw(btn){
   const out=document.getElementById("batch-results"), stop=document.getElementById("sign-stop");
   const d=hwDevice(), devRef=d.definiteLabel||d.label, canMs=hwSupportsMultisigPolicy(d.id);
+  // D151: a batch can wait on the device for minutes. If its vault closed meanwhile it ends
+  // without a word: what it holds is the closed vault's, and the page may show another's.
+  const asked=viewGeneration, vaultClosed=()=>asked!==viewGeneration;
   try{
     const list=await api("/txs/awaiting");
     const isMsItem=it=>(it.signing||txSigning(it.id))==="coordinator";
-    const all=list.items||[], items=all.filter(it=>!isMsItem(it)||canMs), forSparrow=all.length-items.length;
+    const all=list.items||[], forDevice=all.filter(it=>!isMsItem(it)||canMs), forSparrow=all.length-forDevice.length;
+    // D173: what the Ledger cannot be given is left out before it is asked for anything.
+    const needsPolicy=it=>d.id==="ledger" && !isMsItem(it), leftOut=ledgerLeftOut();
+    let items=leftOut.keep(forDevice, it=>needsPolicy(it) && ledgerDefaultPolicy(it.source).refusal);
     const sparrowNote=forSparrow?` · ${forSparrow} multisig transaction${forSparrow===1?"":"s"} left for Sparrow`:"";
+    const allLeftOut=()=>!items.length && leftOut.any(), sayLeftOut=()=>msg("batch-msg", leftOut.text()+sparrowNote, "note");
+    if(allLeftOut()){ sayLeftOut(); return; }
     if(!items.length){ msg("batch-msg", forSparrow ? `nothing for ${devRef} — the ${forSparrow} prepared transaction${forSparrow===1?" spends a multisig coin: sign it":"s spend multisig coins: sign them"} in Sparrow (External tab) and paste or drop the result back` : "nothing awaiting signature — prepare the transactions first"); return; }
     out.innerHTML="";
-    let ok=0, partial=0, fail=0;
-    signBatch={started:nowS(), n:items.length, position:0, times:[]}; signStopRequested=false;
+    let ok=0, partial=0, fail=0; const reasons=[];
+    const batch=signBatch={started:nowS(), n:items.length, position:0, times:[]}; signStopRequested=false;
     selectSignTab("usb", true);
     stop.classList.remove("hidden"); stop.disabled=false; stop.textContent="Stop after this one";
     try{
@@ -11736,28 +12568,40 @@ async function signAllHw(btn){
         const c=await hwOpenDevice(d.id, t=>msg("batch-msg",t,"note"));
         let msWallet=null, deviceFp=null;
         try{
+          // D174: asked of the connection that signs. `hwLastConnectedInfo` can be an earlier one's.
+          const taproot=it=>needsPolicy(it) && it.source.script_type==="tr";
+          if(items.some(taproot)){
+            const refusal=ledgerTaprootRefusal(await hwInfo(c));
+            items=leftOut.keep(items, it=>taproot(it) && refusal);
+            batch.n=items.length;
+          }
           for(const it of items){
-            const position=ok+partial+fail+1; signBatch.position=position; wbSignStrip();
+            if(vaultClosed()) break;
+            const position=ok+partial+fail+1; batch.position=position; wbSignStrip();
             const isMs=isMsItem(it);
             msg("batch-msg",`signing tx #${it.id} (${position}/${items.length}) — compare its open row in the queue with ${d.label}, then confirm there…`,"note");
             // The transaction on screen BEFORE the device asks (D95). If its details cannot be
             // fetched the panel says so; the device's own screen stays the authority either way.
             const txDetail=await api(`/txs/${it.id}/psbt`).catch(()=>({id:it.id}));
+            if(vaultClosed()) break;
             showSigningNow(txDetail, position, items.length, "confirm");
             const t0=nowS();
             try{
               let signed;
               if(isMs && canMs){
                 if(deviceFp===null) deviceFp=String(await c.get_master_fingerprint()||"").toLowerCase();
-                if(!msWallet) msWallet=await hwActiveMultisigWallet("old", deviceFp);
+                if(!msWallet) msWallet=await hwActiveMultisigSource(deviceFp);
                 const reg=await hwEnsurePolicyRegistration(c, d.id, msWallet, t=>msg("batch-msg",t,"note"), deviceFp);
                 // bhwi-wasm sign_psbt order: (psbt, policy_name, wallet_descriptor, wallet_hmac_hex)
                 signed=await c.sign_psbt(it.psbt, reg.policyName, reg.walletDescriptor, reg.walletHmacHex);
+              } else if(needsPolicy(it)){
+                const own=ledgerDefaultPolicy(it.source);
+                signed=await c.sign_psbt(it.psbt, own.policyName, own.walletDescriptor, own.walletHmacHex);
               } else {
                 signed=await c.sign_psbt(it.psbt, null, null, null);
               }
               const r=await api(`/txs/${it.id}/submit-signed`,{method:"POST",body:JSON.stringify({psbt:signed})});
-              signBatch.times.push(nowS()-t0);
+              batch.times.push(nowS()-t0);
               if(r.state==="awaiting_signature" && r.signatures){
                 partial++;
                 out.innerHTML+=`<div style="color:var(--confirmed);font-size:12px;padding:2px 0">✓ tx #${+it.id} — ${+r.signatures.have} of ${+r.signatures.need} signatures added on ${esc(d.label)} (merged &amp; kept — sign with another cosigner to complete)</div>`;
@@ -11768,7 +12612,8 @@ async function signAllHw(btn){
                 showSigningNow(txDetail, position, items.length, "signed");
               }
             }catch(e){
-              fail++; const why=hwErr(e, d.id);
+              if(vaultClosed()) break;
+              fail++; const why=hwErr(e, d.id); if(!reasons.includes(why)) reasons.push(why);
               out.innerHTML+=`<div style="color:var(--failed);font-size:12px;padding:2px 0">✗ tx #${+it.id}: ${esc(why)}</div>`;
               showSigningNow(txDetail, position, items.length, "failed", why);
               if(/rejected on the device|stopped answering/.test(why)) break;
@@ -11778,12 +12623,15 @@ async function signAllHw(btn){
           }
         }finally{ hwFree(c); }
       })());
-    }finally{ signBatch=null; signStopRequested=false; stop.classList.add("hidden"); }
+    }finally{ if(signBatch===batch){ signBatch=null; signStopRequested=false; stop.classList.add("hidden"); } }
+    if(vaultClosed()) return;
+    if(allLeftOut()){ sayLeftOut(); wbSignStrip(); return; }
     const summary=`${ok} signed & held${partial?`, ${partial} partly signed (multisig)`:""}${fail?`, ${fail} failed`:""}`;
-    msg("batch-msg", `${d.label} batch: `+summary+sparrowNote, fail===0);
-    toast(`${d.label} batch: `+summary, fail===0?"ok":"err", fail===0?4200:6500);
+    msg("batch-msg", `${d.label} batch: `+summary+sparrowNote+leftOut.note(), fail===0);
+    // The toast is what the activity log keeps of a failure (D176): it carries the reason.
+    toast(`${d.label} batch: `+summary+(reasons.length?`: ${reasons.join("; ")}`:""), fail===0?"ok":"err", fail===0?4200:6500);
     loadSign(); loadAwaitingIntoBatch();
-  }catch(e){ signBatch=null; stop.classList.add("hidden"); msg("batch-msg",`${d.label} batch failed: `+hwErr(e, d.id)); toast(`${d.label} batch failed: `+hwErr(e, d.id),"err",6500); wbSignStrip(); }
+  }catch(e){ if(vaultClosed()) return; signBatch=null; stop.classList.add("hidden"); msg("batch-msg",`${d.label} batch failed: `+hwErr(e, d.id)); toast(`${d.label} batch failed: `+hwErr(e, d.id),"err",6500); wbSignStrip(); }
 }
 // "Stop after this one": the batch finishes the transaction on the device, then stops.
 function stopAfterThisOne(btn){ signStopRequested=true; btn.disabled=true; btn.textContent="Stopping after this one…"; }
@@ -11959,6 +12807,7 @@ let prepBatch=null, prepPollTimer=null, prepListAt={done:0,t:0}, prepMissed=0;
 const PREP_MISS_LIMIT=5;  // missed polls in a row before the view stops following
 const PREP_KEEP_SECS=300;  // a finished batch stays on screen this long after a reload
 const PREP_LEVEL={built:["ok","OK"],skipped:["warn","SKIP"],failed:["error","FAIL"]};
+const PREP_COIN_SPENT="coin_spent";  // a failed line's cause: its coin was spent after the last scan (D157)
 const prepRunning=()=>!!(prepBatch && prepBatch.running);
 const prepSecs=ms=>isNum(ms)?((+ms)<10000?((+ms)/1000).toFixed(2):((+ms)/1000).toFixed(1))+" s":"—";
 const prepTx=it=>`tx #${(+it.seq)+1}`;
@@ -11977,8 +12826,10 @@ function prepLine(it, open){
   const [cls,label]=PREP_LEVEL[it.status]||["info","…"];
   const scan=it.scan==="ran"?"scanned its account":it.scan==="reused"?"scan reused":"";
   const msgText=it.status==="built"?[`${+it.outputs} output${+it.outputs===1?"":"s"}`,it.source||"",scan].filter(Boolean).join(" · "):(it.reason||"");
-  const full=[`${prepTx(it)} · planned tx id ${+it.id} · coin ${it.coin}`,`${+it.inputs} input${+it.inputs===1?"":"s"} → ${+it.outputs} output${+it.outputs===1?"":"s"}`,
-    it.source?`source account ${it.source}`:"",scan,isNum(it.ms)?`${+it.ms} ms`:"",it.reason?`\n${it.reason}`:""].filter(Boolean).join(" · ");
+  const record=[`${prepTx(it)} · planned tx id ${+it.id} · coin ${it.coin}`,`${+it.inputs} input${+it.inputs===1?"":"s"} → ${+it.outputs} output${+it.outputs===1?"":"s"}`,
+    it.source?`source account ${it.source}`:"",scan,isNum(it.ms)?`${+it.ms} ms`:""].filter(Boolean).join(" · ");
+  // D157: over a spent coin the answer comes first, the record under it.
+  const full=it.cause===PREP_COIN_SPENT && it.reason ? `${it.reason}\n\n${record}` : [record,it.reason?`\n${it.reason}`:""].filter(Boolean).join(" · ");
   return `<details class="term-line lvl-${cls}" data-prep-tx="${+it.id}"${open?" open":""}><summary><span class="term-ms">${esc(prepSecs(it.ms))}</span><span class="term-lvl">${label}</span><span class="term-kind" title="${esc(prepTx(it)+" · "+it.coin)}">${esc(prepTx(it))} · ${esc(it.coin)}</span><span class="term-msg">${esc(msgText)}</span></summary><div class="term-more"><pre class="term-detail">${esc(full)}</pre></div></details>`;
 }
 function renderPrep(b){
@@ -11998,8 +12849,11 @@ function renderPrep(b){
   now.className="prep-now "+cls; now.textContent=text;
   const list=document.getElementById("prep-list");
   const open=new Set([...list.querySelectorAll("details.term-line[open]")].map(d=>d.dataset.prepTx));
+  const drawn=new Set([...list.querySelectorAll("details.term-line")].map(d=>d.dataset.prepTx));
   const finished=(b.items||[]).filter(it=>PREP_LEVEL[it.status]);
-  list.innerHTML=finished.map(it=>prepLine(it, open.has(String(it.id)))).join("");
+  // D157: a line that failed over a spent coin is drawn open the first time, so its whole
+  // sentence (what happened, the way out, the coin) is read without a click.
+  list.innerHTML=finished.map(it=>prepLine(it, open.has(String(it.id)) || (it.cause===PREP_COIN_SPENT && !drawn.has(String(it.id))))).join("");
   if(b.running) list.scrollTop=list.scrollHeight;
   const scans=+b.scans||0, sources=+b.sources||0;
   document.getElementById("prep-status").textContent=`${scans} scan${scans===1?"":"s"} for ${sources} source account${sources===1?"":"s"} · scanning ${prepSecs(b.scan_ms)} · building ${prepSecs(b.build_ms)} · ${prepSecs(b.elapsed_ms)} in all`;
@@ -12052,7 +12906,15 @@ async function prepFinished(b){
     // null = the refresh failed or was superseded; it has already written batch-msg.
     if(n!==null) msg("batch-msg", n>0 ? `${n} transaction${n===1?" is":"s are"} already prepared and awaiting signature` : "nothing left to prepare — see the status below", n===0);
   }
-  if(b && +b.failed){ const f=+b.failed; msg("batch-msg",`${f} transaction${f===1?" was":"s were"} not prepared — open ${f===1?"its line":"their lines"} under Preparing for the reason, then press Prepare transactions again`); toast(`${f} not prepared — see Preparing`,"err",6500); }
+  if(b && +b.failed){
+    const f=+b.failed, spent=(b.items||[]).filter(it=>it.status==="failed" && it.cause===PREP_COIN_SPENT).length, other=f-spent;
+    const again=n=>`open ${n===1?"its line":"their lines"} under Preparing for the reason, then press Prepare transactions again`;
+    // D157: preparing again cannot help a transaction whose coin is spent; the way out is said here.
+    const oneOf=spent===1 && (b.items||[]).some(it=>it.cause===PREP_COIN_SPENT && +it.inputs>1);
+    const wayOut=`${oneOf?"one of its coins was":spent===1?"its coin was":"their coins were"} spent outside this migration after the last scan. Reset the plan (Edit plan…), scan the source, plan again.`;
+    msg("batch-msg", !spent ? `${f} transaction${f===1?" was":"s were"} not prepared — ${again(f)}`
+      : `${spent} transaction${spent===1?" was":"s were"} not prepared: ${wayOut}`+(other?` ${other} more ${other===1?"was":"were"} not prepared for another reason: ${again(other)}.`:"")); toast(`${f} not prepared — see Preparing`,"err",6500);
+  }
   await loadSign();
 }
 // On entering Sign (and after every refresh of it): pick a running batch back up — a reload
@@ -12146,7 +13008,7 @@ function renderStartCard(el, st){
   }else if(el.id==="start-card-7"){
     html=`<p class="c-hint" style="margin:0">${esc(why)} <button type="button" class="linkish" disabled title="Sign every transaction first" style="padding:0">Review &amp; start →</button> is a separate step; nothing is sent from here.</p>`;
   }else if(p.can_start && pv){
-    const routeReady = !lastChainStatus || ((lastChainStatus.electrum?.ok !== false) && (!lastChainStatus.broadcast?.split || lastChainStatus.broadcast?.electrum?.ok !== false) && (!(lastChainStatus.transport==="tor" || lastChainStatus.broadcast?.split) || !!lastChainStatus.transport_verified));
+    const routeReady = !lastChainStatus || (!noServerYet(lastChainStatus) && (lastChainStatus.electrum?.ok !== false) && (!lastChainStatus.broadcast?.split || lastChainStatus.broadcast?.electrum?.ok !== false) && (!(lastChainStatus.transport==="tor" || lastChainStatus.broadcast?.split) || !!lastChainStatus.transport_verified));
     html=`<div class="rw pf-launch-row"><div class="pf-launch-copy"><div class="h3 ${routeReady?"ok":"wn"}">${routeReady?"All four checks are ready.":`All ${total} signed and held · review Route before Start.`}</div><p class="sub" style="margin-top:2px">Timing and amount variation reduces casual linkage; it is not CoinJoin and does not hide the transaction graph. Start shows the full privacy limits once more before the clock begins.</p></div><button type="button" class="btn wb-start pf-start-btn" onclick="startMigration(this)"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-play"/></svg><span data-busy-lbl>Start migration…</span></button></div><div id="${el.id}-msg"></div>`;
   } else {
     html=`<div class="rw pf-launch-row"><div class="pf-launch-copy"><div class="h3 wn">Not started</div><p class="sub" style="margin-top:2px">${esc(why)} Sign every transaction in sign, then press Start — nothing is sent before that.</p></div><button type="button" class="btn off pf-start-btn" disabled title="${esc(why)}"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-play"/></svg><span>Start migration…</span></button></div><div id="${el.id}-msg"></div>`;
@@ -12160,6 +13022,7 @@ function renderStartCard(el, st){
 }
 function startRouteSummary(chain){
   if(!chain) return "Saved connection";
+  if(noServerYet(chain)) return NO_SERVER_YET;
   const bc=chain.broadcast||{}, isTor=(chain.transport||"")==="tor", isLocal=!!chain.electrum_local && (chain.transport||"")==="local node";
   if(bc.split){
     const n=(bc.pool||[]).length;
@@ -12180,7 +13043,7 @@ async function startMigration(btn){
   ];
   const ok=await dlg({title:"Start the migration?",
     summary,
-    body:"The schedule's clock starts now: the first send goes out inside its send window and the rest follow at their planned gaps. Keep this app running; you can close the browser and lock the vault. Start cannot be undone — you can still pause the engine, or reset the plan as long as nothing has reached the network.\n\nPrivacy limits. " + PRIVACY_LIMITS_TEXT,
+    body:"The schedule's clock starts now: the first send goes out inside its send window and the rest follow at their planned gaps. "+(inDockerVersion()?"Keep this computer on and awake: while it is off or asleep, nothing is sent. You":"Keep this app running; you")+" can close the browser and lock the vault. Start cannot be undone — you can still pause the engine, or reset the plan as long as nothing has reached the network.\n\nPrivacy limits. " + PRIVACY_LIMITS_TEXT,
     okText:"Start migration",
     cancelText:"Cancel"});
   if(!ok) return;
@@ -12220,12 +13083,14 @@ function schedulePlanPreview(){
   previewTimer=setTimeout(()=>loadDialPreview(false), 350);
 }
 function dialMoved(v){ if(wizLockedAt()) return; document.getElementById("dial-v").textContent=v; renderDialPreview(); }
+// The "Smallest output · 0.0005 BTC" line over its field is an amount too (D150).
+function minOutputEcho(){ const el=document.getElementById("min-output-summary"); if(el) amtSet(el, Number(el.textContent)*1e8); }
 function feeInputsChanged(){
   if(wizLockedAt()) return;
   document.getElementById("plan-gen-msg").textContent="";
   document.getElementById("min-output-box").classList.toggle("hidden", wholeCoinsChecked());
   const minEl=document.getElementById("min-output"), minLbl=document.getElementById("min-output-summary");
-  if(minEl && minLbl) minLbl.textContent=minEl.value.trim() || "0.0005";
+  if(minEl && minLbl){ minLbl.textContent=minEl.value.trim() || "0.0005"; minOutputEcho(); }
   schedulePlanPreview();
 }
 // D109: the smallest output of a split coin, in sats (the field is in BTC). Empty = the
@@ -12254,17 +13119,23 @@ async function renderPlanScope(){
     scopeRows=ws.map(w=>{ const u=utxoCache.filter(x=>x.wallet_id===w.id && !x.planned);
       return {id:w.id, script_type:w.script_type, account:w.account||0, path:w.path||"", coins:u.length, sats:u.reduce((a,x)=>a+x.amount_sats,0)}; });
   }catch(_){ scopeRows=[]; }
+  drawPlanScope();
+}
+// The accounts list, from the rows last read.
+function drawPlanScope(){
+  const box=document.getElementById("plan-scope"); if(!box) return;
   const live=new Set(scopeRows.map(r=>r.id));
   wiz.scopeOff=new Set([...wiz.scopeOff].filter(id=>live.has(id)));
+  renderKeyControls();
   if(scopeRows.length<2){ box.className="card hidden"; box.innerHTML=""; return; }
   const locked=!!wizLockedAt();
   box.className="card"+(locked?" wz-sec-locked":"");
   box.innerHTML=`<div class="ch"><h2 class="h2">Accounts in this plan</h2><span class="sub">all ticked = one plan for the whole wallet</span></div>
     <div class="g opt2" style="gap:8px" role="group" aria-label="Source accounts in this plan">`+
-    scopeRows.map(r=>`<label class="cc"><input type="checkbox" ${wiz.scopeOff.has(r.id)?"":"checked"} ${locked?"disabled":""} onchange="scopeToggle(${+r.id},this.checked)"><span><span class="h3">${r.script_type==="wsh"?`Multisig · ${esc(r.path)}`:`${esc(stLabel(r.script_type))} · account ${esc(r.account)}`}</span><span class="sub">${r.script_type==="wsh"?"signed in Sparrow":`<span class="num">${esc(r.path)}</span>`} · ${r.coins} coin${r.coins===1?"":"s"}, ${esc(satsToBtc(r.sats))} BTC</span></span></label>`).join("")+
+    scopeRows.map(r=>`<label class="cc"><input type="checkbox" ${wiz.scopeOff.has(r.id)?"":"checked"} ${locked?"disabled":""} onchange="scopeToggle(${+r.id},this.checked)"><span><span class="h3">${r.script_type==="wsh"?`Multisig · ${esc(r.path)}`:`${esc(stLabel(r.script_type))} · account ${esc(r.account)}`}</span><span class="sub">${r.script_type==="wsh"?"signed in Sparrow":`<span class="num">${esc(r.path)}</span>`} · ${r.coins} coin${r.coins===1?"":"s"}, ${cAmt(r.sats,`${esc(satsToBtc(r.sats))} BTC`)}</span></span></label>`).join("")+
     `</div><details class="why"><summary>why</summary><p class="field-help">Untick down to one account to migrate it alone; complete it, then create the next plan. Coins of different accounts never share a transaction.</p></details>`;
 }
-function scopeToggle(id,on){ if(wizLockedAt()) return; if(on) wiz.scopeOff.delete(id); else wiz.scopeOff.add(id); feeInputsChanged(); }
+function scopeToggle(id,on){ if(wizLockedAt()) return; if(on) wiz.scopeOff.delete(id); else wiz.scopeOff.add(id); renderKeyControls(); feeInputsChanged(); }
 function scopeWalletIds(){
   if(scopeRows.length<2 || !wiz.scopeOff.size) return null;
   return scopeRows.filter(r=>!wiz.scopeOff.has(r.id)).map(r=>r.id);
@@ -12287,6 +13158,7 @@ async function loadDialPreview(refreshFee){
   try{
     const body={dials:"all",whole_coins:wholeCoinsChecked()};
     const minOut=minOutputSats(); if(minOut!==null) body.min_output_sats=minOut;
+    if(keyFirstOn()) body.key_visible_first=true;
     const selected=coinSelectionBody(); if(selected) body.selected_outpoints=selected;
     const scope=scopeWalletIds();
     if(scope){ if(!scope.length) throw new Error("Select at least one source account."); body.source_wallet_ids=scope; }
@@ -12388,28 +13260,29 @@ function renderDialPreview(){
   const typ=dialTypical(d), rg=d.completion_range_secs;
   const firstSecs=isNum(d.first_window_typical_secs)?+d.first_window_typical_secs:+d.first_window_offset_secs;
   const rangeSub=Array.isArray(rg)?` · usually ${esc(spanRange(+rg[0],+rg[1]))} (8 of 10 draws)`:"";
-  const outSub=whole?"1 per coin · whole coins"
+  const outSub=whole?"1 per transaction · whole coins"
     :(Array.isArray(d.outputs_per_tx_range)&&d.outputs_per_tx_range.length===2
-      ?(d.outputs_per_tx_range[0]===d.outputs_per_tx_range[1]?`${d.outputs_per_tx_range[0]} per coin`:`${d.outputs_per_tx_range[0]} to ${d.outputs_per_tx_range[1]} per coin`)
-      :`${(outs/Math.max(1,n)).toFixed(1)} per coin on average`);
-  const feeSub=`${esc(String(+d.fee_pct))}% of ${esc(satsToBtc(+d.total_input_sats))} BTC${usdText(+d.total_fee_sats)?` · ${esc(usdText(+d.total_fee_sats))}`:""}`;
-  const estRow=(k,v,sub)=>`<div class="est-row"><div class="est-row-top"><span class="est-row-k">${k}</span><span class="sp"></span><span class="est-row-v">${v}</span></div><div class="est-row-sub">${sub}</div></div>`;
+      ?(d.outputs_per_tx_range[0]===d.outputs_per_tx_range[1]?`${d.outputs_per_tx_range[0]} per transaction`:`${d.outputs_per_tx_range[0]} to ${d.outputs_per_tx_range[1]} per transaction`)
+      :`${(outs/Math.max(1,n)).toFixed(1)} per transaction on average`);
+  const feeSub=`${esc(String(+d.fee_pct))}% of ${cAmt(+d.total_input_sats,`${esc(satsToBtc(+d.total_input_sats))} BTC`)}${usdSlot(+d.total_fee_sats,{pre:" · "})}`;
+  const estRow=(k,v,sub,attrs="")=>`<div class="est-row"><div class="est-row-top"><span class="est-row-k">${k}</span><span class="sp"></span><span class="est-row-v"${attrs}>${v}</span></div><div class="est-row-sub">${sub}</div></div>`;
   const rowsHtml=
-    estRow("Transactions", `${n}<span class="sr-only"> ${n===1?"transaction":"transactions"}</span>`, "one coin each · coins are never combined")
+    estRow("Transactions", `${n}<span class="sr-only"> ${n===1?"transaction":"transactions"}</span>`, "coins on one address move together · coins on different addresses never do")
     +estRow("Outputs", `${outs}`, outSub)
-    +estRow("Fees", `${(+d.total_fee_sats).toLocaleString()} <span class="st xs">sats</span>`, feeSub)
+    +estRow("Fees", `${(+d.total_fee_sats).toLocaleString()} <span class="st xs">sats</span>`, feeSub, amtAttrs(+d.total_fee_sats,{usd:"near"}))
     +estRow("Heuristic score", `${(+d.privacy_score).toFixed(2)} <span class="st xs">/ 1.0</span>`, "a heuristic · not anonymity");
   const notes=[];
-  if(unc.count) notes.push(`<div class="note wn est-note">${EST_ALERT_SVG}<span>Set aside: ${+unc.count} unconfirmed coin${unc.count===1?"":"s"} (${(+unc.sats).toLocaleString()} sats). Never planned until mined; sync again after the next block.</span></div>`);
-  if(une.count) notes.push(`<div class="note wn est-note">${EST_ALERT_SVG}<span>Skipped: ${+une.count} coin${une.count===1?"":"s"} (${(+une.sats).toLocaleString()} sats) — uneconomical at this fee rate; each would lose more than ${esc(String(+p.coin_fee_limit_pct||20))}% to fees, so it stays on the old seed.</span></div>`);
+  if(unc.count) notes.push(`<div class="note wn est-note">${EST_ALERT_SVG}<span>Set aside: ${+unc.count} unconfirmed coin${unc.count===1?"":"s"} (${cAmt(+unc.sats,`${(+unc.sats).toLocaleString()} sats`)}). Never planned until mined; sync again after the next block.</span></div>`);
+  if(une.count) notes.push(`<div class="note wn est-note">${EST_ALERT_SVG}<span>Skipped: ${+une.count} coin${une.count===1?"":"s"} (${cAmt(+une.sats,`${(+une.sats).toLocaleString()} sats`)}) — uneconomical at this fee rate; each would lose more than ${esc(String(+p.coin_fee_limit_pct||20))}% to fees, so it stays on the old seed.</span></div>`);
   if(customSubset) notes.push(`<div class="note wn est-note">${EST_ALERT_SVG}<span>Custom selection active (${sel.size} of ${avail.length} available coins) — hand-picked inputs can re-link clusters.</span></div>`);
   if(d.fee_over_limit) notes.push(`<div class="note wn est-note">${EST_ALERT_SVG}<span>Fees are ${esc(String(+d.fee_pct))}% of the amount — above the ${esc(String(+p.fee_limit_pct||10))}% guard. Creating this plan will be refused unless you set a custom fee range on purpose.</span></div>`);
-  const heroHtml=`<div class="est-hero"><div class="fig">≈ ${esc(fmtSpan(typ))}</div><div class="sub">to finish${rangeSub} · first send ≈ ${esc(fmtSpan(firstSecs))} after Start</div></div>`;
+  const keyLine=keyLeavesLine(d.last_key_visible_secs);
+  const heroHtml=`<div class="est-hero"><div class="fig">≈ ${esc(fmtSpan(typ))}</div><div class="sub">to finish${rangeSub} · first send ≈ ${esc(fmtSpan(firstSecs))} after Start</div>${keyLine}</div>`;
   el.innerHTML=heroHtml+rowsHtml+notes.join("");
-  syncPlanDockBar("ready", {n, typ, html:`<div class="xs st" style="padding-bottom:6px">to finish${rangeSub} · first send ≈ ${esc(fmtSpan(firstSecs))} after Start</div>${rowsHtml}${notes.join("")}`});
+  syncPlanDockBar("ready", {n, typ, html:`<div class="xs st" style="padding-bottom:6px">to finish${rangeSub} · first send ≈ ${esc(fmtSpan(firstSecs))} after Start${keyLine}</div>${rowsHtml}${notes.join("")}`});
   syncPlanPhoneSummary();
   guide.innerHTML=dialGuidance(p, d);
-  document.getElementById("plan-choice-summary").innerHTML=`Pace ${dial} of 10 · ${whole?"whole coins":isNum(p.min_output_sats)&&+p.min_output_sats>546?`split outputs, none under ${esc(satsToBtc(+p.min_output_sats))} BTC`:"split outputs"} · ${dialFeeBasis(p,false)}`;
+  document.getElementById("plan-choice-summary").innerHTML=`Pace ${dial} of 10 · ${whole?"whole coins":isNum(p.min_output_sats)&&+p.min_output_sats>546?`split outputs, none under ${cAmt(+p.min_output_sats,`${esc(satsToBtc(+p.min_output_sats))} BTC`)}`:"split outputs"}${p.key_visible_first?" · key-visible coins first":""} · ${dialFeeBasis(p,false)}`;
   wbTradeChart();
 }
 // "Day X of N" (D125): calendar days, the day of Start = day 1, to the day the last window
@@ -12422,6 +13295,14 @@ function planDays(from, end, now){
 }
 // A plan's length from Start (or its start) to the last window's close (D125).
 function planFromStart(d){ return Math.max(0,(+d.end_unix||0)-(+(d.started_at||d.plan_created_at)||+d.start_unix||0)); }
+// "about 2 days": one unit, for a time that is only typical. Paces run from half an hour to weeks.
+function fmtAbout(secs){
+  const H=3600, D=86400, say=(n,unit)=>`about ${n} ${unit}${n===1?"":"s"}`;
+  return secs>=1.5*D?say(Math.round(secs/D),"day"):secs>=1.5*H?say(Math.round(secs/H),"hour"):say(Math.max(1,Math.round(secs/60)),"minute");
+}
+// When the last Key visible coin usually leaves (key-exposure 09): the server's number, from the
+// usual range's own simulated schedules. Nothing without such a coin, or in a plan from before.
+function keyLeavesLine(secs){ return isNum(secs)?`<p class="est-key">Last key-visible coin leaves in ${fmtAbout(+secs)}.</p>`:""; }
 // The typical length a pace gives (D125), or the dry run's on an answer without it.
 function dialTypical(d){ return isNum(d.completion_typical_secs)?+d.completion_typical_secs:+d.completion_offset_secs; }
 // One sentence of guidance, derived from the preview numbers — never hardcoded.
@@ -12430,17 +13311,18 @@ function dialGuidance(p, d){
   const parts=[];
   if(+d.dial<10){
     const extra=Math.max(0,(+hi.total_fee_sats)-(+d.total_fee_sats));
-    parts.push(`Pace ${+d.dial} usually finishes in ≈ ${esc(fmtSpan(dialTypical(d)))}; pace 10 would take ≈ ${esc(fmtSpan(dialTypical(hi)))} ${extra?`for ${extra.toLocaleString()} sats more`:"for the same fee"}.`);
+    parts.push(`Pace ${+d.dial} usually finishes in ≈ ${esc(fmtSpan(dialTypical(d)))}; pace 10 would take ≈ ${esc(fmtSpan(dialTypical(hi)))} ${extra?`for ${cAmt(extra,`${extra.toLocaleString()} sats`)} more`:"for the same fee"}.`);
   }else{
     const saved=Math.max(0,(+d.total_fee_sats)-(+lo.total_fee_sats));
-    parts.push(`Pace 10 usually finishes in ≈ ${esc(fmtSpan(dialTypical(d)))}; pace 1 would finish in ≈ ${esc(fmtSpan(dialTypical(lo)))} ${saved?`for ${saved.toLocaleString()} sats less`:"for the same fee"}.`);
+    parts.push(`Pace 10 usually finishes in ≈ ${esc(fmtSpan(dialTypical(d)))}; pace 1 would finish in ≈ ${esc(fmtSpan(dialTypical(lo)))} ${saved?`for ${cAmt(saved,`${saved.toLocaleString()} sats`)} less`:"for the same fee"}.`);
   }
   parts.push(`<b>Pick the highest pace you can keep the app running for.</b>`);
-  if(p.output_shape==="whole") parts.push(`Whole coins: every coin moves as one output — amounts are not decorrelated.`);
-  else if(+p.utxo_count===1) parts.push(`One coin: the pace only changes when it goes out.`);
+  const smallest=+(isNum(d.smallest_send_sats)?d.smallest_send_sats:p.smallest_utxo_sats)||0;
+  if(p.output_shape==="whole") parts.push(`Whole coins: every transaction pays one output — amounts are not decorrelated.`);
+  else if(+d.tx_count===1) parts.push(`${+p.utxo_count===1?"One coin":"One transaction"}: the pace only changes when it goes out.`);
   if(d.fee_over_limit) parts.push(`<b>⚠ Fees are ${esc(String(+d.fee_pct))}% of the amount — above the ${esc(String(+p.fee_limit_pct||10))}% guard: creating this plan will be refused.</b> Set a manual fee range below to override deliberately, or wait for lower fees.`);
   else if(+d.fee_pct>=1) parts.push(`⚠ Fees are ${esc(String(+d.fee_pct))}% of the amount — consider a lower fee rate.`);
-  else if(+p.smallest_utxo_sats>0 && (+p.extra_output_cost_sats)*3 > (+p.smallest_utxo_sats)*0.01) parts.push(`Your smallest coin (${(+p.smallest_utxo_sats).toLocaleString()} sats) loses a larger share to fees when it is split into several outputs; keeping coins whole avoids that.`);
+  else if(smallest>0 && (+p.extra_output_cost_sats)*3 > smallest*0.01) parts.push(`Your smallest ${isNum(d.smallest_send_sats)?"transaction":"coin"} (${cAmt(smallest,`${smallest.toLocaleString()} sats`)}) loses a larger share to fees when it is split into several outputs; keeping coins whole avoids that.`);
   return parts.join(" ");
 }
 
@@ -12451,7 +13333,6 @@ const satsToBtc = s => (s/1e8).toFixed(8).replace(/\.?0+$/,"");
 const isNum = v => v!==null && v!==undefined && Number.isFinite(+v);
 const btcNum = (v, unk="?") => isNum(v) ? satsToBtc(+v) : unk;
 const btcOr = (v, unk="unknown") => isNum(v) ? satsToBtc(+v)+" BTC" : unk;
-const satsOr = (v, unk="unknown") => isNum(v) ? (+v).toLocaleString()+" sats" : unk;
 const partialNote = d => d && d.amounts_complete===false ? ` (partial — ${+d.unknown_amount_txs} tx with unknown amounts)` : "";
 // Full-precision BTC with the ₿ sign — the UTXO table's primary amount format (exact sats
 // stay visible as secondary text; privacy-tool users check them).
@@ -12533,7 +13414,7 @@ async function toolHwScan(btn){
   try{
     account=toolInteger("tool-tz-acct","Account number",0,2147483647);
     gap_limit=toolInteger("tool-tz-gap","Gap limit",1,200);
-    if(!hwAvailable(d.id) && !d.serverUsbFallback){
+    if(!hwAvailable(d.id) && !hwServerUsb(d)){
       msg("tool-tz-msg", hwTransportUnavailableMsg(d.id));
       return;
     }
@@ -12581,9 +13462,11 @@ function toolStatus(x){
     : '<span class="c-st queued"><i></i>unused</span>';
 }
 function toolBtc(sats){ return cBtc(sats); }
-function toolBalance(sats){ sats=Number(sats)||0; return sats?`${toolBtc(sats)} <span class="tool-sats">${sats.toLocaleString()} sats</span>`:'<span class="c-faint">—</span>'; }
+// A balance cell's content: the amount in BTC over the same in sats, as one amount. `title` is
+// hover text the amount keeps (the address rows carry the full sats count there).
+function toolBalance(sats,title){ sats=Number(sats)||0; return sats?cAmt(sats,`<span class="num">${(sats/1e8).toFixed(8)}</span> <span class="unit">BTC</span> <span class="tool-sats">${sats.toLocaleString()} sats</span>`,{title}):'<span class="c-faint">—</span>'; }
 function toolTable(addresses,scanned,used,funded,total){
-  const rows=addresses.map(x=>`<tr><td class="num tool-path">${esc(x.path)}</td><td class="tool-addr">${entityRef(x.address,"address")}</td><td>${toolStatus(x)}</td><td title="${(Number(x.balance_sats)||0).toLocaleString()} sats">${toolBalance(x.balance_sats)}</td></tr>`).join("");
+  const rows=addresses.map(x=>`<tr><td class="num tool-path">${esc(x.path)}</td><td class="tool-addr">${entityRef(x.address,"address")}</td><td>${toolStatus(x)}</td><td${Number(x.balance_sats)?"":' title="0 sats"'}>${toolBalance(x.balance_sats,`${(Number(x.balance_sats)||0).toLocaleString()} sats`)}</td></tr>`).join("");
   return `<div class="c-table-wrap"><table class="c-table tool-table"><thead><tr><th>Path</th><th>Address</th><th>Status</th><th>Balance</th></tr></thead><tbody>${rows}</tbody>
     <tfoot><tr><td>Total</td><td><b>${+scanned}</b> scanned · <b>${+used}</b> used · <b>${+funded}</b> funded</td><td></td><td>${toolBalance(total)}</td></tr></tfoot></table></div>`;
 }
@@ -12596,11 +13479,11 @@ function renderHwScan(r){
       ${a.truncated?'<p class="err">The scan hit the per-branch cap before the unused gap — results are incomplete.</p>':""}
     </details>`).join("") || '<p class="c-faint">No accounts returned.</p>';
 }
-function renderXpubScan(r,scan=null){
+function renderXpubScan(r,scan=null,at=new Date()){
   const out=document.getElementById("tool-result");
   const branch=scan?({both:"receive and change branches",0:"receive branch 0/*",1:"change branch 1/*"}[scan.sub_path]||`sub-path ${scan.sub_path}`):"";
   const facts=[branch, scan?`stopped after ${scan.gap_limit} unused address${scan.gap_limit===1?"":"es"} in a row`:"", scan&&scan.took_ms>=1000?`${Math.round(scan.took_ms/1000)} s through your node`:"through your node", "this did not import a wallet"].filter(Boolean).join(" · ");
-  const verdict=`<div class="tool-verdict"><div><div class="t">${+r.scanned} address${+r.scanned===1?"":"es"} checked · ${+r.used} used · ${+r.funded} funded · ${toolBtc(r.total_balance_sats)}</div><div class="d">${esc(facts)}.</div></div><span class="c-faint num">scanned ${esc(new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}))}</span></div>`;
+  const verdict=`<div class="tool-verdict"><div><div class="t">${+r.scanned} address${+r.scanned===1?"":"es"} checked · ${+r.used} used · ${+r.funded} funded · ${toolBtc(r.total_balance_sats)}</div><div class="d">${esc(facts)}.</div></div><span class="c-faint num">scanned ${esc(at.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}))}</span></div>`;
   out.innerHTML=verdict+toolTable(r.addresses||[],r.scanned,r.used,r.funded,r.total_balance_sats)
     +(r.truncated?'<p class="err">The scan hit the per-branch cap before the unused gap — results are incomplete.</p>':"")
     +'<p class="c-hint">Copy any address with its control; with your own explorer set under Settings, each one also gets a Local mempool link.</p>';
@@ -12619,12 +13502,16 @@ function paceWinCompact(open, close){
   const d1=cDay(open), d2=cDay(close);
   return d1===d2 ? `${d1} ${cHM(open)}–${cHM(close)}` : `${d1} ${cHM(open)}–${d2} ${cHM(close)}`;
 }
+const PACE_ORDER_SHUFFLED=document.getElementById("pace-order").textContent; // as the page is served
 function paceSends(n){ return `${+n} ${+n===1?"send":"sends"}`; }
 async function loadPace(){
   const p=await api("/plan/pace");
   pace.info=p; pace.shown=null;
   document.getElementById("pace-dial").value=p.dial;
   document.getElementById("pace-sub").textContent=p.can_change?`the ${paceSends(p.waiting)} still waiting`:"nothing to move now";
+  document.getElementById("pace-order").textContent=p.order==="key_visible_first"
+    ?"when each waiting send goes out. Key-visible coins still go first, in a shuffled order; then the rest, shuffled."
+    :PACE_ORDER_SHUFFLED;
   const keep=[];
   if(p.changed_at) keep.push(`Created at pace ${+p.original_dial}; changed to ${+p.dial} on ${paceWhen(+p.changed_at)}.`);
   if(+p.in_flight) keep.push("A send is going out right now: apply in a minute, once it has settled.");
@@ -12677,8 +13564,9 @@ function paceSchedule(r,v){
   const headText=one
     ? `This schedule: the send goes out ${esc(paceWhen(d.first_send_at))} (its window closes ${esc(paceWhen(d.last_window_closes_at))}).`
     : `This schedule: first send ${esc(paceWhen(d.first_send_at))}, last send ${esc(paceWhen(d.last_send_at))} (its window closes ${esc(paceWhen(d.last_window_closes_at))}).`;
-  const curWaiting=(overviewSnapshot?.txs||[]).filter(t=>t.state==="signed" && !t.address_used).sort((a,b)=>a.not_before-b.not_before);
-  const hasOld=curWaiting.length===d.sends.length && curWaiting.every(t=>+t.not_before>0 && +t.not_after>0);
+  // The order is drawn, so each new window is paired with its own send, not with the row's place.
+  const waitingById=new Map((overviewSnapshot?.txs||[]).map(t=>[+t.id,t])), curWaiting=d.sends.map(w=>waitingById.get(+w.id));
+  const hasOld=curWaiting.every(t=>t && +t.not_before>0 && +t.not_after>0);
   const colsHead=hasOld
     ? `<div class="pace-sends-head sr xs st"><span>#</span><span>today's window</span><span>new window</span></div>`
     : `<div class="pace-sends-head sr sr-2col xs st"><span>#</span><span>new window</span></div>`;
@@ -12835,7 +13723,14 @@ let currentVaultName=null;
 let vaultOpenedByName={};
 // ---------- vault gate (welcome screen) ----------
 let selectedVault = null;
-async function vaultStatus(){ try{ return await api("/vault/status"); }catch(e){ return {unlocked:false}; } }
+async function vaultStatus(){
+  try{
+    const s=await api("/vault/status");
+    // Automatic continue, as the server runs with it: Help and the vault list say what a restart does.
+    document.body.classList.toggle("continues", s.keep_sending_after_restart===true);
+    return s;
+  }catch(e){ return {unlocked:false}; }
+}
 // Names are suggestions, not secrets. Generate locally without using wallet or device data.
 function suggestVaultName(replace=false){
   const input=document.getElementById("create-name");
@@ -12860,50 +13755,116 @@ document.querySelector(".welcome-tabs").addEventListener("keydown",e=>{
   const tab=e.key==="Home"?"open":e.key==="End"?"create":e.target.id==="vault-tab-open"?"create":"open";
   vaultTab(tab); document.getElementById("vault-tab-"+tab).focus();
 });
-function showWelcome(on){
-  if(on){
-    if(typeof closePace==="function") closePace();
-    ++viewGeneration; ++overviewRequest; overviewSnapshot=null; overviewFilter="all"; reviewReady=false;
-    // The gate can be reached WITHOUT a reload (the vault was locked from another tab):
-    // every per-vault view must go, including the Sign step's work card (PSBT, inputs, outputs, swId) — otherwise the
-    // next vault's tx with the same numeric id inherits the previous vault's transaction
-    // under "verify these values in your signer" (review 2026-10-04 #3).
-    clearPlanViews();
-    // The coin choice and the list's filters were made for the vault that closed: the next
-    // one starts with every coin moving and nothing typed (first-box-run 14).
-    wiz.coinSelection="all"; wiz.selectedUtxos=new Set(); wiz.selectedBy=null; utxoCache=[]; coinFilter="all";
-    for(const id of ["cf-from","cf-to","uf-conf","uf-type","uf-addr"]) document.getElementById(id).value="";
-    // The closed vault's connection test ends here: no late answer and no Tor retry of it may
-    // stand for the vault opened next.
-    ++torProbeSeq; if(torRetryTimer){ clearTimeout(torRetryTimer); torRetryTimer=null; }
-    connPollStop(); connChecks=null;
-    obSendSaved=false; connReadOpen=false; wzSetSend(""); connState="unknown"; connTestedAt=0; connReport=null; lastChainStatus=null; wzConnDirty=false; savedConnectionForm=null; savedConnectionValues=null; clearDetectedNodes(); onboardingCompleted=true; onboardingStep=1; onboardingSaving=false; resetOnboardingStep2Form(); oldImportOpen=false; newImportOpen=false; oldImportIntent="replace"; walletsState=null; walletsRows={old:[],new:[]}; hwLastConnectedInfo=null; hwClearPolicyRegistrations(); srcMsLast=null; msLast=null; srcDiscovery=null;
-    const vdm=document.getElementById("new-verify-device-msg"); if(vdm) vdm.replaceChildren();
-    lsResetWaitSlots();
-    const trackN=document.getElementById("track-n"); if(trackN) trackN.textContent="—";
-    activityData=null; activityRenderKey=""; activityPinned=true; activityLevel="all"; activityKind=""; activityMoreKindsOpen=false;
-    const evSearch=document.getElementById("ev-search"); if(evSearch) evSearch.value="";
-    const evLines=document.getElementById("ev-lines"); if(evLines) evLines.value="200";
-    // D110: the closed vault's price goes too — no refresh keeps running, and the next vault
-    // starts without dollar values until its own setting is read.
-    clearTimeout(priceTimer); priceTimer=null; priceInfo=null; priceSetting=null;
-    for(const id of ["tool-result","tool-tz-result","tool-msg","tool-tz-msg","activity-list","activity-status","activity-export-status","sends-list","sends-verdict","health-verdict","contacts-list","term-sends-count","term-servers-count","term-count-total","term-log-count","activity-fact-since","activity-fact-sends","activity-fact-servers","activity-fact-last","activity-lvl-all","activity-lvl-problem","activity-lvl-note","activity-lvl-info"]){const el=document.getElementById(id);el.replaceChildren();delete el.dataset.renderKey;}
-    syncToolResultsVisibility();
-    sendsData=null;
-    const probEl=document.getElementById("term-count-problem");
-    probEl.innerHTML='<b class="num">—</b> errors';
-    delete probEl.dataset.renderKey;
-    const warnEl=document.getElementById("term-count-attention");
-    warnEl.textContent="— warnings";
-    delete warnEl.dataset.renderKey;
-    syncActivityFilterUI();
-    setTermTab("log");
-    clearVizViews();
+// ---------- a closed vault leaves nothing on the page (D151) ----------
+// The parts of the page that only ever show a vault: the screens, the two drawers, the
+// connection popover, and in the frame the migration chip and the connection badges. A copy of each is taken as the page was served, before any answer has
+// arrived (at the end of this script), and `forgetVault` puts them back as that copy has
+// them. So nothing drawn for a vault has to be listed here to go with it: a new card, row
+// or estimate is emptied because it was not there when the page was served.
+const VAULT_REGIONS=["main-content","pace-scrim","pace-card","tx-inspector-scrim","tx-inspector","connection-popover","mig-chip","sidebar-health","rail-node-btn","rail-tor-btn","phone-health-btn"];
+let servedRegions=null;
+function keepRegionsAsServed(){ servedRegions=VAULT_REGIONS.map(id=>document.getElementById(id).cloneNode(true)); }
+// One element put back as its served copy has it: its attributes, what its control holds,
+// its text. Children that are still the served ones (same kind, same id, same order) are
+// the same elements afterwards, so whatever the page bound to them at load still holds.
+// Children drawn since (any other shape) are replaced by copies of the served ones.
+function putBackAsServed(el, served){
+  for(const a of [...el.attributes]) if(!served.hasAttribute(a.name)) el.removeAttribute(a.name);
+  for(const a of served.attributes) if(el.getAttribute(a.name)!==a.value) el.setAttribute(a.name,a.value);
+  if(el.tagName==="INPUT"){ el.value=el.defaultValue; el.checked=el.defaultChecked; el.indeterminate=false; }
+  else if(el.tagName==="TEXTAREA") el.value=el.defaultValue;
+  const now=[...el.childNodes], then=[...served.childNodes];
+  const asServed=now.length===then.length && now.every((n,i)=>n.nodeType===then[i].nodeType && (n.nodeType!==1 || (n.tagName===then[i].tagName && n.id===then[i].id)));
+  if(!asServed) el.replaceChildren(...then.map(n=>n.cloneNode(true)));
+  else now.forEach((n,i)=>{ if(n.nodeType===1) putBackAsServed(n,then[i]); else if(n.nodeValue!==then[i].nodeValue) n.nodeValue=then[i].nodeValue; });
+  if(el.tagName==="SELECT") for(const o of el.options) o.selected=o.defaultSelected;
+}
+// The page forgets the vault it had open: called when a vault closes under the page with no
+// reload (a refused read shows the vault list), and once more as the next vault opens, so
+// that vault starts from an empty page. Three steps, in this order:
+// 1. nothing runs for the closed vault any more, and no answer asked of it is heard (`api`);
+// 2. every value the page held for it is as the page starts;
+// 3. the vault's regions are as served, and the frame around them is drawn from step 2.
+// `scripts/lint-vault-state.cjs` fails when a value this script holds is neither put back
+// here nor named there as the page's own.
+function forgetVault(){
+  // 1. Stop.
+  ++viewGeneration;
+  stopLiveUpdates(); connPollStop();
+  if(discoveryPoll){ clearInterval(discoveryPoll); discoveryPoll=null; }
+  ++torProbeSeq; if(torRetryTimer){ clearTimeout(torRetryTimer); torRetryTimer=null; }
+  clearTimeout(priceTimer); priceTimer=null;
+  clearTimeout(previewTimer); previewTimer=null;
+  clearTimeout(prepPollTimer); prepPollTimer=null;
+  if(reviewChartFrame){ cancelAnimationFrame(reviewChartFrame); reviewChartFrame=0; }
+  if(reviewChartWatch){ reviewChartWatch.disconnect(); reviewChartWatch=null; }
+  if(scanRun){ scanRun.over=true; clearInterval(scanRun.tick); }
+  if(dialogDismiss && !tokenPromptOpen) dialogDismiss();
+  for(const c of [...hwOpenClients]) hwFree(c);
+  // The views' own endings first: they move the open row's panel home and close the drawers.
+  clearPlanViews(); clearVizViews(); closePace(); toggleDrawer(false); toggleConnectionPopover(false);
+  ++reviewRequest; ++trackRequest; ++connectionRevision; ++poolDefaultsRequest; ++directoryRequest; ++activityRequest;
+  ++sendsRequest; ++overviewRequest; ++awaitingRequest; ++previewRequest; ++vizRequest; ++toolRevision.key; ++toolRevision.device;
+  // 2. Held values, in the order this script declares them.
+  vaultSession=null;
+  startViewMode="empty"; trackStatusError=false; lastChainStatus=null; startPlanDetail=null; startLastSt=null; startLastEng=null;
+  Object.assign(wiz,{step:1, status:null, maxDone:0, selectedUtxos:new Set(), selectedBy:null, selectedTogether:0, coinSelection:"all", scopeOff:new Set(), planMode:"configure", phonePlanSection:null});
+  reviewReady=false; reviewedPlanId=null; lastPlanDetail=null;
+  walletsState=null;
+  Object.assign(live,{status:null, at:0, errors:0});
+  _connTrigger=null;
+  onboardingCompleted=true; onboardingStep=1; onboardingSaving=false; obStep2Initialized=false; obExplorerTouched=false; obPriceTouched=false;
+  lsCrestReset(); lsLandfallReset(); lsLoaderFinish(); bumpScreenVisit();
+  connState="unknown"; connTestedAt=0; connChecks=null;
+  Object.assign(detectState,{report:null, busy:false, error:false, seq:detectState.seq+1, checkingSaved:false, savingUrl:null, savingPrevUrl:null, saveSeq:detectState.saveSeq+1, lastHtml:null, moreOpen:false});
+  wzConnDirty=false; directoryFeedbackKind=null; savedConnectionForm=null; savedConnectionValues=null; connReport=null; connRetryNote="";
+  obSendSaved=false; connReadOpen=false;
+  directoryPurpose="send"; wzPoolDefaultsLoaded=false; directoryData=null; directoryProbeActive=false; directoryRenderKey=null; lastDiscovery=null;
+  srcDiscovery=null; srcScanning=false; scanRun=null;
+  oldImportOpen=false; newImportOpen=false; oldImportIntent="replace"; srcMsLast=null; newKind="single"; msLast=null;
+  hwSelectedDevice="trezor"; hwLastConnectedInfo=null; hwClearPolicyRegistrations();
+  destVerify=destVerifyNew(null);
+  srcCoins=null; walletsRows={old:[],new:[]};
+  utxoCache=[]; utxoError=null; coinFilter="all"; coinsExpanded=false; coinsLastScan=null;
+  planNotes={planId:null, from:null}; reviewChartModel=null; reviewChartW=0;
+  priceInfo=null; priceSetting=null; localExplorerBase=null;
+  activityData=null; activityRenderKey=""; activityPinned=true; activityTab="log"; activityLevel="all"; activityKind=""; activityMoreKindsOpen=false;
+  if(cTipEl){ cTipEl.hidden=true; cTipEl.replaceChildren(); }
+  sendsData=null; overviewSnapshot=null; overviewFilter="all";
+  signDockTab="prep"; signDockUserPicked=false; signDockSheetOpen=false; signingMethod=null; signingPlanStarted=false;
+  signData=null; signFilter="all"; signSelectedId=null; signDefaultPicked=false; signingNowId=null; signBatch=null; signStopRequested=false;
+  signSelectedText=""; signingNowText=""; signSelectedPsbtCache.clear(); signDetailTr=null;
+  extHolding=false; psbtItems=[]; awaitingReadFailed=false;
+  prepBatch=null; prepListAt={done:0,t:0}; prepMissed=0;
+  previewFee=null; previewAll=null; previewOther=null; scopeRows=[];
+  Object.assign(pace,{info:null, card:null, shown:null, shownAt:0, trigger:null});
+  vizData=null; vizFilter="all"; vizTableKey=""; vizChartKey=""; vizInspectId=null; vizInspectFlowKey=null; vizInspectTrigger=null;
+  wbChartKey=""; startRouteTesting=false;
+  // 3. The vault's regions as served; the frame around them from the values above.
+  VAULT_REGIONS.forEach((id,i)=>putBackAsServed(document.getElementById(id), servedRegions[i]));
+  // The frame outside the regions, as served: the wizard's mark on the body, and what a
+  // dialog that was answered left on its root and on the body (an open token dialog stays).
+  document.body.classList.remove("journey-view");
+  if(!tokenPromptOpen){
+    const root=document.getElementById("modal-root");
+    for(const a of [...root.attributes]) if(a.name!=="id") root.removeAttribute(a.name);
+    if(!document.body.getAttribute("style")) document.body.removeAttribute("style");
   }
+  // What the page itself draws into those regions once it has loaded (`boot`), drawn again.
+  hwInitUi();
+  lsResetWaitSlots();
+  syncSidebarNav(); syncVaultIdentity(); syncStateGlow(null);
+}
+function showWelcome(on){
   const wasGated=document.body.classList.contains("vault-gated");
+  // The gate can be reached WITHOUT a reload (the vault was locked from another tab): the
+  // page forgets the vault that closed, and forgets once more as the next one opens (D151).
+  if(on || wasGated) forgetVault();
+  // No vault is being opened or made while the list shows again (one that closed as it
+  // opened leaves the request that opened it without an answer).
+  if(on){ currentVaultName=null; vaultOpenPending=false; vaultCreatePending=false; for(const id of ["open-vault-btn","create-vault-btn"]){ const b=document.getElementById(id); b.classList.remove("busy"); b.removeAttribute("aria-busy"); lsWaiting(b,false); } updateVaultNetworkChoice(); }
   toggleDrawer(false);
   toggleConnectionPopover(false);
-  if(on) live.errors=0;
   document.body.classList.toggle("vault-gated",on);
   if(!on && wasGated){
     lsCrestReset();
@@ -13026,8 +13987,8 @@ async function createVault(btn){
     if(p1!==p2){ msg("create-msg","passwords don't match"); return; }
     vaultCreatePending=true; updateVaultNetworkChoice();
     const r=await busy(btn, api("/vault/create",{method:"POST",body:JSON.stringify({name,password:p1,network})}));
-    msg("create-msg","vault created — "+(r.backup_note||"back up the vault file now"),true);
-    toast(`${VAULT_NETWORKS[network].label} vault "${name}" created — back up the file in vaults/`,"ok",6000);
+    msg("create-msg","vault created — "+(r.backup_note||"download a backup now"),true);
+    toast(`${VAULT_NETWORKS[network].label} vault "${name}" created — download a backup on this page, or later in Settings`,"ok",6000);
     vaultOpenedByName[name]=Math.floor(Date.now()/1000);
     hwClearPolicyRegistrations();
     currentVaultName=name;
@@ -13049,7 +14010,7 @@ async function lockVault(btn){
     const bullets = [
       "The vault stays open in this server until the plan finishes; nobody can see it without your password.",
       ...(st.keep_sending_after_restart ? [
-        "It also keeps sending after a restart or power cut: while the plan sends, this vault's key is saved on this machine (.resume) so it can open again by itself — anyone who takes the machine can read the vault, not move your coins. The key is removed when the plan finishes or is paused and closed.",
+        "It also keeps sending after a restart or power cut: while the plan sends, this vault's key is saved on this machine (.resume) so it can open again by itself. Whoever takes the machine can open that vault, read it, and send the signed transactions that still wait, all at once. They cannot move your coins anywhere else. The key is removed when the plan finishes or is paused and closed.",
       ] : []),
       "To stop it, use Pause and close in the vault list (no password needed).",
       "Unsaved form entries are discarded; reopen with your vault password.",
@@ -13088,8 +14049,10 @@ async function pauseCloseVault(name){
   const ok=await dlg({title:`Pause and close "${name}"?`,body:"The plan stops sending and the vault closes. Transactions already sent still confirm on the network. To send the rest, open the vault and press Resume. No password is needed to pause.",okText:"Pause and close"});
   if(!ok) return;
   try{
-    const r=await api("/vault/pause-close",{method:"POST",body:"{}"});
-    toast(`"${name}" paused and closed.${r.broadcast_in_flight?" A send already in flight may still finish.":""}`,"ok",6000);
+    // The request names the row that was pressed: this list can be older than the server,
+    // which pauses and closes only the vault it is told. The toast names what it closed.
+    const r=await api("/vault/pause-close",{method:"POST",body:JSON.stringify({name})});
+    toast(`"${r.name}" paused and closed.${r.broadcast_in_flight?" A send already in flight may still finish.":""}`,"ok",6000);
   }catch(e){ toast("Could not pause and close: "+e.message,"err",8000); }
   loadVaultList();
 }
@@ -13130,6 +14093,9 @@ async function init(force){
     const base=String(s.vault_path||"").split("/").pop()||"";
     currentVaultName=base.replace(/\.db$/,"")||null;
     showWelcome(false);
+    // The session this answer describes is the one the page now shows, and names in every
+    // request from here on (D156). After `showWelcome`, which forgets the vault before it.
+    vaultSession=s.generation ?? null;
     // The vault's explorer choice BEFORE anything renders references (D88): links appear
     // only once a base is known, never from a default.
     await loadExplorerSetting();
@@ -13288,11 +14254,12 @@ function renderOverview(snap){
       v==="verified"?`<b>Your funds are on the destination wallet.</b> Export the labels and check the balance in your own wallet before any cleanup.`:v==="archived"?`<b>A partial outcome, not a verified migration.</b> Check your destination wallet before trusting it.`:v==="failed"?`<b>The completion check against the chain did not pass.</b> Do not erase this vault; the check re-runs every scheduler beat.`:`<b>The outcome has not been verified yet.</b> Keep this vault and check your destination wallet.`,
       btn("Review outcome →",'onclick="ovGo(4)"'));
   }else{
+    if(connState==="none") row("plan","Node",`<b>${NO_SERVER_YET}.</b> Nothing is read or sent until you choose one.`,btn("Open Connection →",'onclick="openConnectionSettings()"'));
     if(connState==="bad") row("node","Node",`<b>The read connection failed.</b> Balances and confirmations cannot be read until it answers.`,btn("Open Connection →",'onclick="openConnectionSettings()"'));
     for(const x of failed.slice(0,4)){
       const dd=byId[x.id];
       // D124: given up with Don't send — excluded from actionable count; Retry would sign for the same addresses.
-      if(x.address_used_given_up){ row("failed","Not sent",`<b>Transaction ${txNo(x)}</b> · ${dd&&dd.input_sats!=null?cBtc(dd.input_sats):'<span class="c-faint">amount unknown</span>'} · you chose Don't send: ${esc(D124_COPY.notSentSummary)}<small>${x.exposed_at?"A server was handed it once and refused it; if it shows up in a block anyway, the app records it.":"It never left this machine."} ${esc(D124_COPY.notSentAfter)} A retry would sign it again for the same addresses, and it would stop again.</small>`); continue; }
+      if(x.address_used_given_up){ row("failed","Not sent",`<b>Transaction ${txNo(x)}</b> · ${dd&&dd.input_sats!=null?cBtc(dd.input_sats):'<span class="c-faint">amount unknown</span>'} · you chose Don't send: ${esc(D124_COPY.notSentSummary)}<small>${x.exposed_at?"A server was handed it once and refused it; if it shows up in a block anyway, the app records it.":"It never left this machine."} ${esc(forCoins(D124_COPY.notSentAfter, dd))} A retry would sign it again for the same addresses, and it would stop again.</small>`); continue; }
       const retryCopy=d128RetryCopy(!!x.exposed_at);
       row("failed","Failed",`<b>Transaction ${txNo(x)}</b> · ${dd&&dd.input_sats!=null?cBtc(dd.input_sats):'<span class="c-faint">amount unknown</span>'} · ${esc(retryCopy.status)}<small>${esc(retryCopy.summary)}</small>${x.txid?entityRef(x.txid,"tx",true):""}`,
         btn(`Retry transaction ${txNo(x)}`,`data-retry="${+x.id}" title="${esc(retryCopy.title)}"`));
@@ -13300,8 +14267,8 @@ function renderOverview(snap){
     if(failed.length>4) row("failed","Failed",`<b>${failed.length-4} more</b> failed · <button type="button" class="linkish" onclick="show('viz')">All on the Timeline →</button>`);
     for(const x of stopped.slice(0,4)){
       const dd=byId[x.id];
-      row("stopped",TX_STOPPED_LABEL,`<b>Transaction ${txNo(x)}</b> · ${dd&&dd.input_sats!=null?cBtc(dd.input_sats):'<span class="c-faint">amount unknown</span>'} · not sent: a new address it pays already has a transaction from outside this plan (${stoppedAddrs(x)})<small>Sending it would reuse that address and link this coin to that payment on-chain. ${esc(D124_COPY.stoppedKeepSchedule)} Did your new wallet's app hand this address out as a receive address?</small>`,
-        d124ActionButtonsHtml(x.id));
+      row("stopped",TX_STOPPED_LABEL,`<b>Transaction ${txNo(x)}</b> · ${dd&&dd.input_sats!=null?cBtc(dd.input_sats):'<span class="c-faint">amount unknown</span>'} · not sent: a new address it pays already has a transaction from outside this plan (${stoppedAddrs(x)})<small>${forCoins("Sending it would reuse that address and link {this coin|these coins} to that payment on-chain.", dd)} ${esc(D124_COPY.stoppedKeepSchedule)} Did your new wallet's app hand this address out as a receive address?</small>`,
+        d124ActionButtonsHtml(x.id, dd));
     }
     if(stopped.length>4) row("stopped",TX_STOPPED_LABEL,`<b>${stopped.length-4} more</b> stopped · <button type="button" class="linkish" onclick="show('viz')">All on the Timeline →</button>`);
     if(unsigned.length) row("awaiting_signature","Needs signature",`<b>${unsigned.length} ${ovPlural(unsigned.length,"transaction")}</b> ${ovPlural(unsigned.length,"needs","need")} a signature${started?" · accepted signatures follow the existing schedule":" · nothing is sent before Start"}<small>${paused?"Resume the migration first, then sign.":"Sign on your device or paste signed PSBTs. A signature sends nothing; the bytes stay in the vault until the send window."}</small>`,
@@ -13365,20 +14332,23 @@ function renderPace(snap){
   const partial=d.amounts_complete===false?' · <span class="c-faint">amounts partly unknown</span>':"";
   let note;
   if(!started) note=`≈ <span class="num">${esc(cSpan(planFromStart(d)))}</span> once started · first window opens ≈ <span class="num">+${esc(cSpan(first-(+d.plan_created_at||first)))}</span> after Start · fees planned ${cSats(v.plannedFee)}${partial}`;
-  else if(history || now>=d.end_unix) note=`<span class="num">${esc(cSpan(planFromStart(d)))}</span>, ${esc(cDayFull(from))} to ${esc(cDayFull(d.end_unix))} · <span class="num">${sent.length}</span> of ${list.length} sent · fees <span class="num">${v.fee.toLocaleString()}</span> sats${partial}`;
+  else if(history || now>=d.end_unix) note=`<span class="num">${esc(cSpan(planFromStart(d)))}</span>, ${esc(cDayFull(from))} to ${esc(cDayFull(d.end_unix))} · <span class="num">${sent.length}</span> of ${list.length} sent · fees ${cSats(v.fee)}${partial}`;
   else { const pct=Math.max(0,Math.min(100,Math.floor(100*(now-from)/Math.max(1,d.end_unix-from))));
     const [dayNo,dayCount]=planDays(from,+d.end_unix,now);
-    note=`Day <span class="num">${dayNo}</span> of ${dayCount} · <span class="num">${pct}%</span> of the schedule has passed · <span class="num">${sent.length}</span> of ${list.length} sent · fees so far <span class="num">${v.fee.toLocaleString()}</span> sats of <span class="num">${v.plannedFee.toLocaleString()}</span> planned${partial}`; }
+    note=`Day <span class="num">${dayNo}</span> of ${dayCount} · <span class="num">${pct}%</span> of the schedule has passed · <span class="num">${sent.length}</span> of ${list.length} sent · fees so far ${cSats(v.fee)} of ${cAmt(v.plannedFee,`<span class="num">${v.plannedFee.toLocaleString()}</span>`)} planned${partial}`; }
   ovSet("dash-pace",`<div class="c-chart-wrap"><svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Sends per day: confirmed, on the network, stopped, failed and still to come">${g}</svg></div><p class="ov-pace-note">${note}</p>`);
-  if(!el.dataset.tip){ el.dataset.tip="1"; cBindTip(el,r=>{ const snap2=overviewSnapshot, t=(snap2?.txs||[]).find(x=>+x.seq===+r.dataset.cTip); if(!t) return null; const when=snap2.status.started_at?cDayFull(t.not_before)+" "+cHM(t.not_before):"+"+cSpan(t.not_before-(+snap2.detail?.plan_created_at||t.not_before))+" after Start"; return `<b>Transaction ${txNo(t)}</b><br><span class="k">${esc(when)} · ${esc(txStateLabel(t))}</span>`; }); }
 }
+// The chart's hover text. Bound once, as the page loads: `#dash-pace` is a served element and
+// is still the same one after a vault closes, so a guard kept on it would be put back by
+// `forgetVault` and the listeners bound again for every vault (review 4).
+cBindTip(document.getElementById("dash-pace"), r=>{ const snap2=overviewSnapshot, t=(snap2?.txs||[]).find(x=>+x.seq===+r.dataset.cTip); if(!t) return null; const when=snap2.status.started_at?cDayFull(t.not_before)+" "+cHM(t.not_before):"+"+cSpan(t.not_before-(+snap2.detail?.plan_created_at||t.not_before))+" after Start"; return `<b>Transaction ${txNo(t)}</b><br><span class="k">${esc(when)} · ${esc(txStateLabel(t))}</span>`; });
 function renderValue(snap){
   const el=document.getElementById("dash-value"), {status:s,txs,detail:d,byId}=snap, v=planValueSplit(d,txs,byId);
   if(!d || !(s.total>0) || !v.total){ el.classList.add("hidden"); el.innerHTML=""; delete el.dataset.renderKey; return; }
   el.classList.remove("hidden");
   const parts=[["s-ok","var(--confirmed)",v.conf,"confirmed in the new wallet"],["s-net","var(--ink)",v.net,"on the network"],["s-old","var(--track)",v.old,"still in the old wallet"],["s-fee","var(--needs-you)",v.fee,"paid in fees so far"]];
   const partial=d.amounts_complete===false?` · <span class="c-faint">amounts partly unknown (${+d.unknown_amount_txs||0} ${ovPlural(+d.unknown_amount_txs||0,"transaction")})</span>`:"";
-  ovSet("dash-value",`<div class="ch ov-value-h"><h2 class="h2">Where the bitcoin is</h2><span class="sp"></span><span class="sub">${cBtc(v.total)}${cUsd(v.total)} planned · <b class="num">${v.pct}%</b> of the value has arrived${partial}</span></div><div class="c-strip ov-val-bar">${parts.map(([c,,val])=>`<i class="${c}" style="flex-grow:${Math.max(val,v.total*0.004)}"></i>`).join("")}</div><div class="c-strip-legend ov-val-grid g opt4 mta">${parts.map(([c,col,val,l])=>`<div class="stat"><span class="v">${c==="s-fee"?cSats(val):cBtc(val)}</span> <span class="k"><i class="ov-val-sq" style="background:${col}"></i>${l}</span></div>`).join("")}</div>`);
+  ovSet("dash-value",`<div class="ch ov-value-h"><h2 class="h2">Where the bitcoin is</h2><span class="sp"></span><span class="sub">${cBtc(v.total,{usd:"beside"})} planned · <b class="num">${v.pct}%</b> of the value has arrived${partial}</span></div><div class="c-strip ov-val-bar">${parts.map(([c,,val])=>`<i class="${c}" style="flex-grow:${Math.max(val,v.total*0.004)}"></i>`).join("")}</div><div class="c-strip-legend ov-val-grid g opt4 mta">${parts.map(([c,col,val,l])=>`<div class="stat"><span class="v">${c==="s-fee"?cSats(val):cBtc(val)}</span> <span class="k"><i class="ov-val-sq" style="background:${col}"></i>${l}</span></div>`).join("")}</div>`);
 }
 // The next waiting send (excluding D124 stopped txs), with live countdown, window, amount, fee,
 // and Timeline link if more waiting sends follow.
@@ -13457,12 +14427,15 @@ function renderMigration(snap){
     ["Signing",`<span class="num">${signedN}</span> of ${total} signed${unsigned?`<small>${unsigned} still ${ovPlural(unsigned,"needs","need")} you</small>`:""}`]
   ]));
   const pv=plan?.start_preview||null, split=!!chain?.broadcast?.split, pool=chain?.broadcast?.pool||[], checks=sends?.checks||null;
+  const gap=planGapLimit(plan);
   const repeats=checks&&checks.sends_with_route_recorded>0?(+checks.same_server_twice_in_a_row?`same server twice ${+checks.same_server_twice_in_a_row}×`:"no consecutive repeats"):null;
   ovSet("dash-kv-run",kv([
     started?["Ends",`${esc(cDayFull(d.end_unix))} <span class="num">${esc(cHM(d.end_unix))}</span>`]:pv?["Ends",`≈ <span class="num">${esc(cSpan(pv.last_window_closes_offset_secs))}</span> after Start`]:null,
     chain?["Sends",`${split?(pool.length>1?`<span class="num">${pool.length}</span> broadcast servers in rotation`:"one broadcast server"):"through your node"}${repeats&&split?`<small>${repeats}</small>`:""}`]:null,
     ["Confirms",`<span class="num">${+s.confirmation_depth||1}</span>, then six more watched`],
     s.address_check?["Address check",`${s.address_check.on?"on":"off"}<small>${esc(s.address_check.why||"")}</small>`]:null,
+    // D153: only once coins can be on their way (a running plan) or have arrived.
+    gap&&(started||history)?["Destination",`gap limit at least <span class="num">${gap}</span><small>or its wallet software can show fewer coins than have arrived · ${esc(GAP_LIMIT_WHERE)}</small>`]:null,
   ]));
   if(paceFoot) paceFoot.classList.toggle("hidden", !(started && !history && plan?.pace));
 }
@@ -13652,7 +14625,7 @@ function vizSummary(m){
     else if(stopped>0) parts.push(`${stopped} stopped: address used`);
     else if(toSign+toPrep>0) parts.push(`${toSign+toPrep} still to sign`);
   }
-  if(isNum(feesPlanned)) parts.push(`fees so far <span class="num">${feesPaid.toLocaleString()}</span> of <span class="num">${feesPlanned.toLocaleString()}</span> sats${partial}`);
+  if(isNum(feesPlanned)) parts.push(`fees so far ${cAmt(feesPaid,`<span class="num">${feesPaid.toLocaleString()}</span>`)} of ${cSats(feesPlanned)}${partial}`);
   document.getElementById("viz-bar-note").innerHTML=parts.join(" · ");
 }
 // ---- the schedule chart ----
@@ -13666,7 +14639,6 @@ function vizSchedule(m){
   const key=JSON.stringify(m.txs.map(t=>[t.id,t.state,!!t.address_used,t.open,t.close,t.sent_at,t.confirmed_at,t.block&&t.block.at,t.failed_at]))+"|"+m.started+"|"+(vizInspectId??"");
   if(key!==vizChartKey){ wrap.innerHTML=vizChartSvg(m); vizChartKey=key; }
   else vizMoveNow(wrap,m);
-  vizBindTips();
 }
 // Width of an axis label in the chart's own units: 11px monospace is ≈ 0.6 em a character
 // (a CJK character about twice that; the day names follow the browser's language).
@@ -13766,9 +14738,10 @@ function vizMoveNow(wrap,m){
   const W=1100, padL=40, padR=24, t0=m.from??m.start, t1=Math.max(m.end,m.now), nx=padL+Math.max(0,Math.min(1,(m.now-t0)/Math.max(1,t1-t0)))*(W-padL-padR);
   line.setAttribute("x1",nx); line.setAttribute("x2",nx); lbl.setAttribute("x",nx+7);
 }
-function vizBindTips(){
-  const body=document.getElementById("viz-body"); if(body.dataset.tips) return; body.dataset.tips="1";
-  cBindTip(body, el=>{
+// Timeline's listeners, bound once as the page loads (like the coin chart's): the containers
+// are served elements that outlive a vault, their rows are drawn into them (review 4).
+(function(){
+  cBindTip(document.getElementById("viz-body"), el=>{
     const m=vizData && vizModel(vizData); if(!m) return null;
     if(el.dataset.tx){ const tx=m.txs.find(t=>t.id===+el.dataset.tx); return tx?vizTxTip(tx,m):null; }
     if(el.dataset.send){ const s=m.sends.find(s=>+s.event_id===+el.dataset.send); return s?vizSendTip(s,m):null; }
@@ -13778,7 +14751,7 @@ function vizBindTips(){
   document.getElementById("viz-chart").addEventListener("click",e=>{ const g=e.target.closest(".viz-row"); if(g) openTxInspector(+g.dataset.tx, g); });
   document.getElementById("viz-chart").addEventListener("keydown",e=>{ if(e.key!=="Enter"&&e.key!==" ") return; const g=e.target.closest(".viz-row"); if(g){ e.preventDefault(); openTxInspector(+g.dataset.tx, g); } });
   document.getElementById("viz-chips").addEventListener("click",e=>{ const chip=e.target.closest("[data-filter]"); if(!chip) return; vizFilter=chip.dataset.filter; if(vizData) renderViz(vizData); });
-}
+})();
 function vizTxTip(tx,m){
   const win=m.started?`${cDayFull(tx.open)} ${cHM(tx.open)}–${cHM(tx.close)}`:`+${cSpan(tx.open-m.anchor)} after Start, ${cSpan(tx.close-tx.open)} long`;
   let s=`<b>Transaction ${txNo(tx)} · ${esc(vizState(tx))}</b><br><span class="k">window</span> ${esc(win)}<br>`;
@@ -13862,7 +14835,7 @@ function vizTable(m){
   const rows=document.getElementById("viz-rows");
   rows.innerHTML=shown.map(tx=>{
     const sel=vizInspectId===tx.id;
-    return `<tr class="c-row${sel?" sel":""}" data-tx="${tx.id}" tabindex="0" aria-current="${sel?"true":"false"}"><td><span class="c-st ${esc(vizClass(tx))}"><i></i>${esc(vizState(tx))}</span></td><td class="seq num">${txNo(tx)}</td><td>${vizWindowCell(tx,m)}</td><td>${vizSentCell(tx,m)}</td><td>${vizConfCell(tx,m)}</td><td>${isNum(tx.amount)?cBtc(tx.amount)+cUsd(tx.amount):'<span class="amt-unknown">unknown</span>'}</td></tr>`;
+    return `<tr class="c-row${sel?" sel":""}" data-tx="${tx.id}" tabindex="0" aria-current="${sel?"true":"false"}"><td><span class="c-st ${esc(vizClass(tx))}"><i></i>${esc(vizState(tx))}</span></td><td class="seq num">${txNo(tx)}</td><td>${vizWindowCell(tx,m)}</td><td>${vizSentCell(tx,m)}</td><td>${vizConfCell(tx,m)}</td><td>${isNum(tx.amount)?cBtc(tx.amount,{usd:"beside"}):'<span class="amt-unknown">unknown</span>'}</td></tr>`;
   }).join("")||`<tr><td colspan="6" class="c-faint">Nothing ${vizFilter==="all"?"":"here "}yet.</td></tr>`;
 }
 function vizWindowCell(tx,m){
@@ -13970,18 +14943,18 @@ function txInspectorBannerHtml(tx, m){
   const paceWord=paceDial?`pace ${paceDial}`:"the current pace";
   if(tx.state==="signed" && tx.address_used){
     return `<div class="note wn">`
-      + `<span><span class="b" style="color:inherit">Stopped right before sending.</span> An address this transaction pays has been used since the plan was made. Sending now would reuse it, and anyone reading the chain could link this coin to that payment. ${esc(D124_COPY.stoppedKeepSchedule)}</span>`
+      + `<span><span class="b" style="color:inherit">Stopped right before sending.</span> An address this transaction pays has been used since the plan was made. ${forCoins("Sending now would reuse it, and anyone reading the chain could link {this coin|these coins} to that payment.", tx)} ${esc(D124_COPY.stoppedKeepSchedule)}</span>`
       + `<div class="tx-drawer-banner-actions">`
-      + d124ActionButtonsHtml(tx.id)
+      + d124ActionButtonsHtml(tx.id, tx)
       + `</div></div>`
       + `<dl class="kv tx-stopped-kv">`
-      + `<dt>Don't send</dt><dd>${esc(D124_COPY.dontSendDetail)}</dd>`
+      + `<dt>Don't send</dt><dd>${esc(forCoins(D124_COPY.dontSendDetail, tx))}</dd>`
       + `<dt>Send anyway</dt><dd>${esc(D124_COPY.sendAnywayDetail)}</dd>`
       + `</dl>`;
   }
   if(tx.state==="failed"){
     if(givenUp){
-      return `<div class="note wn"><span><span class="b" style="color:inherit">Not sent (Don't send chosen).</span> ${esc(D124_COPY.notSentSummary.replace(/^a/, "A"))}. ${esc(D124_COPY.notSentAfter)}</span></div>`;
+      return `<div class="note wn"><span><span class="b" style="color:inherit">Not sent (Don't send chosen).</span> ${esc(D124_COPY.notSentSummary.replace(/^a/, "A"))}. ${esc(forCoins(D124_COPY.notSentAfter, tx))}</span></div>`;
     }
     const errPart=tx.last_error?` Last answer: <code>${esc(tx.last_error)}</code>.`:"";
     const headMsg=exposed
@@ -13998,7 +14971,7 @@ function txInspectorBannerHtml(tx, m){
   }
   if(tx.reorg_suspected_at){
     const bh=tx.block?`Block ${(+tx.block.height).toLocaleString()} left the chain`:"A previously confirmed block left the chain";
-    return `<div class="note bad"><span><span class="b" style="color:inherit">${esc(bh)}.</span> Check your destination wallet and wait for re-confirmation before assuming the coin is settled.</span></div>`;
+    return `<div class="note bad"><span><span class="b" style="color:inherit">${esc(bh)}.</span> ${forCoins("Check your destination wallet and wait for re-confirmation before assuming the {coin is|coins are} settled.", tx)}</span></div>`;
   }
   if(tx.state==="awaiting_signature" || tx.state==="queued" || tx.state==="building"){
     const action=(!m.completed && !m.previous)
@@ -14045,7 +15018,7 @@ function txFlowDetailHtml(tx, items, selectedKey){
   const extIc='<svg class="ic" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-external"/></svg>';
   if(item.kind==="in"){
     const url=localExplorerUrl(item.full,"outpoint");
-    const amtHtml=isNum(item.sats)?`${cBtc(item.sats)}${cUsd(item.sats)}`:'<span class="st">amount unknown</span>';
+    const amtHtml=isNum(item.sats)?cBtc(item.sats,{usd:"beside"}):'<span class="st">amount unknown</span>';
     return `<div class="tx-flow-detail entity-ref" id="tx-flow-detail">`
       + `<div class="tx-flow-detail-head"><span class="b">Input ${item.idx} of ${item.total} · old wallet</span><span class="xs st">${amtHtml}</span></div>`
       + `<span class="tx-flow-detail-val entity-value">${esc(item.full)}</span>`
@@ -14057,7 +15030,7 @@ function txFlowDetailHtml(tx, items, selectedKey){
   }
   if(item.kind==="out"){
     const url=localExplorerUrl(item.full,"address");
-    const amtHtml=isNum(item.sats)?`${cBtc(item.sats)}${cUsd(item.sats)}`:'<span class="st">amount unknown</span>';
+    const amtHtml=isNum(item.sats)?cBtc(item.sats,{usd:"beside"}):'<span class="st">amount unknown</span>';
     const title=item.flag
       ? `Output ${item.idx} of ${item.total} · new wallet · outside transaction detected`
       : `Output ${item.idx} of ${item.total} · new wallet · fresh address`;
@@ -14072,7 +15045,7 @@ function txFlowDetailHtml(tx, items, selectedKey){
   }
   return `<div class="tx-flow-detail entity-ref" id="tx-flow-detail">`
     + `<div class="tx-flow-detail-head"><span class="b">Fee · to the miners</span><span class="xs st">${isNum(item.sats)?cUsd(item.sats):""}</span></div>`
-    + `<span class="tx-flow-detail-val entity-value">${esc(item.full)}</span>`
+    + `<span class="tx-flow-detail-val entity-value"${amtAttrs(item.sats,{usd:"near"})}>${esc(item.full)}</span>`
     + `<div class="tx-flow-detail-actions">`
     + `<button type="button" class="btn ghost gh sm entity-copy" data-copy="${esc(item.copyVal||item.full)}" data-copy-kind="fee" aria-label="Copy fee">${copyIc}<span>Copy</span></button>`
     + `</div></div>`;
@@ -14082,7 +15055,7 @@ function vizInteractiveFlow(tx, selectedKey){
   const {ins, right, hasFlagged}=items;
   const subTxt=hasFlagged?"the used address is marked · select a box for its full value":"select a box for its full value";
   if(!ins.length && !right.length){
-    return `<div class="tx-flow-head"><span class="h3">Where the coin goes</span><span class="sub">details unavailable</span></div>`;
+    return `<div class="tx-flow-head"><span class="h3">${forCoins("Where the {coin goes|coins go}", tx)}</span><span class="sub">details unavailable</span></div>`;
   }
   const rowH=54, gap=10, nIn=Math.max(1,ins.length), nOut=Math.max(1,right.length), nMax=Math.max(nIn,nOut);
   const H=nMax*rowH+(nMax-1)*gap;
@@ -14102,13 +15075,13 @@ function vizInteractiveFlow(tx, selectedKey){
   const boxBtn=o=>{
     const on=o.key===selectedKey;
     const cls="fn"+(on?" on":"")+(o.flag?" flag":"");
-    return `<button type="button" class="${cls}" data-flow-node="${esc(o.key)}" aria-pressed="${on}" style="height:${rowH}px"><span class="fn-body"><span class="fn-top">${esc(o.top)}</span><span class="fn-bot"><span class="fn-sub">${esc(o.sub)}</span><span class="fn-amt${o.tone?" "+o.tone:""}">${esc(o.amt)}</span></span></span></button>`;
+    return `<button type="button" class="${cls}" data-flow-node="${esc(o.key)}" aria-pressed="${on}" style="height:${rowH}px"><span class="fn-body"><span class="fn-top">${esc(o.top)}</span><span class="fn-bot"><span class="fn-sub">${esc(o.sub)}</span><span class="fn-amt${o.tone?" "+o.tone:""}"${amtAttrs(o.sats)}>${esc(o.amt)}</span></span></span></button>`;
   };
   const usedUnmatched=(tx.address_used?.addresses||[]).filter(a=>!items.outs.some(o=>o.full===String(a)));
   const unmatchedNote=usedUnmatched.length
     ? `<p class="xs wn">Used address recorded: <span class="mono">${usedUnmatched.map(esc).join(", ")}</span></p>`
     : "";
-  return `<div class="tx-flow-head"><span class="h3">Where the coin goes</span><span class="sub">${esc(subTxt)}</span></div>`
+  return `<div class="tx-flow-head"><span class="h3">${forCoins("Where the {coin goes|coins go}", tx)}</span><span class="sub">${esc(subTxt)}</span></div>`
     + `<div class="tx-flow-diagram" role="group" aria-label="Transaction inputs and outputs">`
     + `<div class="tx-flow-col-in">${ins.map(boxBtn).join("")}</div>`
     + `<svg class="tx-flow-bus" viewBox="0 0 44 ${H}" width="44" height="${H}" aria-hidden="true">${svgParts}</svg>`
@@ -14218,7 +15191,7 @@ function renderTxInspector(m){
     ? `window ${esc(cDay(tx.open))} <span class="num">${esc(cHM(tx.open))}–${esc(cHM(tx.close))}</span>`
     : `opens <span class="num">+${esc(cSpan(Math.max(0,tx.open-m.anchor)))}</span> after Start`;
   const band=Array.isArray(tx.band)&&tx.band.length===2?` (<span class="num">${(+tx.band[0]).toFixed(1)}–${(+tx.band[1]).toFixed(1)}</span> sat/vB)`:"";
-  const amt=isNum(tx.amount)?`${cBtc(tx.amount)}${cUsd(tx.amount)}`:"amount unknown";
+  const amt=isNum(tx.amount)?cBtc(tx.amount,{usd:"beside"}):"amount unknown";
   const fee=isNum(tx.fee)?cSats(tx.fee):"unknown";
   document.getElementById("tx-inspector-sub").innerHTML=`${amt} · ${winStr} · ${tx.inputs.length} input${tx.inputs.length===1?"":"s"} → ${tx.outputs.length} output${tx.outputs.length===1?"":"s"} · fee ${fee}${band}`;
   document.getElementById("tx-inspector-banner").innerHTML=txInspectorBannerHtml(tx, m);
@@ -14280,12 +15253,12 @@ function renderSourceStep(rows, coins){
     if(scanning && s && s.querySelector(":scope > .ls-wait")) lsWaitSay(s, "scanning for coins");
     else pill.innerHTML=scanning ? `<span class="s o st">${lsWait()}scanning for coins</span>`
       : !stored ? `<span class="s o st"><i></i>not imported yet</span>`
-      : coins && n>0 ? `<span class="s ok"><i></i>${n} coin${n===1?"":"s"} · ${btc8(sats)} BTC</span>`
+      : coins && n>0 ? `<span class="s ok"><i></i><span>${n} coin${n===1?"":"s"} · ${cAmt(sats,`${btc8(sats)} BTC`)}</span></span>`
       : `<span class="s ok"><i></i>stored in this vault</span>`;
   }
   if(!stored){ hl.innerHTML=`<span class="fig2">No source wallet yet</span>`; }
   else if(scanning){ hl.innerHTML=`<span class="fig2">Source stored</span>`; }
-  else if(coins && n>0){ hl.innerHTML=`<span class="fig2 num">${btc8(sats)}</span><span class="st">BTC</span>`; }
+  else if(coins && n>0){ hl.innerHTML=`<span class="fig2 num"${amtAttrs(sats)}>${btc8(sats)}</span><span class="st">BTC</span>`; }
   else if(coins){ hl.innerHTML=`<span class="fig2">No coins found yet</span>`; }
   else { hl.innerHTML=`<span class="fig2">Source stored</span>`; }
   // Decision #20: multisig rows (wsh) sit next to single-sig accounts; each coin signs where it lives.
@@ -14296,16 +15269,18 @@ function renderSourceStep(rows, coins){
     if(scanning) parts.push("scanning its addresses for coins");
     else if(coins && n>0) parts.push(`${n} coin${n===1?"":"s"}${unconf?`, ${unconf} unconfirmed`:", all confirmed"}`);
     else if(coins) parts.push("no coins on the source wallet's addresses yet");
-    else parts.push("its coin list could not be read — re-scan in plan");
+    else parts.push("its coin list could not be read");
     const msText=msRows.map(r=>esc(multisigPolicyText(r))).join(" + ");
     if(!single.length) parts.push(`${msText} · P2WSH (BIP48) · signed in Sparrow`);
     else if(msRows.length) parts.push(`${single.length} single-sig account${single.length===1?"":"s"} + ${msText} · multisig from a coordinator descriptor · signed in Sparrow`);
-    else if(single.length===1) parts.push(`one address type at account ${esc(single[0].account||0)}, as chosen`);
+    else if(single.length===1) parts.push(`one address type at account ${esc(single[0].account||0)}, ${destVerifyMode(single[0])==="device"?"as chosen":"from the key"}`);
     else parts.push(`whole wallet: ${single.length} accounts across ${types.size} address type${types.size===1?"":"s"}`);
     facts.textContent=parts.join(" · ");
   } else {
     facts.textContent="Import the wallet you are moving away from.";
   }
+  const keyCoins=stored && !scanning && coins ? coins : [];
+  document.getElementById("old-exposure").innerHTML=exposureLine(keyCoins);
   // The step gate's "import … first" is answered once a wallet is stored.
   clearGateMessage("old-msg", stored);
   document.getElementById("old-stored").classList.toggle("hidden",!stored);
@@ -14337,6 +15312,11 @@ function renderSourceStep(rows, coins){
   if(addMsBtn) addMsBtn.classList.toggle("hidden", !(single.length>0 && msRows.length===0));
   // One scan at a time: a second import would share this card's scan state and its message line.
   for(const b of [addMsBtn, document.getElementById("old-replace-btn")]) if(b) b.disabled=scanning;
+  // paste-key-account 04: a source with no coins (a failed scan, or one that found none)
+  // offers the scan again here, unless the failed step above already does. So does one with
+  // coins whose key exposure is not known (key-exposure 02).
+  const scanBtn=document.getElementById("old-scan-btn");
+  if(scanBtn){ scanBtn.disabled=false; scanBtn.classList.toggle("hidden", !(stored && !scanning && (n===0 || keyCoins.some(c=>coinExposure(c)===KEY_NOT_KNOWN))) || !!document.querySelector("#old-msg .hw-step-act")); }
   document.getElementById("old-import-sub").textContent = stored ? "importing again replaces the stored source wallet · a multisig is kept next to a single-sig one, one multisig per BIP48 account" : "a public key, a hardware wallet or a multisig descriptor · never a seed";
   // Pre-fill the fingerprint from the stored descriptor so a later paste can sign.
   if(stored && fp && !document.getElementById("old-xpub").value){ const fpEl=document.getElementById("old-fp"); if(fpEl && !fpEl.value) fpEl.value=fp; }
@@ -14344,7 +15324,7 @@ function renderSourceStep(rows, coins){
 }
 // Destination card from the vault: the active destination row (single-sig or multisig policy).
 function renderDestinationStep(rows){
-  const stored=rows.length>0, w=rows[0]||null, isMulti=!!w && w.script_type==="wsh", fromDevice=!!w && (w.source==="trezor-usb"||w.source==="trezor-browser"||w.source==="hw-browser");
+  const stored=rows.length>0, w=rows[0]||null, mode=destVerifyMode(w), isMulti=mode==="multi", fromDevice=mode==="device";
   const hl=document.getElementById("new-headline"), facts=document.getElementById("new-facts"), note=document.getElementById("new-verify-note"), pill=document.getElementById("new-status-pill");
   if(pill) pill.innerHTML=stored?`<span class="s ok"><i></i>stored in this vault</span>`:`<span class="s o st"><i></i>not imported yet</span>`;
   if(!stored){
@@ -14354,20 +15334,21 @@ function renderDestinationStep(rows){
     hl.innerHTML=`<span class="fig2">Multisig · ${esc(w.path||"P2WSH")}</span>`;
     facts.textContent="Imported from a coordinator descriptor · only this latest import is ever paid.";
   } else {
-    hl.innerHTML=`<div class="wz-addr-hero"><code id="new-first-addr" class="mono c-faint">deriving…</code><button type="button" class="wza-copy hidden" id="new-first-addr-copy" data-copy="" data-copy-kind="address" aria-label="Copy the first receive address">copy</button></div>`;
+    const from=importedDevice(w);
+    hl.innerHTML=`<span class="fig2">${esc(stLabel(w.script_type))} · account ${esc(w.account||0)}</span>`;
+    facts.textContent=`Imported from ${from?`your ${from.label}`:fromDevice?"a hardware wallet":"a pasted key"} · only this latest import is ever paid.`;
   }
-  // Only a device import may claim the device showed it.
   const sub=document.getElementById("new-sub");
-  if(sub) sub.textContent={device:"a fresh wallet, verified on your device", pasted:"a fresh wallet, from a pasted key", multi:"a fresh multisig wallet"}[destVerifyMode(w)]||"a fresh wallet";
+  if(sub) sub.textContent={device:"a fresh wallet, from a hardware wallet", pasted:"a fresh wallet, from a pasted key", multi:"a fresh multisig wallet"}[mode]||"a fresh wallet";
   destVerifyRender(w);
   clearGateMessage("new-msg", stored);
   note.classList.toggle("hidden",!stored);
   const alertSvg=`<svg class="ic" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ic-alert"/></svg>`;
   note.innerHTML = !stored ? "" : isMulti
-    ? `${alertSvg}<span><b>Verify the destination.</b> Address 0 above must match the first receive address your coordinator shows for this wallet, and the device screen. If either differs, do not continue.</span>`
+    ? `${alertSvg}<span><b>Verify the destination.</b> Address 0 ${SEE_FIRST_ADDRESS} must match the first receive address your coordinator shows for this wallet, and the device screen. If either differs, do not continue.</span>`
     : fromDevice
-    ? `${alertSvg}<span><b>Verify the destination.</b> Compare its account key (or its first receive address, with the “Show the address” button above) with what your hardware wallet shows on its own screen — they must match exactly. This page cannot prove the key is yours; only the device screen can.</span>`
-    : `${alertSvg}<span><b>Verify the destination.</b> Compare the master fingerprint and the first receive address above with what your wallet software shows for this seed. If anything differs, do not continue.</span>`;
+    ? `${alertSvg}<span><b>Verify the destination.</b> Compare its account key or its first receive address ${SEE_FIRST_ADDRESS} with what your hardware wallet shows on its own screen — they must match exactly. This page cannot prove the key is yours; only the device screen can.</span>`
+    : `${alertSvg}<span><b>Verify the destination.</b> Compare the master fingerprint above, and the first receive address ${SEE_FIRST_ADDRESS}, with what your wallet software shows for this seed. If anything differs, do not continue.</span>`;
   document.getElementById("new-stored").classList.toggle("hidden",!stored);
   const addrVerify=document.getElementById("new-addr-verify");
   if(addrVerify) addrVerify.classList.toggle("hidden", !stored);
@@ -14390,24 +15371,9 @@ function renderDestinationStep(rows){
     }
   }
   document.getElementById("new-import-sub").textContent = stored ? "importing again replaces the stored destination" : "generate the new seed on hardware first";
-  if(isMulti){ if(newKind!=="multi") chooseImportMethod("new","multi"); renderMultisigVerify(null, w.descriptor); }
-  else { document.getElementById("new-ms-verify").innerHTML=""; if(stored) loadFirstAddress(); }
+  if(isMulti){ if(newKind!=="multi") chooseImportMethod("new","multi"); renderMultisigVerify(w.descriptor); }
+  else document.getElementById("new-ms-verify").innerHTML="";
   syncImportPanels();
-}
-// The destination's first receive address, derived offline (nothing is queried or recorded).
-async function loadFirstAddress(){
-  try{
-    const r=await api("/wallets/new/addresses?start=0&count=1"), a=(r.addresses||[])[0];
-    const el=document.getElementById("new-first-addr"), copyEl=document.getElementById("new-first-addr-copy");
-    if(!el) return;
-    if(a){
-      el.className="mono"; el.textContent=a;
-      if(copyEl){ copyEl.dataset.copy=a; copyEl.classList.remove("hidden"); }
-    } else {
-      el.textContent="not derived";
-      if(copyEl) copyEl.classList.add("hidden");
-    }
-  }catch(e){ const el=document.getElementById("new-first-addr"); if(el) el.textContent="could not derive it: "+e.message; }
 }
 // ---- Coins: headline, chart and list share wiz.coinSelection / wiz.selectedUtxos ----
 function chooseCoins(){
@@ -14428,7 +15394,7 @@ function renderCoinPreviewBars(){
     const pct=total?(100*c.amount_sats/total).toFixed(1):"0.0";
     const on=sel.has(c.outpoint), reused=coinReused(c);
     const conf=c.confirmations>0?`${c.confirmations.toLocaleString()} conf`:"pending";
-    return `<div class="cb${c.planned?" planned":on?"":" off"}" data-op="${esc(c.outpoint)}" tabindex="${c.planned?-1:0}" role="button" aria-pressed="${on}" aria-label="${esc(coinAria(c,k,on))}"><span class="num">${btc8(c.amount_sats)}</span><b style="width:${w}%"></b><span class="num st">${pct}%</span><span class="cb-meta st">${reused?'<i class="cb-flag" title="Reused address"></i>':""}<span>${esc(conf)}</span></span></div>`;
+    return `<div class="cb${c.planned?" planned":on?"":" off"}" data-op="${esc(c.outpoint)}" tabindex="${c.planned?-1:0}" role="button" aria-pressed="${on}" aria-label="${esc(coinAria(c,k,on))}"><span class="num"${amtAttrs(c.amount_sats)}>${btc8(c.amount_sats)}</span><b style="width:${w}%"></b><span class="num st">${pct}%</span><span class="cb-meta st">${reused?'<i class="cb-flag" title="Reused address"></i>':""}<span>${esc(conf)}</span></span></div>`;
   }).join("");
 }
 function renderCoinsSummary(){
@@ -14451,15 +15417,16 @@ function renderCoinsSummary(){
     if(phoneAmt) phoneAmt.textContent="—";
   } else if(wizLockedAt()){
     // first-box-run 16: with the plan locked nothing is selected. The headline counts the saved
-    // plan's coins (one per transaction), and one line says what is left outside the plan.
+    // plan's coins (a send holds every coin of its address), and one line says what is left
+    // outside the plan. Until the plan is read, the marked rows are the best count there is.
     const d=currentPlanDetail(), pl=wiz.status.plan;
-    const inPlan=d&&isNum(d.tx_count)?+d.tx_count:isNum(pl.tx_count)?+pl.tx_count:planned;
+    const inPlan=d&&Array.isArray(d.txs)?d.txs.reduce((a,t)=>a+Math.max(1,(t.inputs||[]).length),0):planned||+pl.tx_count||0;
     const planSats=d&&isNum(d.total_input_sats)?+d.total_input_sats:total-avail.reduce((a,x)=>a+x.amount_sats,0);
     const leftSats=avail.reduce((a,x)=>a+x.amount_sats,0);
-    hl.innerHTML=`<span class="fig2 num">${inPlan}</span> <span class="st">coin${inPlan===1?"":"s"} in the saved plan ·</span> ${cBtc(planSats)}${cUsd(planSats)}`;
+    hl.innerHTML=`<span class="fig2 num">${inPlan}</span> <span class="st">coin${inPlan===1?"":"s"} in the saved plan ·</span> ${cBtc(planSats,{usd:"beside"})}`;
     const f=[`<span>${!avail.length
       ?(n===1?"The one coin on the source wallet is in the plan. None are left to plan.":`All ${n} coins on the source wallet are in the plan. None are left to plan.`)
-      :`${avail.length} coin${avail.length===1?"":"s"}, ${btc8(leftSats)} BTC, ${avail.length===1?"is":"are"} not in the plan.`}</span>`];
+      :`${avail.length} coin${avail.length===1?"":"s"}, ${cAmt(leftSats,`${btc8(leftSats)} BTC`)}, ${avail.length===1?"is":"are"} not in the plan.`}</span>`];
     if(unconf) f.push(`<span class="warn"><b>${unconf}</b> unconfirmed</span>`);
     if(reused) f.push(`<span class="warn"><b>${reused}</b> on a reused address</span>`);
     const msCoins=utxoCache.filter(x=>x.script_type==="wsh").length;
@@ -14469,9 +15436,9 @@ function renderCoinsSummary(){
     if(phoneSub) phoneSub.textContent=`${inPlan} in the saved plan`;
     if(phoneAmt) phoneAmt.innerHTML=cBtc(planSats);
   } else {
-    hl.innerHTML=`<span class="fig2 num">${sel.size}</span> <span class="st">of ${avail.length} available coin${avail.length===1?"":"s"} selected ·</span> ${cBtc(selSats)}${cUsd(selSats)}`;
+    hl.innerHTML=`<span class="fig2 num">${sel.size}</span> <span class="st">of ${avail.length} available coin${avail.length===1?"":"s"} selected ·</span> ${cBtc(selSats,{usd:"beside"})}`;
     const rest=avail.length-sel.size; // available coins the selection leaves on the source wallet
-    const f=[`<span><b>${n}</b> coin${n===1?"":"s"} on the source wallet · ${cBtc(total)}${cUsd(total)}</span>`];
+    const f=[`<span><b>${n}</b> coin${n===1?"":"s"} on the source wallet · ${cBtc(total,{usd:"beside"})}</span>`];
     if(planned) f.push(`<span><b>${planned}</b> already in the plan</span>`);
     if(unconf) f.push(`<span class="warn"><b>${unconf}</b> unconfirmed · the planner sets them aside</span>`);
     if(reused) f.push(`<span class="warn"><b>${reused}</b> on a reused address</span>`);
@@ -14479,14 +15446,14 @@ function renderCoinsSummary(){
     if(msCoins && msCoins<n) f.push(`<span><b>${msCoins}</b> multisig · signed in Sparrow</span>`);
     else if(msCoins) f.push(`<span>all multisig · signed in Sparrow</span>`);
     facts.innerHTML=f.join("");
-    bar.textContent = all ? ""
-      : !sel.size ? "Nothing will be planned until you select coins."
+    bar.textContent = all ? "" : (wiz.selectedTogether ? togetherLine(wiz.selectedTogether)+" " : "")+(!sel.size ? "Nothing will be planned until you select coins."
       : wiz.selectedBy ? `${wiz.selectedBy} ${rest===0?"No available coin is left out.":rest===1?"The other coin stays on the source wallet.":`The other ${rest} coins stay on the source wallet.`}`
-      : "Custom selection. Hidden or filtered-out coins keep their selection state.";
+      : "Custom selection. Hidden or filtered-out coins keep their selection state.");
     if(phoneSub) phoneSub.textContent=`${sel.size} of ${avail.length} selected`;
     if(phoneAmt) phoneAmt.innerHTML=cBtc(selSats);
   }
   document.getElementById("coin-mode").classList.toggle("hidden",!n);
+  renderKeyControls();
   document.getElementById("coin-mode-all").setAttribute("aria-pressed",String(all));
   document.getElementById("coin-mode-custom").setAttribute("aria-pressed",String(!all));
   document.getElementById("utxo-sel-warn").classList.toggle("hidden", !!wizLockedAt() || all || !sel.size || sel.size>=avail.length);
@@ -14508,11 +15475,12 @@ function coinRef(value, kind){
 }
 function coinBadges(x){
   const b=[];
-  if(x.coins_on_address>1) b.push(`<span class="pill warn" title="The planner never combines inputs: ${x.coins_on_address} coins on one address migrate as ${x.coins_on_address} separate transactions that remain linkable by the shared address, regardless of timing jitter.">${x.coins_on_address} coins on this address</span>`);
+  if(x.coins_on_address>1) b.push(`<span class="pill warn" title="Coins on one address move together, in one transaction. Their shared address already links them.">${x.coins_on_address} coins on this address</span>`);
   if(x.address_history_count==null) b.push(`<span class="c-faint" title="The electrum history lookup didn't succeed — re-sync to retry. The live-coin count is still accurate.">history unknown</span>`);
   else if(x.address_history_count>1) b.push(`<span class="pill warn" title="This address appears in ${x.address_history_count} on-chain transactions (funding or spending) — reuse links them all together.">address used ${x.address_history_count}×</span>`);
   else b.push(`<span class="c-faint" title="This address appears in exactly one on-chain transaction — no reuse.">used 1×</span>`);
-  return b.join(" ");
+  const key=coinExposure(x);
+  return b.join(" ")+`<span class="c-faint coin-key" data-key-exposure title="${esc(key.why)}">${key.label}</span>`;
 }
 function coinRow(x, on, multiAcct){
   const when = x.confirmed_at_ts ? esc(coinDay(x.confirmed_at_ts)) : `<span class="pill awaiting_signature" title="Still in the mempool — no confirmed block yet.">pending</span>`;
@@ -14524,7 +15492,7 @@ function coinRow(x, on, multiAcct){
   const locked=!!wizLockedAt();
   return `<tr class="${on?"":"off"}" data-op="${esc(x.outpoint)}">
     <td class="pick"><input type="checkbox" class="pick" aria-label="Select coin ${esc(x.outpoint)}" data-op="${esc(x.outpoint)}" data-planned="${x.planned?"1":"0"}" ${(x.planned||locked)?"disabled":""} ${on?"checked":""}></td>
-    <td><span class="coin-amt-main"><span class="num">${btc8(x.amount_sats)}</span> <span class="unit">BTC</span></span><span class="sm"><span class="num">${x.amount_sats.toLocaleString()}</span> sats${usdText(x.amount_sats)?` · ${esc(usdText(x.amount_sats))}`:""}</span><span class="sm">${coinRef(x.outpoint,"outpoint")}</span></td>
+    <td><span class="coin-amt-main"${amtAttrs(x.amount_sats,{usd:"near"})}><span class="num">${btc8(x.amount_sats)}</span> <span class="unit">BTC</span></span><span class="sm"><span${amtAttrs(x.amount_sats,{usd:"near"})}><span class="num">${x.amount_sats.toLocaleString()}</span> sats</span>${usdSlot(x.amount_sats,{pre:" · "})}</span><span class="sm">${coinRef(x.outpoint,"outpoint")}</span></td>
     <td>${when}<span class="sm"><span class="num">${x.confirmations.toLocaleString()}</span> conf</span></td>
     <td>${type}</td>
     <td>${coinRef(x.address,"address")}<span class="sm">${coinBadges(x)}</span></td>
@@ -14535,6 +15503,8 @@ function renderCoinList(){
   const sel=coinSelectedSet();
   const all=utxoFiltered(), rows=coinsExpanded?all:all.slice(0,COINS_TOP);
   const multiAcct=new Set(utxoCache.map(x=>x.wallet_id)).size>1; // decision #14: show which account each coin sits on
+  // Why, once per label in the rows shown: a tooltip alone is out of reach on a phone.
+  document.getElementById("coin-key-why").innerHTML=KEY_EXPOSURES.filter(k=>rows.some(c=>coinExposure(c)===k)).map(k=>`<p><b>${k.label}</b>: ${k.why}</p>`).join("");
   chips.innerHTML = utxoCache.length ? COIN_FILTERS.map(([id,l,f])=>`<button type="button" class="c-chip" data-coin-filter="${id}" aria-pressed="${coinFilter===id}">${l}<small class="num">${utxoCache.filter(f).length}</small></button>`).join("") : "";
   document.getElementById("coins-count").textContent = !utxoCache.length ? "" : coinListNarrowed() ? `${all.length} of ${utxoCache.length}` : String(utxoCache.length);
   more.classList.toggle("hidden", all.length<=COINS_TOP);
@@ -14544,7 +15514,7 @@ function renderCoinList(){
   const locked=!!wizLockedAt();
   list.innerHTML=`<div class="c-table-wrap"><table class="c-table wza-table"><thead><tr><th class="pick"><input type="checkbox" id="pick-all" aria-label="Select all available coins" ${locked?"disabled":""} onchange="pickShown(this.checked)"></th><th>Amount</th><th>Confirmed</th><th>Type</th><th>Address</th><th>Status</th></tr></thead><tbody>`
     + rows.map(x=>coinRow(x, sel.has(x.outpoint), multiAcct)).join("")
-    + `</tbody><tfoot><tr><td></td><td colspan="5"><b>${all.length} coin${all.length===1?"":"s"}</b>${rows.length<all.length?` · top ${rows.length} shown`:""} · <b class="num">${btc8(sum)}</b> BTC · <span class="num">${sum.toLocaleString()}</span> sats</td></tr></tfoot></table></div>`;
+    + `</tbody><tfoot><tr><td></td><td colspan="5"><b>${all.length} coin${all.length===1?"":"s"}</b>${rows.length<all.length?` · top ${rows.length} shown`:""} · ${cAmt(sum,`<b class="num">${btc8(sum)}</b> BTC`)} · ${cSats(sum)}</td></tr></tfoot></table></div>`;
   renderCoinMatch();
   document.getElementById("coins-more-btn").textContent = coinsExpanded ? `Show the top ${COINS_TOP}` : `Show all ${all.length}`;
   document.getElementById("coins-more-note").textContent = coinsExpanded ? "" : `${all.length-COINS_TOP} smaller coin${all.length-COINS_TOP===1?" is":"s are"} not listed; they stay in the selection and in the chart above.`;
@@ -14565,7 +15535,7 @@ function drawCoinChart(){
     const hist=c.address_history_count, flag=hist!=null&&hist>1 ? `address used ${hist}×` : c.coins_on_address>1 ? `${c.coins_on_address} coins on this address` : "";
     g+=`<g class="coin ${c.planned?"planned":on?"":"off"}" data-op="${esc(c.outpoint)}" data-c-tip="1" tabindex="${c.planned?-1:0}" role="button" aria-pressed="${on}" aria-label="${esc(coinAria(c,k,on))}">`
       +`<rect x="${-padL}" y="${y}" width="100%" height="${rowH}" fill="transparent"/><rect x="100%" y="${y}" width="${padL+146}" height="${rowH}" fill="transparent" transform="translate(${-padL} 0)"/>`
-      +`<text class="amt" x="-12" y="${y+16}" text-anchor="end">${btc8(c.amount_sats)}</text>`
+      +`<text class="amt" x="-12" y="${y+16}" text-anchor="end"${amtSvg(c.amount_sats).attrs}>${btc8(c.amount_sats)}${amtSvg(c.amount_sats).title}</text>`
       +`<rect class="cbar" x="0" y="${y+6}" width="${w}" height="12" rx="2" style="width:0"/>`
       +`<text class="share" x="${w}" dx="8" y="${y+16}">${pct}%</text>`
       +`<text class="conf" x="100%" dx="52" y="${y+16}">${c.confirmations>0?c.confirmations.toLocaleString()+" conf":"pending"}</text>`
@@ -14593,7 +15563,8 @@ function coinTip(op){
   return `<b>${btc8(c.amount_sats)} BTC · ${c.planned?"already planned":on?"selected":"not selected"}</b><br>`
     +`<span class="k">confirmed</span> ${c.confirmed_at_ts?esc(coinDay(c.confirmed_at_ts))+" · "+c.confirmations.toLocaleString()+" confirmation"+(c.confirmations===1?"":"s"):"pending — still in the mempool"}<br>`
     +`<span class="k">address</span> ${esc(shortMid(c.address))}<br>`
-    +`<span class="k">type</span> ${c.is_change?"change":"receive"} · ${hist==null?"history unknown":hist>1?`address used ${hist}×`:"used 1×"}${c.coins_on_address>1?` · ${c.coins_on_address} coins on this address`:""}`;
+    +`<span class="k">type</span> ${c.is_change?"change":"receive"} · ${hist==null?"history unknown":hist>1?`address used ${hist}×`:"used 1×"}${c.coins_on_address>1?` · ${c.coins_on_address} coins on this address`:""}<br>`
+    +`<span class="k">key</span> ${coinExposure(c).label}`;
 }
 // The chart's bars, preview bars and the list's chips are delegated: the containers are static.
 (function(){
@@ -14619,7 +15590,7 @@ let wbChartKey="";
 // narrowest panel at every pace.
 const WB_PANELS=[
   ["Duration", d=>dialTypical(d), v=>v>0?fmtSpan(v):"0", null],
-  ["Total fee, sats", d=>+d.total_fee_sats, v=>{ const n=Math.round(v).toLocaleString(); return n.length<=7?n+" sats":n; }, v=>Math.round(v).toLocaleString()],
+  ["Total fee, sats", d=>+d.total_fee_sats, v=>{ const n=Math.round(v).toLocaleString(); return n.length<=7?n+" sats":n; }, v=>Math.round(v).toLocaleString(), true], // true: its marker label is an amount (D150)
   ["Privacy score", d=>+d.privacy_score, v=>v.toFixed(2), null],
 ];
 // One panel, in screen pixels: padL and padR are the panel's CSS padding (.wb-panel), so the
@@ -14690,21 +15661,9 @@ function wbMoveMarker(dial, cur, other){
     if(mp){
       const dot=mp.querySelector("circle"), t=mp.querySelector("text");
       dot.setAttribute("cx",cx); dot.setAttribute("cy",cy);
-      t.textContent=fmt(get(d)); t.setAttribute("x",cx); t.setAttribute("dx",left?-10:10); t.setAttribute("y",cy+(up?-12:20)); t.setAttribute("text-anchor",left?"end":"start");
+      t.textContent=fmt(get(d)); amtSet(t, WB_PANELS[i][4]?get(d):null); t.setAttribute("x",cx); t.setAttribute("dx",left?-10:10); t.setAttribute("y",cy+(up?-12:20)); t.setAttribute("text-anchor",left?"end":"start");
     }
   });
-}
-// ---- Review & Sign: one transaction's inputs → outputs as `.c-io` lines, every value
-// copyable (entityRef). `full` keeps addresses whole (the panel the device is checked
-// against); `signing` prints amounts as "BTC · sats" and leaves the fee to the totals. ----
-function wbIo(tx, opts={}){
-  const ins=tx.inputs||[], outs=tx.outputs||[], full=!!opts.full;
-  const amt=v=>opts.signing?esc(signingAmount(v)):(isNum(v)?cBtc(v):"unknown");
-  const inputs=ins.map((i,n)=>`<div class="line"><span class="addr">${entityRef(i.outpoint,"outpoint",!full)}</span><span class="amt">${amt(i.amount_sats)}</span><span class="tag">input ${n+1} of ${ins.length} · old wallet${i.address?` · ${entityRef(i.address,"address",!full)}`:""}</span></div>`).join("");
-  const outputs=outs.map((o,n)=>`<div class="line"><span class="addr">${entityRef(o.to_address,"address",!full)}</span><span class="amt">${amt(o.amount_sats)}</span><span class="tag">output ${n+1} of ${outs.length} · new wallet · fresh address</span></div>`).join("");
-  const band=Array.isArray(tx.fee_band_sat_per_vb)&&tx.fee_band_sat_per_vb.length===2?tx.fee_band_sat_per_vb:null;
-  const fee=opts.signing?"":`<div class="line"><span class="addr c-faint">fee</span><span class="amt fee">${isNum(tx.fee_sats)?cSats(tx.fee_sats):"unknown"}</span><span class="tag">${band?`band ${esc(band[0].toFixed(1))}–${esc(band[1].toFixed(1))} sat/vB`:""}</span></div>`;
-  return `<div class="c-io wb-io"><div><h4>${ins.length===1?"Input":"Inputs"} · spent from the old wallet</h4>${inputs||'<span class="c-faint">details unavailable</span>'}</div><div><h4>Outputs · to the new wallet${opts.signing?", in the device’s order":""}</h4>${outputs||'<span class="c-faint">details unavailable</span>'}${fee}</div></div>`;
 }
 function wbTxFlow(tx){
   const ins=(tx.inputs||[]).filter(Boolean), outs=(tx.outputs||[]).filter(Boolean);
@@ -14722,9 +15681,9 @@ function wbTxFlow(tx){
   outs.forEach((it,i)=>{ const y=yOf(i,rightCount); legs+=`<path class="leg out" d="M 28 ${cy.toFixed(1)} C 42 ${cy.toFixed(1)}, 38 ${y.toFixed(1)}, 56 ${y.toFixed(1)}" stroke-width="${thick(it.amount_sats)}"/>`; });
   if(fee!==null){ const y=yOf(outs.length,rightCount); legs+=`<path class="leg fee" d="M 28 ${cy.toFixed(1)} C 42 ${cy.toFixed(1)}, 38 ${y.toFixed(1)}, 56 ${y.toFixed(1)}" stroke-width="${thick(fee)}"/>`; }
   const refBtns=(v,kind)=>{ const s=String(v||""), url=localExplorerUrl(s,kind); return `<button type="button" class="wza-copy" data-copy="${esc(s)}" data-copy-kind="${kind}" aria-label="Copy full ${kind}">copy</button>`+(url?`<a class="wza-copy explorer-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="Open this ${kind} in your local mempool (new tab)">mempool</a>`:""); };
-  const inNodes=ins.map((i,idx)=>`<div class="fn nd in"><div class="c-flow-top"><span class="mono" title="${esc(i.outpoint||"")}">${esc(shortMid(i.outpoint||""))}</span>${refBtns(i.outpoint,"outpoint")}</div><div class="c-flow-bot"><span class="xs st">input ${idx+1} of ${ins.length} · old wallet</span><span class="num">${isNum(i.amount_sats)?cBtc(i.amount_sats):"unknown"}${cUsd(i.amount_sats)}</span></div></div>`).join("");
-  const outNodes=outs.map((o,idx)=>`<div class="fn nd out"><div class="c-flow-top"><span class="mono" title="${esc(o.to_address||"")}">${esc(shortMid(o.to_address||""))}</span>${refBtns(o.to_address,"address")}</div><div class="c-flow-bot"><span class="xs st">output ${idx+1} of ${outs.length} · new wallet · fresh address</span><span class="num">${isNum(o.amount_sats)?cBtc(o.amount_sats):"unknown"}${cUsd(o.amount_sats)}</span></div></div>`).join("");
-  const feeNode=fee!==null?`<div class="fn nd fee"><div class="c-flow-top"><span class="b">fee</span>${band?`<span class="xs st num">${esc(band[0].toFixed(1))}–${esc(band[1].toFixed(1))} sat/vB</span>`:""}</div><div class="c-flow-bot"><span class="xs st">to the miners</span><span class="num">${cSats(fee)}${cUsd(fee)}</span></div></div>`:"";
+  const inNodes=ins.map((i,idx)=>`<div class="fn nd in"><div class="c-flow-top"><span class="mono" title="${esc(i.outpoint||"")}">${esc(shortMid(i.outpoint||""))}</span>${refBtns(i.outpoint,"outpoint")}</div><div class="c-flow-bot"><span class="xs st">input ${idx+1} of ${ins.length} · old wallet</span><span class="num">${isNum(i.amount_sats)?cBtc(i.amount_sats,{usd:"beside"}):"unknown"}</span></div></div>`).join("");
+  const outNodes=outs.map((o,idx)=>`<div class="fn nd out"><div class="c-flow-top"><span class="mono" title="${esc(o.to_address||"")}">${esc(shortMid(o.to_address||""))}</span>${refBtns(o.to_address,"address")}</div><div class="c-flow-bot"><span class="xs st">output ${idx+1} of ${outs.length} · new wallet · fresh address</span><span class="num">${isNum(o.amount_sats)?cBtc(o.amount_sats,{usd:"beside"}):"unknown"}</span></div></div>`).join("");
+  const feeNode=fee!==null?`<div class="fn nd fee"><div class="c-flow-top"><span class="b">fee</span>${band?`<span class="xs st num">${esc(band[0].toFixed(1))}–${esc(band[1].toFixed(1))} sat/vB</span>`:""}</div><div class="c-flow-bot"><span class="xs st">to the miners</span><span class="num">${cSats(fee,{usd:"beside"})}</span></div></div>`:"";
   const label=`${ins.length} input${ins.length===1?"":"s"} to ${outs.length} output${outs.length===1?"":"s"}${fee!==null?" and the fee":""}`;
   return `<div class="c-flow"><div class="c-flow-grid"><div class="c-flow-col">${inNodes}</div><div class="c-flow-mid"><svg class="c-flow-svg" viewBox="0 0 56 ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(label)}">${legs}<circle class="tx" cx="28" cy="${cy}" r="3.5"/></svg></div><div class="c-flow-col">${outNodes}${feeNode}</div></div></div>`;
 }
@@ -14734,14 +15693,23 @@ function wbTxDetail(d, tx){
   const nin=(tx.inputs||[]).length, nout=(tx.outputs||[]).length;
   return `<p class="c-route">${route} ${nin} input${nin===1?"":"s"} → ${nout} output${nout===1?"":"s"}; every output goes to an address this vault derived from your destination xpub.${tx.txid?` Transaction id ${entityRef(tx.txid,"tx",true)}`:""}</p>${wbTxFlow(tx)}`;
 }
-// Checks derived from the plan itself — never claims: one input per transaction, no
-// destination address twice, and more than one distinct gap between windows.
+// Checks derived from the plan itself — never claims: coins share a transaction when, and only
+// when, they share an address (ADR 0001; a plan of an older version may not), no destination address twice, and more than one distinct gap between windows.
 function wbPlanChecks(d){
   const el=document.getElementById("p-checks"), txs=d.txs||[];
   if(!txs.length){ el.innerHTML=""; return; }
   const checks=[];
-  const multi=txs.filter(t=>(t.inputs||[]).length>1).length;
-  checks.push(multi?["no",`${multi} transaction${multi===1?"":"s"} would combine coins`]:["ok","one coin per transaction; coins are never combined"]);
+  const several=txs.filter(severalCoins), count=k=>`${k} transaction${k===1?"":"s"}`;
+  const unread=several.filter(t=>t.inputs.some(i=>!i.address)).length;
+  const mixed=several.filter(t=>new Set(t.inputs.map(i=>i.address).filter(Boolean)).size>1).length;
+  const sends=new Map(); for(const t of txs) for(const a of new Set((t.inputs||[]).map(i=>i.address).filter(Boolean))) sends.set(a,(sends.get(a)||0)+1);
+  checks.push(mixed?["no",`${count(mixed)} would combine coins of different addresses`]
+    :unread?["no",`${count(unread)} would combine coins whose addresses could not be read`]
+    :d.address_apart?["no","coins of one address leave in different transactions"]
+    // One address in several sends all the same: split for its size, or a started plan of an
+    // older version, which gets no warning.
+    :[...sends.values()].some(k=>k>1)?["ok",d.started_at?"coins on different addresses never share a transaction":"coins of one address are split only where one transaction would be too big; coins on different addresses never share one"]
+    :["ok","coins on one address move together; coins on different addresses never do"]);
   const addrs=txs.flatMap(t=>(t.outputs||[]).map(o=>o.to_address)).filter(Boolean);
   const dup=addrs.length-new Set(addrs).size;
   checks.push(dup?["no",`${dup} destination address${dup===1?" is":"es are"} reused`]:["ok","a fresh destination address for every output"]);
@@ -14836,7 +15804,7 @@ function wbSignTable(){
       : isNext && hwOk ? `<span class="c-faint">on ${esc(dev.label)}</span>`
       : tx.state==="awaiting_signature" ? `<span class="c-faint">waiting its turn</span>`
       : `<span class="c-faint">—</span>`;
-    return [tx.id, `<tr class="c-row${isSel?" sel":""}${onDevice?" cur":""}" data-tx="${+tx.id}" tabindex="0" aria-selected="${isSel}" aria-expanded="${isSel}"><td><span class="c-st ${esc(stCls)}"><i></i>${esc(label)}</span>${msBadge}</td><td class="num st">${txNo(tx)}</td><td class="sq-io">${(tx.inputs||[]).length} → ${(tx.outputs||[]).length}</td><td class="sq-fee">${isNum(tx.fee_sats)?`<span class="num">${Number(tx.fee_sats).toLocaleString()}</span> <span class="unit">sats</span>`:"unknown"}</td><td class="sq-when">${when}</td><td class="r">${isNum(tx.input_sats)?cBtc(tx.input_sats):"unknown"}</td></tr>`];
+    return [tx.id, `<tr class="c-row${isSel?" sel":""}${onDevice?" cur":""}" data-tx="${+tx.id}" tabindex="0" aria-selected="${isSel}" aria-expanded="${isSel}"><td><span class="c-st ${esc(stCls)}"><i></i>${esc(label)}</span>${msBadge}</td><td class="num st">${txNo(tx)}</td><td class="sq-io">${(tx.inputs||[]).length} → ${(tx.outputs||[]).length}</td><td class="sq-fee">${isNum(tx.fee_sats)?cAmt(tx.fee_sats,`<span class="num">${Number(tx.fee_sats).toLocaleString()}</span> <span class="unit">sats</span>`):"unknown"}</td><td class="sq-when">${when}</td><td class="r">${isNum(tx.input_sats)?cBtc(tx.input_sats):"unknown"}</td></tr>`];
   });
   if(!el.querySelector("table.sign-table")) el.innerHTML=`<div class="c-table-wrap"><table class="c-table row-table sign-table"><thead><tr><th>Status</th><th>#</th><th class="sq-io">In → out</th><th class="sq-fee">Fee</th><th>Signed</th><th class="r">Amount</th></tr></thead><tbody></tbody></table></div>`;
   signPatch(el.querySelector("table.sign-table tbody"), body, "data-tx", signDetailRow());
@@ -14851,7 +15819,7 @@ function wbSignTable(){
         : isNext && hwOk ? `on ${dev.label}`
         : tx.state==="awaiting_signature" ? "waiting its turn" : "";
       const amt=isNum(tx.input_sats)?btc8(tx.input_sats):"unknown";
-      return [tx.id, `<button type="button" class="sign-phone-row${isSel?" sel":""}" data-phone-tx="${+tx.id}" aria-expanded="${isSel}"><span class="sign-pr-num">${txNo(tx)}</span><span class="sign-pr-mid"><span class="c-st ${esc(stCls)}"><i></i>${esc(label)}</span>${sub?`<span class="xs st">${esc(sub)}</span>`:""}</span><span class="sign-pr-amt num">${esc(amt)}</span></button>`];
+      return [tx.id, `<button type="button" class="sign-phone-row${isSel?" sel":""}" data-phone-tx="${+tx.id}" aria-expanded="${isSel}"><span class="sign-pr-num">${txNo(tx)}</span><span class="sign-pr-mid"><span class="c-st ${esc(stCls)}"><i></i>${esc(label)}</span>${sub?`<span class="xs st">${esc(sub)}</span>`:""}</span><span class="sign-pr-amt num"${amtAttrs(tx.input_sats)}>${esc(amt)}</span></button>`];
     }), "data-phone-tx", document.getElementById("sign-open"));
   }
   placeSignOpen();
@@ -14986,6 +15954,7 @@ function wbSignStrip(){
   stop.classList.toggle("hidden", !batch);
   if(usbFallback) usbFallback.classList.toggle("hidden", !(awaitingCoord>0 && !awaitingDev) && hwOk);
   renderSignPhoneQuick();
+  renderLedgerTaprootNotes();
   syncWizardPrimary();
 }
 document.addEventListener("click", e=>{
@@ -15114,10 +16083,11 @@ function wbStartWhat(st, t, detail){
   const inSats=complete?+detail.total_input_sats:null;
   const feeSats=detail && isNum(detail.total_fee_sats)?+detail.total_fee_sats:null;
   const outs=detTxs.length?detTxs.reduce((a,x)=>a+((x.outputs||[]).length),0):null;
-  if(signedAmt) signedAmt.innerHTML=`${inSats!=null?`<span class="num">${esc((inSats/1e8).toFixed(8))}</span> <span class="st xs">BTC</span>`:"—"}<small>one coin per transaction${detail&&detail.amounts_complete===false?" · partly unknown":""}</small>`;
+  const planCoins=detTxs.reduce((a,x)=>a+Math.max(1,(x.inputs||[]).length),0);
+  if(signedAmt) signedAmt.innerHTML=`${inSats!=null?cAmt(inSats,`<span class="num">${esc((inSats/1e8).toFixed(8))}</span> <span class="st xs">BTC</span>`):"—"}<small>${detTxs.length?`${planCoins} coin${planCoins===1?"":"s"} in ${detTxs.length} transaction${detTxs.length===1?"":"s"}`:"coins on one address move together"}${detail&&detail.amounts_complete===false?" · partly unknown":""}</small>`;
   const feePct=(inSats && feeSats!=null)?`${(100*feeSats/inSats).toFixed(2)}% of the amount`:"planned fee total";
-  if(signedFee) signedFee.innerHTML=`${feeSats!=null?`<span class="num">${esc((+feeSats).toLocaleString("en-US"))}</span> sats`:"—"}<small>${esc(feePct)}</small>`;
-  if(signedOuts) signedOuts.innerHTML=`${outs!=null?`<span class="num">${outs}</span>`:"—"}<small>${detail?.output_shape==="whole"?"one fresh address per coin":"all on fresh addresses"}</small>`;
+  if(signedFee) signedFee.innerHTML=`${feeSats!=null?cAmt(feeSats,`<span class="num">${esc((+feeSats).toLocaleString("en-US"))}</span> sats`):"—"}<small>${esc(feePct)}</small>`;
+  if(signedOuts) signedOuts.innerHTML=`${outs!=null?`<span class="num">${outs}</span>`:"—"}<small>${detail?.output_shape==="whole"?`one fresh address per ${detTxs.some(severalCoins)?"transaction":"coin"}`:"all on fresh addresses"}</small>`;
   const schedSt=document.getElementById("pf-sched-st");
   if(schedSt){ schedSt.className="s "+(pv?"ok":"wn"); schedSt.innerHTML=`<i></i>${pv?"ready":"waiting"}`; }
   document.getElementById("start-what-kv").innerHTML=[
@@ -15135,10 +16105,17 @@ function wbStartRoute(chain, engStatus){
   const stEl=startRouteTesting?null:document.getElementById("pf-route-st");
   const foot=document.getElementById("pf-route-tested");
   if(!dl) return;
+  document.getElementById("pf-route-test")?.classList.toggle("hidden", noServerYet(chain));
   if(!chain){
     if(stEl){ stEl.className="s wn"; stEl.innerHTML="<i></i>not checked"; }
     dl.innerHTML=`<dt>Tor</dt><dd>—<small>press Test again to check route</small></dd><dt>Reads</dt><dd>—<small>balances and confirmations</small></dd><dt>Sends</dt><dd>—<small>send server health</small></dd><dt>Address check</dt><dd>—<small>pre-send reuse check</small></dd>`;
     if(foot) foot.textContent="Not tested yet.";
+    return;
+  }
+  if(noServerYet(chain)){
+    if(stEl){ stEl.className="s wn"; stEl.innerHTML="<i></i>no server"; }
+    dl.innerHTML=`<dt>Reads</dt><dd>not chosen yet<small>balances and confirmations</small></dd><dt>Sends</dt><dd>wait<small>nothing is sent until you choose a server under Connection</small></dd>`;
+    if(foot) foot.textContent=NO_SERVER_YET+".";
     return;
   }
   const bc=chain.broadcast||{}, bel=bc.electrum||null, el=chain.electrum||{}, p=chain.proof||{}, rot=chain.rotation||{};
@@ -15298,6 +16275,8 @@ function helpMarkToc(forced){
 addEventListener("scroll",()=>{ if(currentScreen()==="help") helpMarkToc(); },{passive:true});
 // Welcome: the strength meter shows its hint before anything is typed.
 pwStrength();
+// D151: the vault's regions as served, kept before the first answer arrives (see forgetVault).
+keepRegionsAsServed();
 </script>
 </body>
 </html>"##;

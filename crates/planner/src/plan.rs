@@ -1,32 +1,39 @@
 //! The planning algorithm: turns a UTXO set into a privacy-preserving `MigrationPlan`.
 //!
 //! The privacy invariants enforced here (spec §4.1, privacy-model.md):
-//! 1. **No common-input co-spend** — exactly one old UTXO per tx, always. The spec's "rare,
-//!    marked 2-input exception" is NOT implemented and is a recorded non-fix (remediation
-//!    plan §3 / privacy H-5): `inputs` is unconditionally one outpoint and
-//!    `is_two_input_exception` is never set. If a future change ever pairs inputs, the pair
-//!    must come from ONE wallet row — never across accounts or script types (R10).
+//! 1. **No new common-input link** — coins on one address move together, coins on different
+//!    addresses never do (ADR 0001). One tx spends one address group
+//!    ([`crate::address_group`]): the shared address already links those coins, so spending
+//!    them together shows nothing new. A group too big for one standard tx leaves in several,
+//!    next to each other in the order. One address is one script of one wallet row, so a tx
+//!    never crosses accounts or script types (R10). The spec's "rare, marked 2-input
+//!    exception" is NOT implemented (remediation plan §3 / privacy H-5) and
+//!    `is_two_input_exception` is never set.
 //! 2. **Amount decorrelation** — split into 1–4 non-round, non-repeated outputs; no output
 //!    equals an input minus an obvious fee. The count is one weighted draw (mostly 2) that
-//!    ignores the coin's amount and the dial (D106). Given up on request by
-//!    [`OutputShape::Whole`] (decision #13): one output per coin, everything else unchanged.
+//!    ignores the amount and the dial (D106). Given up on request by
+//!    [`OutputShape::Whole`] (decision #13): one output per tx, everything else unchanged.
 //! 3. **Timing decorrelation** — Poisson-distributed (exponential-draw) intervals scaled by
 //!    the dial, no clock alignment. Spec's "biased to local active hours" is NOT implemented
 //!    (see implementation-notes D19).
+//!    The order is one full shuffle, unless the caller asks for
+//!    [`SendOrder::KeyVisibleFirst`]: then it is two, one after the other.
 //! 4. **Fresh address per output** — never reused.
 //! 5. **Fee variation** — fee rate sampled within a band; the jitter is drawn inside the
 //!    floor and the cap rather than clamped onto them, and a coin capped at its fee share
 //!    pays a random amount just under it (D106) — no shared rate or fee constant.
+//!    Amounts and the fee share are those of the group's total.
 //! 6. **Change re-queue** — handled by the engine (M5), not the planner; the planner spends
-//!    each UTXO *entirely* (to new-seed outputs + fee), so there is no old-seed change.
+//!    each group *entirely* (to new-seed outputs + fee), so there is no old-seed change.
 
 use rand::seq::SliceRandom;
 use rand::Rng;
 
+use crate::address_group::AddressGroup;
 use crate::error::{Error, Result};
 use crate::types::{
     Dial, FeeContext, InputUtxo, MigrationPlan, OutputShape, PlanOutcome, PlannedOutput,
-    PlannedTx, ScheduleSpread, ScriptType, SendSpread, SkipReason, SkippedCoins,
+    PlannedTx, ScheduleSpread, ScriptType, SendOrder, SendSpread, SkipReason, SkippedCoins,
 };
 
 /// Dust threshold (sats): never create an output below this. ~ the P2WPKH dust limit.
@@ -44,9 +51,18 @@ const ROUND_SATS: u64 = 100_000;
 /// marker/flag allowance.
 const TX_OVERHEAD_VB: u64 = 11;
 
+/// The largest transaction nodes relay, vbytes: 400 000 weight units
+/// (`MAX_STANDARD_TX_WEIGHT` in Bitcoin Core).
+const MAX_STANDARD_TX_VB: u64 = 100_000;
+
+/// What the inputs of one transaction may add at most, vbytes: the standard size, less the
+/// shell, the two extra bytes an input count above 252 takes, and as many outputs of the
+/// largest common form as a transaction ever gets.
+pub(crate) const LARGEST_INPUTS_VB: u64 = MAX_STANDARD_TX_VB - TX_OVERHEAD_VB - 2 - MAX_OUTPUTS as u64 * 43;
+
 /// Approximate vbytes one input of this script type adds. Conservative (slightly high) so
 /// fees are never under-estimated.
-fn input_vbytes(input: ScriptType) -> u64 {
+pub(crate) fn input_vbytes(input: ScriptType) -> u64 {
     match input {
         ScriptType::Pkh => 148,
         ScriptType::ShWpkh => 91,
@@ -78,21 +94,21 @@ fn wsh_multi_input_vbytes(k: u8, n: u8) -> u64 {
     (WSH_INPUT_BASE_BYTES * 4 + witness).div_ceil(4)
 }
 
-/// Approximate vbytes for a single-input tx paying the given destination addresses, by input
-/// script type.
-fn estimate_vbytes(input: ScriptType, outputs: &[String]) -> u64 {
+/// Approximate vbytes of a tx whose inputs add `input_vb`, paying the given destination
+/// addresses.
+fn estimate_vbytes(input_vb: u64, outputs: &[String]) -> u64 {
     let out_vb: u64 = outputs.iter().map(|a| output_vbytes(a)).sum();
-    TX_OVERHEAD_VB + input_vbytes(input) + out_vb
+    TX_OVERHEAD_VB + input_vb + out_vb
 }
 
-/// D65 per-coin rule: `fee_sats` would take more than
-/// [`FeeContext::MAX_COIN_FEE_PERCENT`] of a coin worth `amount_sats`. Exactly at the
-/// limit is allowed.
-fn exceeds_coin_fee_limit(amount_sats: u64, fee_sats: u64) -> bool {
+/// D65 fee-share rule: `fee_sats` would take more than
+/// [`FeeContext::MAX_COIN_FEE_PERCENT`] of the coin or address group worth `amount_sats`.
+/// Exactly at the limit is allowed.
+pub(crate) fn exceeds_coin_fee_limit(amount_sats: u64, fee_sats: u64) -> bool {
     fee_sats.saturating_mul(100) > amount_sats.saturating_mul(FeeContext::MAX_COIN_FEE_PERCENT)
 }
 
-/// The most a coin worth `amount_sats` may pay in fees under the per-coin rule.
+/// The most a coin or address group worth `amount_sats` may pay in fees under the per-coin rule.
 fn max_coin_fee(amount_sats: u64) -> u64 {
     amount_sats.saturating_mul(FeeContext::MAX_COIN_FEE_PERCENT) / 100
 }
@@ -156,7 +172,8 @@ pub struct Planner;
 impl Planner {
     /// Generate a migration plan.
     ///
-    /// - `utxos`: the old wallet's current UTXO set.
+    /// - `utxos`: the old wallet's current UTXO set. Coins with the same address leave in one
+    ///   tx, all others apart (ADR 0001).
     /// - `addresses`: fresh new-seed destination addresses (drawn as needed).
     /// - `dial`: the pace — timing only since D106 (1 = shortest schedule, 10 = longest).
     /// - `fee`: fee-market context. The market rate is clamped to
@@ -199,10 +216,11 @@ impl Planner {
     }
 
     /// [`Self::plan_with_band_cap`] with an explicit [`OutputShape`] (decision #13):
-    /// `Whole` gives every coin exactly ONE output — the coin moves whole, minus its fee,
-    /// to one fresh address. The dial then only shapes timing; the plan-wide non-round /
-    /// non-repeated pass still runs (a nudge of at most 997 sats into the fee, so two
-    /// equal coins never produce two equal outputs), and every other rule is unchanged.
+    /// `Whole` gives every tx exactly ONE output — a coin, or the coins of one address, move
+    /// whole, minus the fee, to one fresh address. The dial then only shapes timing; the
+    /// plan-wide non-round / non-repeated pass still runs (a nudge of at most 997 sats into
+    /// the fee, so two equal coins never produce two equal outputs), and every other rule is
+    /// unchanged.
     pub fn plan_shaped<R: Rng>(
         utxos: &[InputUtxo],
         addresses: &mut dyn AddressSource,
@@ -223,6 +241,10 @@ impl Planner {
     /// floor and the plan is exactly what [`Self::plan_shaped`] always produced. Tiny outputs
     /// cost nearly as much to spend as large ones, which pushes a user to combine coins later
     /// — the co-spend that undoes a migration — so a floor protects privacy as well as fees.
+    /// For the coins of one address, "coin" reads as their total.
+    ///
+    /// Nothing is skipped here: a coin not worth moving fails the plan, also one that is only
+    /// not worth adding to the others on its address.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_shaped_min<R: Rng>(
         utxos: &[InputUtxo],
@@ -234,26 +256,61 @@ impl Planner {
         min_output_sats: u64,
         rng: &mut R,
     ) -> Result<MigrationPlan> {
-        let band_cap = sanitize_band_cap(band_cap_sat_per_vb);
-        let floor = min_output_sats.max(DUST_SATS);
         if utxos.is_empty() {
             return Err(Error::EmptyUtxoSet);
         }
+        let market = clamp_market(fee.market_sat_per_vb, sanitize_band_cap(band_cap_sat_per_vb));
+        let (groups, left_behind) = AddressGroup::form(utxos, market);
+        if let Some(coin) = left_behind.first() {
+            let u = utxos.iter().find(|u| u.outpoint == coin.outpoint).expect("a coin of the set");
+            return Err(Error::UneconomicalUtxo {
+                outpoint: coin.outpoint.clone(),
+                amount_sats: coin.amount_sats,
+                fee_sats: (input_vbytes(u.script_type) as f64 * market).ceil() as u64,
+            });
+        }
+        Self::plan_groups(&groups, addresses, dial, fee, band_cap_sat_per_vb, shape, min_output_sats, SendOrder::Shuffled, rng)
+    }
 
-        // Order UTXOs deterministically (largest first) so the plan is stable for a given set
-        // and RNG seed, then SHUFFLE before assigning windows: windows are handed out in
+    /// The plan that moves each of `groups` in one tx, or in one per part when it is too big
+    /// for one ([`AddressGroup::parts`]). A tx not worth making is an error that names its
+    /// group or part by [`AddressGroup::name`] and carries its total.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_groups<R: Rng>(
+        groups: &[AddressGroup],
+        addresses: &mut dyn AddressSource,
+        dial: Dial,
+        fee: &FeeContext,
+        band_cap_sat_per_vb: f64,
+        shape: OutputShape,
+        min_output_sats: u64,
+        send_order: SendOrder,
+        rng: &mut R,
+    ) -> Result<MigrationPlan> {
+        let band_cap = sanitize_band_cap(band_cap_sat_per_vb);
+        let floor = min_output_sats.max(DUST_SATS);
+
+        // The groups come in a stable order (largest first), so the plan is stable for a given
+        // set and RNG seed. SHUFFLE before assigning windows: windows are handed out in
         // iteration order, so without the shuffle the largest coin always broadcast first —
         // an ordering an observer can read off the public amounts and use to cluster the
         // sequence (audit 2026-08-24 F6, "largest-first ordering is a clustering aid").
-        let mut sorted = utxos.to_vec();
-        sorted.sort_by(|a, b| b.amount_sats.cmp(&a.amount_sats).then(a.outpoint.cmp(&b.outpoint)));
-        sorted.shuffle(rng);
+        let mut order = groups.to_vec();
+        order.shuffle(rng);
+        if send_order == SendOrder::KeyVisibleFirst {
+            // A stable sort of the shuffled groups: each part keeps its own random order, and
+            // nothing more is drawn from `rng`.
+            order.sort_by_key(|g| !g.key_exposure().goes_first());
+        }
+        // Only now, whatever the order was: the parts of a large group stay neighbours.
+        let order: Vec<AddressGroup> = order.iter().flat_map(AddressGroup::parts).collect();
 
         let mut txs = Vec::new();
         let mut total_input = 0u64;
         let mut clock = fee.now_unix;
 
-        for (i, utxo) in sorted.iter().enumerate() {
+        for (i, group) in order.iter().enumerate() {
+            let amount_sats = group.amount_sats();
             // Fee band: vary ±25% around market so fee policy isn't a fingerprint — never
             // above the caller's effective ceiling.
             let (mut lo, mut hi) = fee_band(fee.market_sat_per_vb, band_cap, rng);
@@ -265,7 +322,7 @@ impl Planner {
             let n_wanted = match shape {
                 // D109: never more outputs than the coin can give at the smallest output.
                 OutputShape::Split if floor > DUST_SATS => {
-                    choose_output_count(rng).min(((utxo.amount_sats / floor) as usize).max(1))
+                    choose_output_count(rng).min(((amount_sats / floor) as usize).max(1))
                 }
                 OutputShape::Split => choose_output_count(rng),
                 OutputShape::Whole => 1,
@@ -282,7 +339,7 @@ impl Planner {
                 drawn: 0, // for THIS tx; the source itself is at zero
             })?;
             let per_output_vb = output_vbytes(&first);
-            let vb_for = |n: usize| TX_OVERHEAD_VB + input_vbytes(utxo.script_type) + n as u64 * per_output_vb;
+            let vb_for = |n: usize| TX_OVERHEAD_VB + group.input_vbytes() + n as u64 * per_output_vb;
             let fee_for = |n: usize, rate: f64| (vb_for(n) as f64 * rate).ceil() as u64;
 
             // D65 per-coin rule, decided at the un-jittered market center with the cheapest
@@ -291,10 +348,10 @@ impl Planner {
             // after a skip never drops a coin an earlier attempt kept (a verdict on the
             // jittered draw cascaded — 20 borderline coins could all be lost to re-rolls).
             let cheapest = fee_for(1, clamp_market(fee.market_sat_per_vb, band_cap));
-            if exceeds_coin_fee_limit(utxo.amount_sats, cheapest) {
+            if exceeds_coin_fee_limit(amount_sats, cheapest) {
                 return Err(Error::UneconomicalUtxo {
-                    outpoint: utxo.outpoint.clone(),
-                    amount_sats: utxo.amount_sats,
+                    outpoint: group.name().to_string(),
+                    amount_sats,
                     fee_sats: cheapest,
                 });
             }
@@ -306,11 +363,11 @@ impl Planner {
             // `n_wanted` saw the whole coin, so a coin just above k × floor would otherwise
             // draw an address and pay a fee for an output `split_amount_min` then drops.
             let below_floor = |n: usize, rate: f64| {
-                floor > DUST_SATS && utxo.amount_sats.saturating_sub(fee_for(n, rate)) / floor < n as u64
+                floor > DUST_SATS && amount_sats.saturating_sub(fee_for(n, rate)) / floor < n as u64
             };
             let mut n_outputs = n_wanted;
             while n_outputs > 1
-                && (exceeds_coin_fee_limit(utxo.amount_sats, fee_for(n_outputs, fee_rate))
+                && (exceeds_coin_fee_limit(amount_sats, fee_for(n_outputs, fee_rate))
                     || below_floor(n_outputs, fee_rate))
             {
                 n_outputs -= 1;
@@ -325,28 +382,28 @@ impl Planner {
                 addrs.push(addr);
             }
 
-            // Estimate fee for this tx shape; spend the UTXO entirely (no old-seed change).
-            let vb = estimate_vbytes(utxo.script_type, &addrs);
+            // Estimate fee for this tx shape; spend the group entirely (no old-seed change).
+            let vb = estimate_vbytes(group.input_vbytes(), &addrs);
             let mut fee_sats = (vb as f64 * fee_rate).ceil() as u64;
-            if exceeds_coin_fee_limit(utxo.amount_sats, fee_sats) {
+            if exceeds_coin_fee_limit(amount_sats, fee_sats) {
                 // A jitter draw above the share (or a rarer output form than the first
                 // address suggested): pay just under the share — a random 1–997 sats
                 // below it, never below a market-level rate (D106; it used to be exactly
                 // the share, a visible ⌊input/5⌋). The center already fits (`cheapest` ≤
                 // share ⇒ share / vb ≥ the market rate for one output).
-                fee_sats = capped_coin_fee(utxo.amount_sats, vb, clamp_market(fee.market_sat_per_vb, band_cap), rng);
+                fee_sats = capped_coin_fee(amount_sats, vb, clamp_market(fee.market_sat_per_vb, band_cap), rng);
                 fee_rate = fee_sats as f64 / vb as f64;
                 hi = hi.min(fee_rate);
                 lo = lo.min(hi);
             }
-            let spendable = utxo.amount_sats.checked_sub(fee_sats).ok_or(Error::DustUtxo {
-                outpoint: utxo.outpoint.clone(),
-                amount_sats: utxo.amount_sats,
+            let spendable = amount_sats.checked_sub(fee_sats).ok_or(Error::DustUtxo {
+                outpoint: group.name().to_string(),
+                amount_sats,
             })?;
             if spendable < DUST_SATS {
                 return Err(Error::DustUtxo {
-                    outpoint: utxo.outpoint.clone(),
-                    amount_sats: utxo.amount_sats,
+                    outpoint: group.name().to_string(),
+                    amount_sats,
                 });
             }
 
@@ -371,15 +428,16 @@ impl Planner {
 
             txs.push(PlannedTx {
                 seq: i,
-                inputs: vec![utxo.outpoint.clone()],
+                inputs: group.coins().iter().map(|c| c.outpoint.clone()).collect(),
                 is_two_input_exception: false,
                 outputs,
                 not_before,
                 not_after,
                 fee_band_sat_per_vb: (lo, hi),
+                key_exposure: Some(group.key_exposure()),
             });
 
-            total_input += utxo.amount_sats;
+            total_input += amount_sats;
         }
 
         // Plan-wide: no output amount may be a round multiple or repeat another output
@@ -388,7 +446,7 @@ impl Planner {
         // reintroduce offenders. Each tx's nudges are capped at the fee headroom the
         // per-coin rule leaves it (D65), so "keeps at least 80%" survives the pass.
         let input_amount: std::collections::HashMap<&String, u64> =
-            sorted.iter().map(|u| (&u.outpoint, u.amount_sats)).collect();
+            order.iter().flat_map(AddressGroup::coins).map(|u| (&u.outpoint, u.amount_sats)).collect();
         let fee_headroom: Vec<u64> = txs
             .iter()
             .map(|t| {
@@ -412,7 +470,11 @@ impl Planner {
 
         let completion = txs.iter().map(|t| t.not_after).max().unwrap_or(fee.now_unix);
         let tx_count = txs.len();
-        let (score, notes) = privacy_score(&txs, dial, total_input, shape);
+        let (score, mut notes) = privacy_score(&txs, dial, total_input, shape);
+        let first = order.iter().filter(|g| g.key_exposure().goes_first()).count();
+        if send_order == SendOrder::KeyVisibleFirst && first > 0 && first < order.len() {
+            notes.push_str(" Key-visible coins leave first by request: the order can hint that these sends belong together.");
+        }
 
         Ok(MigrationPlan {
             txs,
@@ -430,9 +492,11 @@ impl Planner {
     /// [`Error::UneconomicalUtxo`] (it would keep less than 80% of itself even as a single
     /// output) is dropped and the planner re-runs — each attempt on a FRESH address source
     /// over `addresses`, so a failed attempt's draws are never counted as consumed. Bounded:
-    /// every retry removes one coin. A single small coin (anyone can send 600 sats to a
-    /// public old address) therefore never blocks the whole plan; when every coin is
-    /// uneconomical the result is [`Error::NothingEconomical`] with the totals. The skipped
+    /// every retry removes one coin, or all the coins of one address (of one part, when they
+    /// are too many for one tx), which are judged by their total. A coin not worth the input it adds to the others on its address is
+    /// dropped before that and the others go without it. A single small coin (anyone can send
+    /// 600 sats to a public old address) therefore never blocks the whole plan; when every
+    /// coin is uneconomical the result is [`Error::NothingEconomical`] with the totals. The skipped
     /// coins come back with the plan so no caller can lose them silently.
     ///
     /// Before any of that, every coin with `confirmations == 0` is set aside as
@@ -481,6 +545,25 @@ impl Planner {
         min_output_sats: u64,
         rng: &mut R,
     ) -> Result<PlanOutcome> {
+        Self::plan_skipping_uneconomical_ordered(
+            utxos, addresses, dial, fee, band_cap_sat_per_vb, shape, min_output_sats, SendOrder::Shuffled, rng)
+    }
+
+    /// [`Self::plan_skipping_uneconomical_shaped_min`] with an explicit [`SendOrder`]. It
+    /// decides only which send gets which place: for the same random seed the same draws are
+    /// made, and a plan whose sends all belong to one part is the shuffled plan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_skipping_uneconomical_ordered<R: Rng>(
+        utxos: &[InputUtxo],
+        addresses: &[String],
+        dial: Dial,
+        fee: &FeeContext,
+        band_cap_sat_per_vb: f64,
+        shape: OutputShape,
+        min_output_sats: u64,
+        order: SendOrder,
+        rng: &mut R,
+    ) -> Result<PlanOutcome> {
         let mut skipped = SkippedCoins::default();
         let mut remaining: Vec<InputUtxo> = Vec::with_capacity(utxos.len());
         for u in utxos {
@@ -494,9 +577,24 @@ impl Planner {
             return Err(Error::NothingConfirmed { coins: skipped.count(), sats: skipped.sats() });
         }
         let unconfirmed_coins = skipped.count();
+        if remaining.is_empty() {
+            return Err(Error::EmptyUtxoSet);
+        }
+        let market = clamp_market(fee.market_sat_per_vb, sanitize_band_cap(band_cap_sat_per_vb));
+        let (mut groups, left_behind) = AddressGroup::form(&remaining, market);
+        skipped.coins.extend(left_behind);
         loop {
+            if groups.is_empty() {
+                let uneconomical = skipped.with_reason(SkipReason::Uneconomical);
+                return Err(Error::NothingEconomical {
+                    coins: uneconomical.count(),
+                    sats: uneconomical.sats(),
+                    market_sat_per_vb: fee.market_sat_per_vb,
+                    unconfirmed_coins,
+                });
+            }
             let mut source = VecAddressSource::new(addresses.to_vec());
-            match Self::plan_shaped_min(&remaining, &mut source, dial, fee, band_cap_sat_per_vb, shape, min_output_sats, rng) {
+            match Self::plan_groups(&groups, &mut source, dial, fee, band_cap_sat_per_vb, shape, min_output_sats, order, rng) {
                 Ok(plan) => {
                     return Ok(PlanOutcome {
                         plan,
@@ -504,18 +602,11 @@ impl Planner {
                         skipped,
                     })
                 }
-                Err(Error::DustUtxo { outpoint, amount_sats })
-                | Err(Error::UneconomicalUtxo { outpoint, amount_sats, .. }) => {
-                    remaining.retain(|u| u.outpoint != outpoint);
-                    skipped.push(outpoint, amount_sats, SkipReason::Uneconomical);
-                    if remaining.is_empty() {
-                        let uneconomical = skipped.with_reason(SkipReason::Uneconomical);
-                        return Err(Error::NothingEconomical {
-                            coins: uneconomical.count(),
-                            sats: uneconomical.sats(),
-                            market_sat_per_vb: fee.market_sat_per_vb,
-                            unconfirmed_coins,
-                        });
+                Err(Error::DustUtxo { outpoint, .. }) | Err(Error::UneconomicalUtxo { outpoint, .. }) => {
+                    let refused = groups.iter_mut().find_map(|g| g.take_part(&outpoint)).expect("the refused group or part is one of these");
+                    groups.retain(|g| !g.is_empty());
+                    for c in refused {
+                        skipped.push(c.outpoint, c.amount_sats, SkipReason::Uneconomical);
                     }
                 }
                 Err(e) => return Err(e),
@@ -997,7 +1088,7 @@ pub(crate) fn send_spread<R: Rng>(n_txs: usize, dial: Dial, draws: usize, rng: &
 }
 
 /// p10, p50, p90 (nearest rank) of a non-empty sample.
-fn percentiles(v: &mut [u64]) -> [u64; 3] {
+pub(crate) fn percentiles(v: &mut [u64]) -> [u64; 3] {
     v.sort_unstable();
     let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
     [at(0.1), at(0.5), at(0.9)]
@@ -1034,11 +1125,12 @@ fn privacy_score(txs: &[PlannedTx], dial: Dial, total_input: u64, shape: OutputS
             total_input
         ),
         OutputShape::Whole => format!(
-            "Plan: {n} txs over the schedule, WHOLE COINS — one output per coin (each coin moves \
-             to one fresh address, minus its fee), dial {}/10. Amounts are NOT decorrelated by \
-             choice: an observer can pair each old coin with its new one by amount. Timing cover, \
-             one coin per transaction and fresh addresses still apply. Does NOT defeat a \
-             well-resourced chain-analysis adversary. Total moved: {} sats.",
+            "Plan: {n} txs over the schedule, WHOLE COINS — one output per transaction \
+             (a coin, or the coins of one address together, moves to one fresh address, minus \
+             the fee), dial {}/10. Amounts are NOT decorrelated by choice: an observer can pair \
+             old coins with new ones by amount. Timing cover, fresh addresses and the rule that \
+             coins on different addresses never share a transaction still apply. Does NOT \
+             defeat a well-resourced chain-analysis adversary. Total moved: {} sats.",
             dial.value(),
             total_input
         ),
@@ -1067,6 +1159,7 @@ mod tests {
             not_before: 0,
             not_after: 1,
             fee_band_sat_per_vb: (1.0, 2.0),
+            key_exposure: None,
         }
     }
 
@@ -1175,10 +1268,12 @@ mod tests {
             let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
             let utxos: Vec<InputUtxo> = (0..24)
                 .map(|i| InputUtxo {
+                    address: None,
                     outpoint: format!("{i:064x}:0"),
                     amount_sats: 60_000,
                     script_type: ScriptType::Wpkh,
                     confirmations: 6,
+                    key_exposure: Default::default(),
                 })
                 .collect();
             let mut src = VecAddressSource::new(
@@ -1254,10 +1349,12 @@ mod tests {
             let n = rng.gen_range(1usize..8);
             let utxos: Vec<InputUtxo> = (0..n)
                 .map(|i| InputUtxo {
+                    address: None,
                     outpoint: format!("{:064x}:{}", i, i),
                     amount_sats: rng.gen_range(50_000u64..100_000_000),
                     script_type: ScriptType::Wpkh,
                     confirmations: 6,
+                    key_exposure: Default::default(),
                 })
                 .collect();
             let provisioned = n * 6 + 8;
@@ -1348,10 +1445,12 @@ mod tests {
         let auto = FeeContext::MAX_AUTO_SAT_PER_VB;
         let utxos: Vec<InputUtxo> = (0..20)
             .map(|i| InputUtxo {
+                address: None,
                 outpoint: format!("{:064x}:0", i + 1),
                 amount_sats: 100_000_000 + i as u64 * 7_777,
                 script_type: ScriptType::Wpkh,
                 confirmations: 10,
+                key_exposure: Default::default(),
             })
             .collect();
         for seed in 0..20u64 {
@@ -1378,10 +1477,12 @@ mod tests {
     fn hostile_fee_estimate_is_capped_at_the_ceiling() {
         let utxos: Vec<InputUtxo> = (0..8)
             .map(|i| InputUtxo {
+                address: None,
                 outpoint: format!("{i:064x}:0"),
                 amount_sats: 50_000_000, // 0.5 BTC — clears dust even at the capped rate
                 script_type: ScriptType::Wpkh,
                 confirmations: 6,
+                key_exposure: Default::default(),
             })
             .collect();
         for seed in 0..20u64 {
@@ -1414,10 +1515,12 @@ mod tests {
 
     fn wpkh_coin(tag: u64, amount_sats: u64) -> InputUtxo {
         InputUtxo {
+            address: None,
             outpoint: format!("{tag:064x}:0"),
             amount_sats,
             script_type: ScriptType::Wpkh,
             confirmations: 6,
+            key_exposure: Default::default(),
         }
     }
 
@@ -1465,7 +1568,7 @@ mod tests {
             assert!(f >= 413, "seed {seed}: fee {f} below the jitter floor");
             let tx = &plan.txs[0];
             let addrs: Vec<String> = tx.outputs.iter().map(|o| o.to_address.clone()).collect();
-            let vb = estimate_vbytes(ScriptType::Wpkh, &addrs);
+            let vb = estimate_vbytes(input_vbytes(ScriptType::Wpkh), &addrs);
             let (lo, hi) = tx.fee_band_sat_per_vb;
             assert!(lo >= 1.0 && lo <= hi, "seed {seed}: malformed band ({lo}, {hi})");
             if (hi - f as f64 / vb as f64).abs() < 1e-9 {
@@ -1558,7 +1661,7 @@ mod tests {
             for t in out.plan.txs.iter() {
                 let fee_sats = t.fee_sats_hint(3_000);
                 let addrs: Vec<String> = t.outputs.iter().map(|o| o.to_address.clone()).collect();
-                let vb = estimate_vbytes(ScriptType::Wpkh, &addrs) as f64;
+                let vb = estimate_vbytes(input_vbytes(ScriptType::Wpkh), &addrs) as f64;
                 if t.outputs.len() == 1 && t.fee_band_sat_per_vb.1 * vb >= 495.0 - 1e-6 && t.fee_band_sat_per_vb.1 * vb <= fee_sats as f64 + 1e-6 {
                     capped += 1;
                     capped_fees.insert(fee_sats);
@@ -1719,10 +1822,10 @@ mod tests {
     #[test]
     fn whole_shape_moves_each_coin_to_exactly_one_output() {
         let utxos = vec![
-            InputUtxo { outpoint: "a:0".into(), amount_sats: 80_000_000, script_type: ScriptType::Wpkh, confirmations: 6 },
-            InputUtxo { outpoint: "b:0".into(), amount_sats: 80_000_000, script_type: ScriptType::Wpkh, confirmations: 6 },
-            InputUtxo { outpoint: "c:1".into(), amount_sats: 700_000, script_type: ScriptType::Tr, confirmations: 6 },
-            InputUtxo { outpoint: "d:0".into(), amount_sats: 600, script_type: ScriptType::Wpkh, confirmations: 6 }, // uneconomical
+            InputUtxo { address: None, outpoint: "a:0".into(), amount_sats: 80_000_000, script_type: ScriptType::Wpkh, confirmations: 6, key_exposure: Default::default() },
+            InputUtxo { address: None, outpoint: "b:0".into(), amount_sats: 80_000_000, script_type: ScriptType::Wpkh, confirmations: 6, key_exposure: Default::default() },
+            InputUtxo { address: None, outpoint: "c:1".into(), amount_sats: 700_000, script_type: ScriptType::Tr, confirmations: 6, key_exposure: Default::default() },
+            InputUtxo { address: None, outpoint: "d:0".into(), amount_sats: 600, script_type: ScriptType::Wpkh, confirmations: 6, key_exposure: Default::default() }, // uneconomical
         ];
         let addrs: Vec<String> = (0..40).map(|i| format!("bc1qwhole{i:04}")).collect();
         let fee = FeeContext { market_sat_per_vb: 5.0, now_unix: 1_700_000_000 };
@@ -2007,7 +2110,7 @@ mod tests {
                 let tx = &plan.txs[0];
                 assert_eq!(8 - src.remaining(), tx.outputs.len(), "{amount} seed {seed}: an address drawn for no output");
                 let paid = amount - tx.outputs.iter().map(|o| o.amount_sats).sum::<u64>();
-                let vb = estimate_vbytes(ScriptType::Wpkh, &tx.outputs.iter().map(|o| o.to_address.clone()).collect::<Vec<_>>());
+                let vb = estimate_vbytes(input_vbytes(ScriptType::Wpkh), &tx.outputs.iter().map(|o| o.to_address.clone()).collect::<Vec<_>>());
                 let (_, hi) = tx.fee_band_sat_per_vb;
                 assert!(paid as f64 / vb as f64 <= hi + 1.0 / vb as f64, "{amount} seed {seed}: paid {paid} for {vb} vB, above the band {hi}");
             }
@@ -2063,10 +2166,12 @@ mod tests {
 
     fn wsh_coin(tag: u64, amount_sats: u64, k: u8, n: u8) -> InputUtxo {
         InputUtxo {
+            address: None,
             outpoint: format!("{tag:064x}:1"),
             amount_sats,
             script_type: ScriptType::WshMulti { k, n },
             confirmations: 6,
+            key_exposure: Default::default(),
         }
     }
 
@@ -2112,7 +2217,7 @@ mod tests {
             wsh_coin(2, 3_234_561, 2, 3),
             wpkh_coin(3, 4_345_671),
             wsh_coin(4, 5_456_781, 3, 5),
-            InputUtxo { outpoint: format!("{:064x}:0", 5), amount_sats: 6_567_891, script_type: ScriptType::Tr, confirmations: 6 },
+            InputUtxo { address: None, outpoint: format!("{:064x}:0", 5), amount_sats: 6_567_891, script_type: ScriptType::Tr, confirmations: 6, key_exposure: Default::default() },
         ];
         let fee = FeeContext { market_sat_per_vb: 12.0, now_unix: 1_700_000_000 };
         for seed in 0..60u64 {
@@ -2125,7 +2230,7 @@ mod tests {
                 for tx in &plan.txs {
                     let coin = utxos.iter().find(|u| u.outpoint == tx.inputs[0]).unwrap();
                     let addrs: Vec<String> = tx.outputs.iter().map(|o| o.to_address.clone()).collect();
-                    let vb = estimate_vbytes(coin.script_type, &addrs);
+                    let vb = estimate_vbytes(input_vbytes(coin.script_type), &addrs);
                     let paid = tx.fee_sats_hint(coin.amount_sats);
                     let (lo, hi) = tx.fee_band_sat_per_vb;
                     // Never below the band at the coin's own size; nudges (≤ 997 sats each)

@@ -10,7 +10,7 @@
 //! says it needs you (the vault list and the StartOS Migration check show it). The saved key
 //! is left in place on a failure, so a later restart can try again; it is replaced the
 //! moment the vault is opened with its password while its plan sends, and removed by any
-//! close.
+//! close. A server that does not keep sending after a restart removes it at boot (D186).
 //!
 //! What resumes is safe by construction, because it is the same scheduler on the same
 //! vault: missed windows are re-anchored with their spacing kept (`catch_up_schedule`, every
@@ -30,14 +30,20 @@ pub async fn resume_after_restart(state: &Arc<AppState>) {
     // D136: a crash between writing a saved key and renaming it into place leaves it under
     // its temporary name. Nothing reads that file, so it is wiped beside every vault at every
     // boot, whether that vault resumes or not — never left on the drive.
+    // D186: with this turned off, the finished key goes too. Whoever turned it off no longer
+    // wants a key on the disk, and the next open could be far away or never come.
+    let keeps_sending = state.keep_sending_after_restart();
     for name in state.list_vaults() {
         if let Ok(path) = state.resolve_vault(&name) {
+            if !keeps_sending && store::remove_resume_key(&path) {
+                tracing::info!(vault = %name, "removed a saved key: this server does not keep sending after a restart");
+            }
             if store::remove_unfinished_resume_key(&path) {
                 tracing::info!(vault = %name, "removed a saved key left half-written by a crash");
             }
         }
     }
-    if !state.keep_sending_after_restart() || state.scheduler_interval_secs().is_none() || state.is_unlocked() {
+    if !keeps_sending || state.scheduler_interval_secs().is_none() || state.is_unlocked() {
         return;
     }
     let candidates: Vec<(String, std::path::PathBuf)> = state

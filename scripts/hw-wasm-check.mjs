@@ -14,6 +14,14 @@
 // the module's, and a Coldcard or BitBox02 whose name breaks it cannot connect in the browser.
 // A Ledger has no name rule; what the picker is asked for (vendor 0x2c97) is its only limit.
 //
+// And what a Ledger must be given to sign a single-key source ("Ledger" below): with no wallet
+// policy the module refuses before anything is sent.
+//
+// And which key a Trezor is asked for to read the master fingerprint ("Trezor" below): firmware
+// 2.13.1 and later warns on a root key request, and scripts/bhwi/0004-*.patch stops making one.
+// And how a Trezor's account key requests are labelled: by the path's purpose, or the device warns
+// of a wrong derivation path when it shows the key (scripts/bhwi/0005-*.patch).
+//
 // A line starting "ok" was asserted. A line starting "not verified" names what a fake
 // transport cannot show; nothing is claimed for it. Exit status 1 on any failed assertion.
 import fs from 'node:fs';
@@ -202,7 +210,116 @@ console.log('Ledger — no step between connect and the first command');
   // app's GET_MASTER_FINGERPRINT (class e1, instruction 05).
   check('Ledger: get_master_fingerprint goes out at once, no unlock', sent.length ? hex(sent[0].slice(0, 12)) : null, '01010500000005e105000100');
 }
-notVerified('Ledger: the answer (a real Ledger needs its Bitcoin app open); the fake never answers');
+// The commands a Ledger was sent, put back together from its HID frames (channel 0101, tag 05,
+// sequence, and in the first frame the command's length): [{ command: 'e104', data: <hex> }].
+function ledgerCommands(sent) {
+  const out = [];
+  let body = [], length = 0;
+  for (const report of sent) {
+    const first = report[3] === 0 && report[4] === 0;
+    if (first) { length = (report[5] << 8) | report[6]; body = []; }
+    body.push(...report.slice(first ? 7 : 5));
+    if (body.length < length) continue;
+    const command = Uint8Array.from(body.slice(0, length));
+    out.push({ command: hex(command.slice(0, 2)), data: hex(command.slice(5)) });
+  }
+  return out;
+}
+const ledger = async () => {
+  plugged.hid = new HIDDevice(0x2c97, 0x5011, 'Nano S+', null);
+  const c = new bhwi.Client();
+  await c.connect_ledger(noop);
+  return { c, dev: plugged.hid };
+};
+// SIGN_PSBT is e104; its last 64 bytes are the id of the wallet policy to sign with and the
+// HMAC of its registration, 32 zero bytes for a policy that needs none.
+const signsWith = sent => ledgerCommands(sent).map(({ command, data }) => ({ command, policy: data.slice(-128, -64), hmac: data.slice(-64) }));
+// The app signs a standard single-key account with no registration: the policy has an empty name
+// and its HMAC is 32 zero bytes (LedgerHQ/app-bitcoin, doc/wallet.md "Default wallets" and
+// doc/bitcoin.md SIGN_PSBT). The ids below were computed with Ledger's own Python client
+// (bitcoin_client/ledger_bitcoin/wallet.py, WalletPolicy("", template, [key]).id), not with bhwi.
+// The key is the BIP84 test vector's account key; only its text matters here.
+const NO_HMAC = '0'.repeat(64);
+const LEDGER_XPUB = 'xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V';
+const LEDGER_TPUB = 'tpubDDKt73GkzH3uet2VMDrbFDhsc6QsFFvL9UhyVvve7TXwLuwHfw2Dd1kF8se2mxnrFBXH19s8Mb4FLFCe8sbF9yHPiy1rzp9zjBzbquNmLbs';
+const WPKH_POLICY = 'ad9de30bf97a12adf70b45ece3890a8f1861c317f478ab3a80acdb59902252d4';
+{
+  const { c, dev } = await ledger();
+  check('Ledger: sign_psbt with no policy fails', await outcome(() => c.sign_psbt(PSBT, null, null, null)), { err: 'Failed to sign psbt: Interpreter(MissingCommandInfo("ledger sign tx context"))' });
+  check('Ledger: sign_psbt with no policy sent 0 reports', dev.sent.length, 0);
+}
+// What the page passes (ledgerDefaultPolicy in crates/server/src/ui.rs): an empty name, the source
+// wallet's own descriptor, no HMAC. 0 and 100 are the first and last account the app takes this way.
+for (const [type, descriptor, purpose, accounts] of [
+  ['wpkh', key => `wpkh(${key})`, 84, [
+    ["0'/0'", WPKH_POLICY],
+    ["0'/1'", 'e9e881e5a30951b91a6e42bdf02ecfdc23d1175fe778139d7413d7ff1101f098'],
+    ["0'/100'", 'd5c133a09d41abc7bad8a574f07892674d482f5b1006c5f2f9454ed6e91fd483'],
+    ["1'/0'", '839305966e894430854a8a8a64912b9a440dc3f35ec22f1645c6eeca94faa6ce'],
+  ]],
+  ['pkh', key => `pkh(${key})`, 44, [
+    ["0'/0'", '5a3c463fccbadae8a7917c3fd06ae9f283d3a08402f0a8977607bdda462880d4'],
+    ["0'/1'", 'dffb876e68bd4c19b747227df8b3604f750748aa3ea1926643e4de0a0c4482b2'],
+    ["0'/100'", '14c958a94ee526de35b99776ecd8e075c09e5ad62248460a0af59f869bbe950c'],
+    ["1'/0'", 'f1295f021e157aa166ce90ba8a46733f0260fb6a4c35df1aff7807b5217efd89'],
+  ]],
+  ['sh(wpkh)', key => `sh(wpkh(${key}))`, 49, [
+    ["0'/0'", '38e4b7109ec1c68da577a93d7bb73c08711b1ed4cacc8e3f13528cb7069421eb'],
+    ["0'/1'", 'bddccda3b19990fff60d262cf66b3e045709c60c0fe31859b48b2db603c58541'],
+    ["0'/100'", 'b50e696f071fd4addbb8386112b0c5097a6a9f1842abf3ce145b48becf8002cf'],
+    ["1'/0'", '58895f22cb151b1c7c459cbc977730b4e7d3bdf4ca42422203c0f72adb5273ac'],
+  ]],
+  ['tr', key => `tr(${key})`, 86, [
+    ["0'/0'", '370946a514df392f9c6657fe295e72ce73bb5860bd0e427a98d88359e52422d6'],
+    ["0'/1'", '844b0177307135083caea66bfc4f613185ec05cc301a1878440f59b4aabb89e6'],
+    ["0'/100'", 'f19f6080af043fc873cb78e65d28193b61df2a699b6cf6d9a28698add7f5b0b5'],
+    ["1'/0'", '667043a3f80879595743434c31938733715823f596ccade7fc57e6f18afcab8a'],
+  ]],
+]) {
+  for (const [account, policy] of accounts) { // coin type (0' mainnet, 1' every test network), then the account
+    const { c, dev } = await ledger(), key = `[73c5da0a/${purpose}'/${account}]${account.startsWith("1'") ? LEDGER_TPUB : LEDGER_XPUB}/<0;1>/*`;
+    check(`Ledger: sign_psbt for a ${type} source at ${purpose}'/${account} sends SIGN_PSBT with its default policy and no HMAC`,
+      signsWith(await sentBy(dev, () => c.sign_psbt(PSBT, '', descriptor(key), null), 4)), [{ command: 'e104', policy, hmac: NO_HMAC }]);
+  }
+}
+// A Ledger that gives these answers in order, each with its status word (9000 = done), then none.
+function ledgerAnswers(dev, answers, status = [0x90, 0x00]) {
+  dev.responder = (d, report) => {
+    if (report[3] || report[4] || !answers.length) return;
+    const body = [...answers.shift(), ...status], framed = [body.length >> 8, body.length & 0xff, ...body];
+    for (let i = 0, seq = 0; i < framed.length; i += 59, seq++) {
+      const out = new Uint8Array(64);
+      out.set([0x01, 0x01, 0x05, seq >> 8, seq & 0xff, ...framed.slice(i, i + 59)]);
+      d.emit(out);
+    }
+  };
+}
+// What the page's app-version check reads before it signs a Taproot source (D174). The answer to
+// b001 is 01, then name, version and flags, each after its length; with no app open the
+// dashboard answers the same command as "BOLOS" and the version of the OS.
+for (const [name, version] of [['Bitcoin', '2.5.1'], ['Bitcoin Test', '2.6.0'], ['BOLOS', '1.7.2']]) {
+  const { c, dev } = await ledger();
+  ledgerAnswers(dev, [[1, name.length, ...Buffer.from(name), version.length, ...Buffer.from(version), 1, 0]]);
+  const { ok } = await outcome(() => c.get_info());
+  check(`Ledger: get_info asks b001 and gives the name and version of what is open (${name} ${version})`,
+    [ledgerCommands(dev.sent).map(x => x.command), ok && ok.firmware, ok && ok.version], [['b001'], name, version]);
+}
+{
+  const { c, dev } = await ledger();
+  ledgerAnswers(dev, [[]], [0x55, 0x15]);
+  check('Ledger: get_info fails when the device answers with an error (5515, locked)', 'err' in await outcome(() => c.get_info()), true);
+}
+{
+  // Address check of a single-key wallet: the module asks for the fingerprint and the account
+  // key, then for the address with the same default policy. This Ledger answers the first two.
+  const { c, dev } = await ledger();
+  ledgerAnswers(dev, [[0x73, 0xc5, 0xda, 0x0a], [...Buffer.from(LEDGER_XPUB)]]);
+  const commands = ledgerCommands(await sentBy(dev, () => c.display_address_by_path(ACCOUNT + '/0/0', true, 'native-segwit'), 4));
+  // GET_WALLET_ADDRESS: 01 show it, policy id, HMAC, 00 receive, 00000000 address index.
+  check('Ledger: display_address_by_path needs no registration either', [commands.map(x => x.command), commands.at(-1).data],
+    [['e105', 'e100', 'e103'], `01${WPKH_POLICY}${NO_HMAC}0000000000`]);
+}
+notVerified('Ledger: every answer of a real one (it needs its Bitcoin app open). That the app takes the default policy without registration is read from its documentation and source; the fake answers neither the signing nor the address request.');
 
 // ---- BitBox02 -----------------------------------------------------------------------------
 console.log('BitBox02 — connect does not pair; unlock(network) does');
@@ -310,6 +427,105 @@ console.log('Jade — the wasm does not enforce unlock; the device does');
 notVerified('Jade: that a locked Jade refuses get_xpub until auth_user ran (the fake never answers). The page calls unlock for Jade.');
 
 // ---- Trezor -------------------------------------------------------------------------------
+// Codec v1 on the wire: 64-byte reports, 3f 23 23, message type (2 bytes), payload length
+// (4 bytes), payload. Message types: 0 Initialize, 11 GetPublicKey, 12 PublicKey, 15 SignTx,
+// 17 Features.
+// A GetPublicKey payload in protobuf: 08 <varint> per path step (0x80000054 = 84', written
+// d4 80 80 80 08), 18 00 show_display off, 22 07 <coin name>, 28 <script type> (0 legacy,
+// 3 native segwit, 4 nested segwit, 5 Taproot), 30 01 ignore_xpub_magic.
+console.log('Trezor — the master fingerprint is read from an account key (m/84\'/coin\'/0\'), not the root key; an account key request is labelled by its purpose');
+{
+  const frame = (type, payload) => { const r = new Uint8Array(64); r.set([0x3f, 0x23, 0x23, type >> 8, type & 0xff, 0, 0, 0, payload.length, ...payload]); return r; };
+  const ACCOUNT_KEY = { mainnet: '08d48080800808808080800808808080800818002207426974636f696e28033001', testnet: '08d48080800808818080800808808080800818002207546573746e657428033001', regtest: '08d480808008088180808008088080808008180022075265677465737428033001' };
+  const ROOT_KEY = '18002207426974636f696e28003001';
+  const request = payload => hex(frame(11, [...Buffer.from(payload, 'hex')]));
+  // A Trezor that answers Initialize with empty Features and GetPublicKey with `publicKeys`,
+  // one per request, in order; after the last one it stops answering.
+  const trezor = async (network, publicKeys = []) => {
+    const dev = new USBDevice(); plugged.usb = dev;
+    const replies = [], readers = [], left = [...publicKeys];
+    const answer = report => { const reader = readers.shift(); if (reader) reader(report); else replies.push(report); };
+    dev.transferIn = () => new Promise(resolve => {
+      const give = report => resolve(Object.assign(Object.create(USBInTransferResult.prototype), { status: 'ok', data: new DataView(report.buffer) }));
+      const waiting = replies.shift(); if (waiting) give(waiting); else readers.push(give);
+    });
+    dev.transferOut = async (_endpoint, data) => {
+      const u = bytes(data); dev.sent.push(u);
+      const type = (u[3] << 8) | u[4];
+      if (type === 0) answer(frame(17, []));
+      if (type === 11 && left.length) answer(frame(12, left.shift()));
+      return new USBOutTransferResult('ok', u.length);
+    };
+    const c = new bhwi.Client();
+    check(`Trezor (${network}): connect resolves once the device answers Initialize with Features`, await outcome(() => c.connect_trezor(network, noop, undefined, {
+      app_name: 'longship', host_name: 'hw-wasm-check', credentials: [], on_credential: noop, on_pairing_code: async () => '', on_prompt: noop,
+    })), {});
+    check(`Trezor (${network}): that device speaks codec v1`, c.trezor_protocol(), 'v1');
+    dev.sent = [];
+    check(`Trezor (${network}): unlock resolves`, await outcome(() => c.unlock(network)), {});
+    check(`Trezor (${network}): unlock sent one Initialize`, dev.sent.map(hex), [hex(frame(0, []))]);
+    dev.sent = [];
+    return { c, dev };
+  };
+  // Every network name the page can pass (hwNet() in crates/server/src/ui.rs).
+  for (const [network, key] of [['bitcoin', ACCOUNT_KEY.mainnet], ['testnet', ACCOUNT_KEY.testnet], ['signet', ACCOUNT_KEY.testnet], ['regtest', ACCOUNT_KEY.regtest]]) {
+    let { c, dev } = await trezor(network);
+    check(`Trezor (${network}): get_master_fingerprint asks for the account key, no display`, (await sentBy(dev, () => c.get_master_fingerprint())).map(hex), [request(key)]);
+    ({ c, dev } = await trezor(network));
+    check(`Trezor (${network}): sign_psbt asks for the account key first, no display`, (await sentBy(dev, () => c.sign_psbt(PSBT, undefined, undefined, undefined))).map(hex), [request(key)]);
+  }
+  // The account key requests: the script type follows the path's purpose, because the firmware
+  // compares the two when it shows a key and warns "Wrong derivation path for selected account."
+  // when they differ (scripts/bhwi/0005-*.patch). Paths as hwPath() in crates/server/src/ui.rs
+  // writes them; a hardened step n' is 08, then n (ac 44, b0 48, b1 49, d4 84, d6 86, 80 to 83
+  // for 0 to 3), then 80808008. 18 00 / 18 01 is show_display off / on.
+  for (const [network, coin, coinName] of [
+    ['bitcoin', 0, '2207426974636f696e'], ['testnet', 1, '2207546573746e6574'],
+    ['signet', 1, '2207546573746e6574'], ['regtest', 1, '220752656774657374'],
+  ]) {
+    const coinStep = coin ? '088180808008' : '088080808008';
+    for (const [what, path, before, after, label] of [
+      ['legacy', `m/44'/${coin}'/0'`, '08ac80808008', '088080808008', '2800'],
+      ['nested segwit', `m/49'/${coin}'/0'`, '08b180808008', '088080808008', '2804'],
+      ['native segwit', `m/84'/${coin}'/0'`, '08d480808008', '088080808008', '2803'],
+      ['Taproot', `m/86'/${coin}'/0'`, '08d680808008', '088080808008', '2805'],
+      ['Taproot', `m/86'/${coin}'/3'`, '08d680808008', '088380808008', '2805'],
+      ['native segwit (multisig cosigner)', `m/48'/${coin}'/0'/2'`, '08b080808008', '088080808008088280808008', '2803'],
+    ]) {
+      for (const [display, shown] of [[false, '1800'], [true, '1801']]) {
+        const { c, dev } = await trezor(network);
+        check(`Trezor (${network}): get_extended_pubkey at ${path}, display ${display ? 'on' : 'off'}, is labelled ${what}`,
+          (await sentBy(dev, () => c.get_extended_pubkey(path, display))).map(hex), [request(before + coinStep + after + shown + coinName + label + '3001')]);
+      }
+    }
+  }
+  // PublicKey payload: 0a 00 an empty node, 12 00 an empty xpub, 18 <varint> root_fingerprint.
+  // 0x1a2b3c4d as a varint is cd f8 ac d1 01.
+  const WITH_ROOT_FINGERPRINT = [0x0a, 0x00, 0x12, 0x00, 0x18, 0xcd, 0xf8, 0xac, 0xd1, 0x01];
+  const NO_ROOT_FINGERPRINT = [0x0a, 0x00, 0x12, 0x00];
+  {
+    const { c, dev } = await trezor('bitcoin', [WITH_ROOT_FINGERPRINT]);
+    check('Trezor: get_master_fingerprint answers with the reply\'s root_fingerprint', await outcome(() => c.get_master_fingerprint()), { ok: '1a2b3c4d' });
+    check('Trezor: with root_fingerprint in the reply, the root key is never asked for', dev.sent.map(hex), [request(ACCOUNT_KEY.mainnet)]);
+  }
+  {
+    // SignTx payload for PSBT: 08 02 two outputs, 10 01 one input, 1a 07 <coin name>,
+    // 20 02 version 2, 28 00 lock time 0.
+    const SIGN_TX = '080210011a07426974636f696e20022800';
+    const { c, dev } = await trezor('bitcoin', [WITH_ROOT_FINGERPRINT]);
+    check('Trezor: with root_fingerprint in the reply, sign_psbt sends SignTx next and no second key request', (await sentBy(dev, () => c.sign_psbt(PSBT, undefined, undefined, undefined), 2)).map(hex), [request(ACCOUNT_KEY.mainnet), hex(frame(15, [...Buffer.from(SIGN_TX, 'hex')]))]);
+  }
+  {
+    const { c, dev } = await trezor('bitcoin', [NO_ROOT_FINGERPRINT]);
+    check('Trezor: a reply without root_fingerprint is followed by the request for the root key (old firmware)', (await sentBy(dev, () => c.get_master_fingerprint(), 2)).map(hex), [request(ACCOUNT_KEY.mainnet), request(ROOT_KEY)]);
+  }
+  {
+    const { c, dev } = await trezor('bitcoin', [NO_ROOT_FINGERPRINT]);
+    check('Trezor: sign_psbt does the same', (await sentBy(dev, () => c.sign_psbt(PSBT, undefined, undefined, undefined), 2)).map(hex), [request(ACCOUNT_KEY.mainnet), request(ROOT_KEY)]);
+  }
+}
+notVerified('Trezor: what a real device answers. That firmware 2.13.1 and later shows no warning for the account key, and that every firmware sends root_fingerprint, are read from the firmware source, not seen on a device. Nor that the wrong derivation path warning is gone. Nor the signing exchange after SignTx (the fake does not answer it), nor THP (the Safe 7): the fake speaks codec v1 and answers two message types.');
+
 // Last: this connect never resolves, and its client must not be touched again.
 console.log('Trezor — connect itself talks to the device');
 {
@@ -321,7 +537,7 @@ console.log('Trezor — connect itself talks to the device');
   // Codec v1 report: 3f 23 23, message type 0000 (Initialize), length 00000000.
   check('Trezor: connect sends Initialize to find the protocol', sent.length ? hex(sent[0].slice(0, 9)) : null, '3f2323000000000000');
 }
-notVerified('Trezor: everything after connect. connect waits for the device to answer Initialize and the fake never does, so this script cannot get past it. The page calls unlock after connect_trezor (hwConnect).');
+notVerified('Trezor: a device that never answers Initialize leaves connect waiting; nothing after it is tried on that client. The page calls unlock after connect_trezor (hwConnect).');
 
 if (failed) { console.log(`hw-wasm-check: ${failed} check(s) FAILED`); process.exit(1); }
 console.log('hw-wasm-check: all checks passed (see the "not verified" lines for what a fake transport cannot show)');

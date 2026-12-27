@@ -22,11 +22,13 @@ fn random_utxos<R: Rng>(rng: &mut R, n: usize) -> Vec<InputUtxo> {
                 _ => ScriptType::Tr,
             };
             InputUtxo {
+                address: None,
                 outpoint: format!("{:064x}:{}", rng.gen::<u64>(), rng.gen_range(0..4)),
                 // 10k sats .. 2 BTC, always above dust+fee headroom.
                 amount_sats: rng.gen_range(10_000..200_000_000),
                 script_type: script,
                 confirmations: rng.gen_range(1..500),
+                key_exposure: Default::default(),
             }
         })
         .collect()
@@ -114,12 +116,12 @@ fn invariant_no_common_input_cospend() {
     }
 }
 
-/// R10 / decision #14: every planned transaction has EXACTLY one input — the property the
-/// per-account import relies on ("coins of different accounts never share a transaction")
-/// holds by construction because nothing ever pairs inputs. The co-spend test above
-/// tolerates the spec's marked 2-input exception; this one pins that it is never taken,
-/// at every dial and every shape. If a future change pairs inputs, the pair must come from
-/// ONE wallet row (see `plan.rs`'s invariant 1) and this test must be revisited with it.
+/// R10 / decision #14: among coins that share no address, every planned transaction has
+/// EXACTLY one input — the property the per-account import relies on ("coins of different
+/// accounts never share a transaction"), because an address belongs to one account. The
+/// co-spend test above tolerates the spec's marked 2-input exception; this one pins that it
+/// is never taken, at every dial and every shape. Coins that do share an address:
+/// `address_groups.rs` (ADR 0001).
 #[test]
 fn invariant_exactly_one_input_per_tx_so_accounts_never_share_one() {
     let mut rng = ChaCha8Rng::seed_from_u64(0xACC0_0141);
@@ -173,10 +175,12 @@ fn invariant_no_round_or_repeated_amounts() {
             let amount = rng.gen_range(50_000u64..1_000_000);
             let utxos = (0..n)
                 .map(|i| InputUtxo {
+                    address: None,
                     outpoint: format!("{:064x}:0", case * 100 + i as u64),
                     amount_sats: amount,
                     script_type: ScriptType::Wpkh,
                     confirmations: 6,
+                    key_exposure: Default::default(),
                 })
                 .collect();
             (utxos, Dial::new(rng.gen_range(1..=3)).unwrap())

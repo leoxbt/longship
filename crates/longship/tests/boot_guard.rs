@@ -157,3 +157,35 @@ fn secure_erase_without_db_defaults_to_data_longship_db() {
     assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.contains("data/longship.db"), "default --db must be data/longship.db, got: {stderr}");
 }
+
+/// What a start with `--bind 0.0.0.0` and `flags` writes to stderr before the server is up.
+fn stderr_of_a_start_on_every_address(flags: &[&str]) -> String {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Spawned(
+        longship()
+            .args(["--bind", "0.0.0.0", "--port", "0", "--network", "regtest", "--tick-secs", "0"])
+            .args(["--vault-dir", dir.path().to_str().unwrap()])
+            .args(flags)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_boot(&mut child.0);
+    child.0.kill().unwrap();
+    let mut said = String::new();
+    child.0.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    said
+}
+
+/// The Docker version listens on every address of its container on purpose: its compose file
+/// publishes the page on this computer only. Everywhere else the warning stays.
+#[test]
+fn only_the_docker_version_starts_without_the_reverse_proxy_warning() {
+    assert_eq!(stderr_of_a_start_on_every_address(&["--docker"]), "");
+    for flags in [&[][..], &["--startos"][..]] {
+        let said = stderr_of_a_start_on_every_address(flags);
+        assert!(said.contains("WARNING: binding 0.0.0.0 (not localhost)"), "{flags:?}: {said}");
+    }
+}

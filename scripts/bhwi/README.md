@@ -1,4 +1,4 @@
-# bhwi patches — Trezor over WebUSB, the Safe 7's THP, and a Ledger under any name
+# bhwi patches — Trezor over WebUSB, the Safe 7's THP, a Ledger under any name, no root key request, and no false path warning
 
 What longship adds on top of [wizardsardine/bhwi](https://github.com/wizardsardine/bhwi) at
 the commit pinned in `../build-bhwi-wasm.sh` (`BHWI_REV`), carried here until merged
@@ -15,9 +15,40 @@ upstream. `build-bhwi-wasm.sh` applies the patches in order with `git am` and bu
   source (`Nano X`, `Stax`, …) do not contain `Ledger`. The picker's vendor id filter (0x2c97) is
   unchanged, and Coldcard and BitBox02 keep their name tests. Applies after 0001 and 0002 but
   uses nothing from them. `../hw-wasm-check.mjs` pins all of this.
+- `0004-bhwi-trezor-fingerprint-from-an-account-key.patch` — a Trezor is no longer asked for its
+  root key. `SignTx` (before every signature) and `GetMasterFingerprint` sent `GetPublicKey` with
+  an empty path, only to learn the master fingerprint. Trezor firmware 2.13.1 and later makes the
+  user confirm a warning before it exports that key ("A quantum computer could use this public key
+  to reveal all keys derived from it."). Both commands now ask for `m/84'/0'/0'` (`m/84'/1'/0'` off
+  mainnet) and read the reply's `root_fingerprint`. A reply without it (old firmware) is followed
+  by the old request at the empty path. Applies after 0001–0003 and uses nothing from them: it
+  also applies at `BHWI_REV` alone, and the library's Trezor tests pass there (2026-12-18).
+  `../hw-wasm-check.mjs` pins the requests the built module sends. Not seen on a device.
+- `0005-bhwi-trezor-account-key-label-follows-the-path.patch` — `GetXpub` labelled every
+  `GetPublicKey` native segwit. When a Trezor shows a key, its firmware compares that label
+  (`script_type`) with the path and warns "Wrong derivation path for selected account." when they
+  differ, so a right path at 44', 49' or 86' got a false warning. The label now follows the purpose:
+  44' legacy, 49' nested segwit, 86' Taproot, anything else native segwit as before (48' too). The
+  key itself is the same. The fingerprint requests of 0004 do not go through `GetXpub`. Applies
+  after 0001–0004 and, by `git apply --check`, at `BHWI_REV` alone. `../hw-wasm-check.mjs` pins the
+  requests. On a real Trezor Safe 7 a Taproot key was shown without the warning (2026-12-27); 44' and
+  49' were not tried on a device (D190).
 
 Rebuilding with 0001 and 0002 alone (2026-12-17, rustc 1.97.1) gave the `.js` and `.wasm` checked
 in before 0003, byte for byte, so the build that added 0003 differs from it by that patch only.
+
+Rebuilding with 0001–0003 alone (2026-12-18, rustc 1.97.1, before 0004 was in this directory) gave
+the `.js` and `.wasm` checked in before 0004, byte for byte, so the build that added 0004 differs
+from it by that patch only. In `bhwi_wasm.js` that build changed eleven `shim_idx` numbers inside
+comments and nothing else.
+
+Rebuilding with 0001–0004 alone (2026-12-26, before 0005 was in this directory) gave the `.js` and
+`.wasm` checked in before 0005, byte for byte, so the build that added 0005 differs from it by that
+patch only. In `bhwi_wasm.js` that build changed eleven `shim_idx` numbers inside comments and
+nothing else. A second build with 0005, from a fresh clone in another folder, gave the same two files.
+
+The compiler is the one bhwi pins in its `rust-toolchain.toml` (1.94.0 at `BHWI_REV`). The version
+in `BUILD.txt`, and in the two notes above, is what `rustc --version` says in longship's folder.
 
 ## Submitting it upstream
 
@@ -26,7 +57,9 @@ No `gh` on the build machine, so by hand:
 ```
 git clone https://github.com/wizardsardine/bhwi && cd bhwi
 git checkout <BHWI_REV> -b webusb-trezor
-git am <path-to-longship>/scripts/bhwi/0001-*.patch   # 0002-*.patch for the THP PR; 0003-*.patch for the Ledger PR
+git am <path-to-longship>/scripts/bhwi/0001-*.patch   # 0002-*.patch for the THP PR; 0003-*.patch for the Ledger PR;
+                                                      # 0004-*.patch alone for the root key PR;
+                                                      # 0005-*.patch alone for the path warning PR
 git push <your-fork> webusb-trezor        # then open the PR from the fork
 ```
 
@@ -130,3 +163,38 @@ passphrase, lost packets, timeouts, a forgotten channel, protocol detection) on 
 Its commit message is the PR body. Upstream `master` (read 2026-12-17) has since made the name
 optional but still passes `Some("Ledger")`, so against `master` the change is to pass `None`
 there instead. The patch keeps the line breaks as they were; run `cargo fmt` before a PR.
+
+## PR description, patch 0004 (paste as the PR body)
+
+**Trezor: read the master fingerprint from an account key, not the root key**
+
+`GetMasterFingerprint` and `SignTx` send `GetPublicKey` with an empty path, only to learn the
+master fingerprint. Since firmware 2.13.1 a Trezor makes the user confirm a warning before it
+exports a key at a path shorter than two levels (`paths.validate_xpub_export`, called for every
+`GetPublicKey`, with or without `show_display`): "A quantum computer could use this public key to
+reveal all keys derived from it." A wallet that signs fifty transactions shows it fifty times.
+
+- Both commands ask for the first native segwit account of the network in use, `m/84'/0'/0'` on
+  mainnet and `m/84'/1'/0'` elsewhere, and read `root_fingerprint` from the reply. The firmware
+  fills it for a request at any path.
+- A reply without `root_fingerprint` is followed by the old request at the empty path, and the
+  fingerprint is taken from that reply as before. The account key's own fingerprint is never
+  used as the master fingerprint.
+- Nothing else in the Trezor code asks at a short path: the PIN prompt asks at `m/44'/1'/0'`,
+  and THP carries the interpreter's frames unchanged.
+
+Scope / caveats: the firmware's own list of purposes allowed at one level (`0`, `44`, `48`, …)
+would also avoid the warning with `m/0'` or `m/44'`; an account key was chosen because it does not
+lean on that list. Legacy (Model One) firmware was not read.
+
+Testing: interpreter unit tests for both commands, on mainnet and on test networks, with and
+without `root_fingerprint` in the reply. Not run on a device on our side yet.
+
+The patch applies at `BHWI_REV` without the other three. Upstream `master` was not read for
+this one; the two `api::get_public_key(Vec::new(), …)` calls are the whole change.
+
+## PR description, patch 0005
+
+Its commit message is the PR body. Say beside it that firmware from before Taproot support (core
+2.4.2 and Model One 1.10.3 were read) refuses a `GetPublicKey` labelled Taproot, where it answered
+the native segwit label. Upstream `master` was not read for this one.

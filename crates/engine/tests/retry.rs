@@ -36,7 +36,7 @@ fn test_store(n: usize) -> (tempfile::TempDir, Store) {
 /// `start` is set.
 fn signed_plan(engine: &Engine, n: usize, start: bool) -> (i64, Vec<i64>) {
     let utxos: Vec<InputUtxo> = (0..n)
-        .map(|i| InputUtxo { outpoint: format!("op{i}:0"), amount_sats: 150_000, script_type: ScriptType::Wpkh, confirmations: 10 })
+        .map(|i| InputUtxo { address: None, outpoint: format!("op{i}:0"), amount_sats: 150_000, script_type: ScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() })
         .collect();
     let mut addrs = VecAddressSource::new((0..n * 8).map(|i| format!("bc1qdst{i}")).collect());
     let plan_id = engine::generate_and_commit(engine, &utxos, &mut addrs, Dial::new(2).unwrap(),

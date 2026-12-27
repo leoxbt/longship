@@ -281,8 +281,52 @@ pub async fn create(State(state): State<Arc<AppState>>, Json(req): Json<CreateRe
         "vault_path": state.vault_path(),
         "generation": state.generation(),
         "network": format!("{:?}", state.network()),
-        "backup_note": "Your backup is TWO files in vaults/: the .db vault and its .db.salt sidecar. Copy BOTH somewhere safe — the sidecar is not secret, but without it the vault cannot be opened."
+        "backup_note": if state.is_docker() {
+            "Download backup saves it as one encrypted file (here, or in Settings under This vault)."
+        } else {
+            "Download backup saves it as one encrypted file (here, or in Settings under This vault). By hand, a backup is TWO files in vaults/: the .db vault and its .db.salt sidecar, without which it cannot be opened."
+        }
     })))
+}
+
+/// GET /vault/backup — the open vault as one zip: its `.db` and `.db.salt`, still encrypted
+/// (D181; the format is [`store::Store::backup`]'s). Works while the plan sends.
+///
+/// The store is held from the first byte read to the last, so the scheduler cannot write in
+/// between; the checks are made under the same hold, so a Lock that came first wins.
+pub async fn backup(State(state): State<Arc<AppState>>) -> ApiResult<impl axum::response::IntoResponse> {
+    use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+    let generation = state.generation();
+    let (name, zip) = tokio::task::spawn_blocking(move || {
+        let store = state.store_guard()?;
+        state.check_generation(generation)?;
+        if state.is_screen_locked() {
+            return Err(ApiError::new(axum::http::StatusCode::LOCKED, crate::SCREEN_LOCKED));
+        }
+        let path = state.vault_path().ok_or_else(|| ApiError::internal("the open vault has no file"))?;
+        let zip = store.backup(std::path::Path::new(&path)).map_err(|e| match e {
+            e @ (store::Error::BackupTooLarge { .. } | store::Error::SaltSidecarMissing { .. }) => ApiError::conflict(e.to_string()),
+            e => ApiError::internal(format!("could not read the vault's files: {e}")),
+        })?;
+        // After the copy, and best-effort: a full disk is no reason to withhold a backup.
+        if let Err(e) = store.conn().execute(
+            "INSERT INTO events (kind, detail) VALUES ('vault.backup_downloaded', ?1)",
+            ["a backup of this vault was downloaded: still encrypted, it opens with the vault's password"],
+        ) {
+            tracing::warn!(error = %e, "could not record that a backup was downloaded");
+        }
+        Ok((crate::routes::export_filename(&state, "backup", "zip"), zip))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("backup task: {e}")))??;
+    Ok((
+        [
+            (CONTENT_TYPE, "application/zip".to_string()),
+            (CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        zip,
+    ))
 }
 
 /// POST /vault/lock — close the current vault (drops the connection; file stays encrypted).
@@ -313,15 +357,42 @@ pub async fn lock(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
     Json(serde_json::json!({ "unlocked": false, "screen_locked": false, "network": format!("{:?}", state.network()) }))
 }
 
+#[derive(Deserialize, Default)]
+pub struct PauseCloseReq {
+    /// The vault to pause and close: the name on the row of the vault list that was pressed.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
 /// POST /vault/pause-close — D122 decision 2: pause the plan of the vault sending in the
 /// background and close it, from the vault list, without the password (the safe
 /// direction; token-gated like Lock and Erase). The pause is written into the vault (N4),
 /// so it opens paused; resuming needs the vault opened with its password.
-pub async fn pause_close(State(state): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
+///
+/// The request names its vault, as erase does (the route belongs to no vault session: it
+/// is pressed by a page that has none open). A vault list can be older than the server:
+/// another tab may have closed the vault it shows as sending, and a different vault may
+/// have gone to the background since. Only the vault that is named is paused and closed;
+/// for another name, or none, nothing is done and the answer says so.
+pub async fn pause_close(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<PauseCloseReq>>,
+) -> ApiResult<Json<serde_json::Value>> {
     if !state.is_screen_locked() {
         return Err(ApiError::conflict(
             "no vault is sending in the background — pause the plan from the Overview, then lock",
         ));
+    }
+    let Some(wanted) = body.and_then(|Json(b)| b.name) else {
+        return Err(ApiError::bad_request(
+            "nothing was paused or closed: the request does not name the vault to pause and close.",
+        ));
+    };
+    if state.open_vault_name().as_deref() != Some(wanted.as_str()) {
+        return Err(ApiError::conflict(format!(
+            "nothing was paused or closed: \"{wanted}\" is not the vault that is sending in the background. \
+             Look at the vault list again."
+        )));
     }
     let name = state.open_vault_name();
     state.set_paused(true);

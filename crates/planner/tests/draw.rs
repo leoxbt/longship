@@ -3,8 +3,8 @@
 //! the same range; a **Draw** is one real random schedule, absolute send windows in the
 //! order they are applied to the waiting sends.
 
-use planner::draw::{usual_range, usual_send_range, Draw, Position, RescheduleGeometry};
-use planner::{expected_gap_secs, Dial, FeeContext, InputUtxo, MigrationPlan, Planner, ScriptType, SendSpread, VecAddressSource};
+use planner::draw::{usual_last_key_visible, usual_range, usual_send_range, Draw, Place, Position, RescheduleGeometry};
+use planner::{expected_gap_secs, Dial, FeeContext, InputUtxo, KeyExposure, MigrationPlan, Planner, ScriptType, SendOrder, SendSpread, VecAddressSource};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -17,7 +17,7 @@ fn dial(d: u8) -> Dial {
 /// One real plan of `n` coins at `dial`, drawn on `seed`.
 fn real_plan(n: usize, dial: Dial, seed: u64) -> MigrationPlan {
     let utxos: Vec<InputUtxo> = (0..n)
-        .map(|i| InputUtxo { outpoint: format!("{:064x}:0", i + 1), amount_sats: 1_000_000 + i as u64 * 37_013, script_type: ScriptType::Wpkh, confirmations: 10 })
+        .map(|i| InputUtxo { address: None, outpoint: format!("{:064x}:0", i + 1), amount_sats: 1_000_000 + i as u64 * 37_013, script_type: ScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() })
         .collect();
     let mut addrs = VecAddressSource::new((0..n * 8).map(|i| format!("bc1qdst{i:040}")).collect());
     let fee = FeeContext { market_sat_per_vb: 2.0, now_unix: NOW };
@@ -240,4 +240,126 @@ fn a_pace_draws_gaps_average_what_the_dial_sets() {
         let want = expected_gap_secs(dial(d)) as f64;
         assert!((mean / (want + 507.0) - 1.0).abs() < 0.04, "pace {d}: mean gap {mean:.0}s, dial says {want}s");
     }
+}
+
+// ---------- key-exposure 08: the order a new schedule keeps ----------
+
+const FREE: Place = Place { goes_first: false, part_of: None };
+const FIRST: Place = Place { goes_first: true, part_of: None };
+
+/// Both kinds of draw for `n` waiting sends on one seed.
+fn both_draws(n: usize, seed: u64) -> [Draw; 2] {
+    let rng = || rand::rngs::StdRng::seed_from_u64(seed);
+    [Draw::pace_with(n, dial(5), NOW, &mut rng()), Draw::reschedule_with(n, NOW as i64, RESCHEDULE, &mut rng())]
+}
+
+/// The sends (by place in the list) in the order `draw` sends them.
+fn leaving(draw: &Draw) -> Vec<usize> {
+    let mut sends: Vec<usize> = (0..draw.len()).collect();
+    sends.sort_by_key(|&i| draw.windows()[i]);
+    sends
+}
+
+fn sorted_windows(draw: &Draw) -> Vec<(i64, i64)> {
+    let mut w = draw.windows().to_vec();
+    w.sort_unstable();
+    w
+}
+
+/// Spec decision 16: the sends that go first get the earliest windows, and both parts are
+/// shuffled: over 200 draws every send leads its part. The windows themselves are the drawn
+/// ones, so the usual range and the verdict cannot change.
+#[test]
+fn sends_that_go_first_get_the_earliest_windows_and_each_part_is_shuffled() {
+    let places = [FREE, FIRST, FREE, FIRST, FREE];
+    for kind in 0..2 {
+        let (mut leads_first, mut leads_rest) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        for seed in 0..200 {
+            let drawn = both_draws(5, seed)[kind].clone();
+            let draw = drawn.clone().in_order(&places);
+            let order = leaving(&draw);
+            let mut first = order[..2].to_vec();
+            first.sort_unstable();
+            assert_eq!(first, [1, 3], "kind {kind}, seed {seed}: {order:?}");
+            assert_eq!(sorted_windows(&draw), sorted_windows(&drawn), "kind {kind}, seed {seed}");
+            leads_first.insert(order[0]);
+            leads_rest.insert(order[2]);
+        }
+        assert_eq!(leads_first.into_iter().collect::<Vec<_>>(), [1, 3], "kind {kind}");
+        assert_eq!(leads_rest.into_iter().collect::<Vec<_>>(), [0, 2, 4], "kind {kind}");
+    }
+}
+
+/// With nothing to keep, or the same for every send, the schedule is the drawn one, bit for bit.
+#[test]
+fn without_an_order_to_keep_the_schedule_is_the_drawn_one() {
+    for seed in 0..100 {
+        for draw in both_draws(6, seed) {
+            for places in [[FREE; 6], [FIRST; 6], [Place { goes_first: false, part_of: Some(0) }; 6]] {
+                assert_eq!(draw.clone().in_order(&places), draw, "seed {seed}: {places:?}");
+            }
+        }
+    }
+    assert!(Draw::pace(0, dial(5), NOW).in_order(&[]).is_empty());
+}
+
+/// Spec decision 9: the parts of a group split for its size leave next to each other, with the
+/// switch on or off, in no fixed place and in no fixed order among themselves.
+#[test]
+fn the_parts_of_a_split_group_stay_neighbours() {
+    let part = |goes_first, n| Place { goes_first, part_of: Some(n) };
+    // Sends 0, 3 and 5 are one group, 1 and 4 another.
+    for (switch_on, places) in [
+        (false, [part(false, 0), part(false, 1), FREE, part(false, 0), part(false, 1), part(false, 0), FREE]),
+        (true, [part(true, 0), part(false, 1), FIRST, part(true, 0), part(false, 1), part(true, 0), FREE]),
+    ] {
+        for kind in 0..2 {
+            let (mut starts, mut firsts) = (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
+            for seed in 0..400 {
+                let order = leaving(&both_draws(7, seed)[kind].clone().in_order(&places));
+                for group in [vec![0, 3, 5], vec![1, 4]] {
+                    let at = order.iter().position(|s| group.contains(s)).unwrap();
+                    let mut there = order[at..at + group.len()].to_vec();
+                    if group.len() == 3 {
+                        *starts.entry(at).or_insert(0) += 1;
+                        firsts.insert(there[0]);
+                    }
+                    there.sort_unstable();
+                    assert_eq!(there, group, "switch {switch_on}, kind {kind}, seed {seed}: {order:?}");
+                }
+                if switch_on {
+                    let mut first = order[..4].to_vec();
+                    first.sort_unstable();
+                    assert_eq!(first, [0, 2, 3, 5], "kind {kind}, seed {seed}: {order:?}");
+                }
+            }
+            assert_eq!(firsts.into_iter().collect::<Vec<_>>(), [0, 3, 5], "switch {switch_on}, kind {kind}");
+            if !switch_on {
+                // A group stands in the shuffle once, so it leads one schedule in four, as in a
+                // new plan, and is not drawn towards the front for having three sends.
+                assert!((70..=130).contains(&starts[&0]), "kind {kind}: {starts:?}");
+            }
+        }
+    }
+}
+
+/// The estimate's "Last key-visible coin leaves in about …" (D168) holds for a schedule of the
+/// Change pace card too: over 400 draws the middle one has its last Key visible send open then.
+#[test]
+fn the_last_key_visible_send_of_a_pace_draw_opens_when_the_estimate_says() {
+    use KeyExposure::{Hidden, NotKnown, Visible};
+    let sends = [Hidden, Visible, Hidden, NotKnown, Hidden, Visible, Hidden, Hidden];
+    let mut said = Vec::new();
+    for order in [SendOrder::Shuffled, SendOrder::KeyVisibleFirst] {
+        let places = sends.map(|e| Place { goes_first: order.is_key_visible_first() && e.goes_first(), part_of: None });
+        let mut last: Vec<i64> = (0..400).map(|seed| {
+            let draw = Draw::pace_with(8, dial(6), NOW, &mut ChaCha8Rng::seed_from_u64(seed)).in_order(&places);
+            draw.windows()[1].0.max(draw.windows()[5].0) - NOW as i64
+        }).collect();
+        last.sort_unstable();
+        let line = usual_last_key_visible(&sends.map(Some), order, dial(6)).unwrap();
+        assert!((last[200] as f64 / line as f64 - 1.0).abs() <= 0.12, "{order:?}: {} against {line}", last[200]);
+        said.push(line);
+    }
+    assert!(said[1] * 3 < said[0] * 2, "sooner with the switch on: {said:?}");
 }

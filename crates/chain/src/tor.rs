@@ -466,7 +466,7 @@ pub fn probe_tor(backend: &ChainBackend) -> TorProof {
             ProofState::Amber,
             "custom node over clearnet (explicit override — not private)".into(),
         ),
-        ChainBackend::Local { electrum_url } => TorProof::unverified(
+        ChainBackend::Local { electrum_url, .. } => TorProof::unverified(
             ProofState::Amber,
             format!(
                 "local node: direct connection to a trusted Electrum server on this device / \

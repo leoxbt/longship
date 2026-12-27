@@ -559,6 +559,31 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         "#,
         backfill: None,
     },
+    Migration {
+        version: 18,
+        name: "key exposure per coin",
+        sql: r#"
+        -- Whether the public key of the coin's address can be read on the chain, as far as the
+        -- read server shows: 1 = Key visible, 0 = Key hidden, NULL = Not known (a coin no scan
+        -- has described since v18). Written with a scan's coin list only. Plain ADD COLUMN.
+        ALTER TABLE utxos ADD COLUMN key_visible INTEGER;
+        "#,
+        backfill: None,
+    },
+    Migration {
+        version: 19,
+        name: "key-visible coins first, and what each send held",
+        sql: r#"
+        -- `key_visible_first`: the plan was made with the switch "Send key-visible coins
+        -- first" (1) or without it (0; also every plan made before v19).
+        ALTER TABLE plans ADD COLUMN key_visible_first INTEGER NOT NULL DEFAULT 0;
+        -- The key exposure of the one address a send spends from, as the vault knew it when
+        -- the plan was made: 'visible', 'hidden' or 'not_known'. Kept here because coin rows
+        -- are deleted once their send confirms. NULL = a plan made before v19: no record.
+        ALTER TABLE planned_txs ADD COLUMN key_exposure TEXT;
+        "#,
+        backfill: None,
+    },
 ];
 
 /// The highest schema version this build supports.

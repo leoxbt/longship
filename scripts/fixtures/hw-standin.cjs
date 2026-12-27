@@ -3,7 +3,7 @@
 // receive address when asked. No device, no USB. The smoke
 // suite has its own, larger stand-in with every device and a call log.
 const PUB = 'tpubDDKt73GkzH3uet2VMDrbFDhsc6QsFFvL9UhyVvve7TXwLuwHfw2Dd1kF8se2mxnrFBXH19s8Mb4FLFCe8sbF9yHPiy1rzp9zjBzbquNmLbs';
-const FINGERPRINT = '98b6f203';
+const FINGERPRINT = 'd34db33f';
 // The first receive address the state matrix's wallets answer with (`/api/wallets/new/addresses`).
 const FIRST_ADDRESS = 'tb1qfirstrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr';
 const KEY_ERROR = 'Failed to get public key: Device(0x6a82)';

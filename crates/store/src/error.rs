@@ -63,6 +63,16 @@ pub enum Error {
         path: std::path::PathBuf,
     },
 
+    /// The vault is larger than the backup format holds (D181): a backup that a restore would
+    /// refuse is not made.
+    #[error("{file} is larger than a backup can hold ({max} bytes). Stop longship and copy the vault's .db and .db.salt files instead.")]
+    BackupTooLarge {
+        /// The file that is too large, by its own name.
+        file: String,
+        /// The most it may hold.
+        max: u64,
+    },
+
     /// An I/O error touching the database file.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

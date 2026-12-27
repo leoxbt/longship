@@ -1,4 +1,5 @@
-# longship runtime image for StartOS (x86_64 box; build both arches eventually).
+# longship runtime image for StartOS and the Docker version, for amd64 and arm64
+# (.github/workflows/image.yml publishes both).
 #
 # Build from the REPO ROOT (the Rust workspace is the build context):
 #   docker buildx build --platform linux/amd64 -f start9/Dockerfile \
@@ -18,9 +19,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 COPY . .
 ARG TARGETPLATFORM
+# The target cache is shared by every checkout that builds on one computer, all at /build.
+# `locked` keeps another build from replacing the binary before the copy, and the touch keeps
+# cargo from taking another checkout's newer build of our own crates for this one.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=cargo-target-${TARGETPLATFORM},target=/build/target \
-    cargo build --release -p longship --locked \
+    --mount=type=cache,id=cargo-target-${TARGETPLATFORM},target=/build/target,sharing=locked \
+    find crates -type f -exec touch {} + \
+    && cargo build --release -p longship --locked \
     && cp target/release/longship /longship \
     && grep -m1 '^version' Cargo.toml | cut -d'"' -f2 > /longship-version
 
@@ -32,11 +37,13 @@ ARG GIT_COMMIT=unknown
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     # Unprivileged runtime user (M16). The StartOS package chowns its data volume
-    # to this user in a root oneshot before the daemon starts; a plain
-    # `docker run` needs a writable --vault-dir / --token-file for uid 1000.
+    # to this user in a root oneshot before the daemon starts.
     && groupadd --system --gid 1000 longship \
     && useradd --system --uid 1000 --gid longship --home-dir /data --no-create-home \
-         --shell /usr/sbin/nologin longship
+         --shell /usr/sbin/nologin longship \
+    # A fresh Docker volume mounted here takes this owner and mode (the Docker version); without
+    # the folder it would be root's and longship could not start.
+    && install -d -o longship -g longship -m 0700 /data
 COPY --from=builder /longship /usr/local/bin/longship
 COPY --from=builder /longship-version /tmp/longship-version
 RUN printf 'longship %s\ncommit %s\n' "$(cat /tmp/longship-version)" "$GIT_COMMIT" \

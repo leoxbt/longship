@@ -21,6 +21,11 @@ use crate::plan_gate::{PaceRefusal, PlanGate, StartRefusal, Verdict};
 use crate::state::TxState;
 use crate::waiting_sends::WindowMove;
 
+/// How many unused addresses in a row wallet software usually accepts before it stops
+/// looking for coins (BIP-44's address gap limit; Sparrow's default). A plan whose highest
+/// destination address index is below it needs no setting changed (D153).
+pub const STANDARD_GAP_LIMIT: i64 = 20;
+
 /// A durable broadcast lease row (audit F2): the record, written BEFORE the network send in
 /// the same transaction that persists the txid, that one specific transaction (id +
 /// identity) of one specific vault (uuid) is in flight. See
@@ -191,9 +196,10 @@ impl<'a> Engine<'a> {
             let spec = serde_json::to_string(ptx)
                 .map_err(|e| Error::Store(store::Error::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))))?;
             tx.execute(
-                "INSERT INTO planned_txs (plan_id, seq, spec, state, not_before, not_after)
-                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
-                rusqlite::params![plan_id, ptx.seq as i64, spec, ptx.not_before as i64, ptx.not_after as i64],
+                "INSERT INTO planned_txs (plan_id, seq, spec, state, not_before, not_after, key_exposure)
+                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
+                rusqlite::params![plan_id, ptx.seq as i64, spec, ptx.not_before as i64, ptx.not_after as i64,
+                    ptx.key_exposure.map(planner::KeyExposure::as_str)],
             )?;
             // Double-spend guard: claim each input outpoint.
             for outpoint in &ptx.inputs {
@@ -846,6 +852,47 @@ impl<'a> Engine<'a> {
             |r| r.get(0),
         )?;
         Ok((confirmed as usize, total as usize))
+    }
+
+    /// The gap limit the destination wallet's software needs to be sure to find every coin
+    /// of `plan_id`, whatever order its sends confirm in (D153): the highest destination
+    /// address index the plan pays, plus one. `None` when the usual limit
+    /// ([`STANDARD_GAP_LIMIT`]) already covers it, when the plan pays nothing, and when the
+    /// index of an address it pays is not known.
+    ///
+    /// Why the highest index and not a count: a wallet scanning with gap limit `g` always
+    /// looks at its first `g` addresses, so `highest + 1` finds every address of the plan
+    /// with none of the others used yet. It can be more than a wallet needs (a second plan
+    /// paying 100 to 111 over a first that is all paid would be found at 20), but the vault
+    /// cannot tell which lower addresses hold coins at the moment the wallet is opened.
+    ///
+    /// The index is the one recorded with the handout (`addresses.derivation_index`, on
+    /// the receive chain: a plan pays no change address). A row written before that
+    /// column existed reads index 0; such a row, and an address with no row, is "not
+    /// known", because a number that is too low is the one unsafe answer.
+    pub fn destination_gap_limit(&self, plan_id: i64) -> Result<Option<i64>> {
+        let conn = self.store.conn();
+        let mut stmt = conn.prepare("SELECT spec FROM planned_txs WHERE plan_id = ?1")?;
+        let specs: Vec<String> = stmt.query_map([plan_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut highest: Option<i64> = None;
+        for spec in &specs {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(spec) else { return Ok(None) };
+            for output in v["outputs"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                let Some(address) = output["to_address"].as_str() else { return Ok(None) };
+                let row: Option<(String, i64)> = conn
+                    .query_row("SELECT derivation, derivation_index FROM addresses WHERE address = ?1", [address], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()?;
+                match row {
+                    Some((derivation, index)) if derivation == format!("external/{index}") => {
+                        highest = Some(highest.map_or(index, |h| h.max(index)));
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        }
+        Ok(highest.map(|h| h + 1).filter(|needed| *needed > STANDARD_GAP_LIMIT))
     }
 
     // --- explicit Start (D55) --------------------------------------------

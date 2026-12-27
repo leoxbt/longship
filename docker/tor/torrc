@@ -1,0 +1,7 @@
+# Tor for the Docker version of longship: a client only.
+ClientOnly 1
+# Every address of this container. Only containers on the same private Docker network reach it.
+SocksPort 0.0.0.0:9050
+# Kept in a volume, so the entry relays stay the same across restarts and updates.
+DataDirectory /data
+Log notice stdout

@@ -1,8 +1,9 @@
 //! Pins the master-fingerprint derivation rule (P2.1) without a device: for a depth-1
 //! xpub (m/0'), `parent_fingerprint` IS the master fingerprint; `fingerprint()` is the
-//! child's own identifier — the confusion behind the original bug. `get_xpub_with_fingerprint`
-//! uses `parent_fingerprint`; if this test ever fails against the service fn's output,
-//! the wiring regressed.
+//! child's own identifier — the confusion behind the original bug. The service reads the
+//! fingerprint from the device's `root_fingerprint` and uses this rule only as the fallback
+//! for firmware that does not send it (`master_fingerprint` in `service.rs`, whose own tests
+//! check both ways give the same value for the seed used here).
 
 use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv, Xpub};
 use bitcoin::secp256k1::Secp256k1;

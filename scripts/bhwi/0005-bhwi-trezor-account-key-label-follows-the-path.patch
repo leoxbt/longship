@@ -1,0 +1,85 @@
+From dc324df8558611b84aad772319b370e7b64cc414 Mon Sep 17 00:00:00 2001
+From: leoxbt <leoxbt@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:44:38 +0300
+Subject: [PATCH] bhwi: Trezor account key requests are labelled by the path's
+ purpose
+
+GetXpub sent GetPublicKey with script_type SPENDWITNESS whatever the path.
+When a Trezor shows a key its firmware compares the script type with the path
+(validate_xpub_path_against_script_type) and warns "Wrong derivation path for
+selected account." when they differ, so a right path at 44', 49' or 86' was
+shown with a false warning.
+
+The script type now follows the purpose, as it does for addresses and
+messages: 44' legacy, 49' nested segwit, 86' Taproot, anything else native
+segwit as before. The key itself follows from the path and does not change;
+ignore_xpub_magic stays set, so its prefix does not change either.
+
+The master fingerprint requests do not go through GetXpub and are unchanged.
+
+Tests: every purpose, on both coin types, with and without display.
+---
+ bhwi/src/trezor/interpreter.rs | 40 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/bhwi/src/trezor/interpreter.rs b/bhwi/src/trezor/interpreter.rs
+index fb857ff..2e05676 100644
+--- a/bhwi/src/trezor/interpreter.rs
++++ b/bhwi/src/trezor/interpreter.rs
+@@ -231,7 +231,11 @@ where
+             }
+             TrezorCommand::GetXpub { address_n, display } => {
+                 self.state = State::AwaitPublicKey(PublicKeyKind::Xpub);
+-                api::get_public_key(address_n, display, btc::InputScriptType::Spendwitness, coin)
++                // The firmware compares the script type with the path when it shows the key, and
++                // warns of a wrong derivation path when they differ.
++                let path = address_n.iter().copied().map(ChildNumber::from).collect();
++                let script_type = script_type_from_purpose(&path);
++                api::get_public_key(address_n, display, script_type, coin)
+             }
+             TrezorCommand::GetAddress {
+                 address_n,
+@@ -1914,6 +1918,40 @@ mod tests {
+         assert_eq!(msg.ignore_xpub_magic, Some(true));
+     }
+ 
++    #[test]
++    fn get_xpub_labels_the_request_by_the_purpose_of_the_path() {
++        use btc::InputScriptType::*;
++        for (path, script_type) in [
++            ("m/44'/0'/0'", Spendaddress),
++            ("m/49'/0'/0'", Spendp2shwitness),
++            ("m/84'/0'/0'", Spendwitness),
++            ("m/86'/0'/0'", Spendtaproot),
++            ("m/44'/1'/3'", Spendaddress),
++            ("m/49'/1'/3'", Spendp2shwitness),
++            ("m/84'/1'/3'", Spendwitness),
++            ("m/86'/1'/3'", Spendtaproot),
++            // A native segwit cosigner key, a purpose with no label of its own, and no purpose.
++            ("m/48'/1'/0'/2'", Spendwitness),
++            ("m/45'/0'/0'", Spendwitness),
++            ("m", Spendwitness),
++        ] {
++            for display in [false, true] {
++                let mut interp = Interp::default();
++                let transmit = interp
++                    .start(Command::GetXpub {
++                        path: path.parse().unwrap(),
++                        display,
++                    })
++                    .unwrap();
++                let (msg_type, msg): (u16, btc::GetPublicKey) = decode_transmit(transmit);
++                assert_eq!(msg_type, MessageType::GetPublicKey as u16);
++                assert_eq!(msg.script_type, Some(script_type as i32), "{path}");
++                assert_eq!(msg.show_display, Some(display), "{path}");
++                assert_eq!(msg.ignore_xpub_magic, Some(true), "{path}");
++            }
++        }
++    }
++
+     #[test]
+     fn get_xpub_parses_public_key() {
+         let mut interp = Interp::default();
+-- 
+2.55.0
+

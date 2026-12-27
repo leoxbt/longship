@@ -21,6 +21,8 @@ tokio.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# Hand-made zips in tests/restore.rs.
+flate2.workspace = true
 # Live crash-resume test (tests/live_crash_resume.rs, gated LONGSHIP_REGTEST=1): drives the
 # real binary over HTTP, signs with a test key, and inspects the vault between kills.
 reqwest = { version = "0.12", features = ["json"] }

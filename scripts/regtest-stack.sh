@@ -102,10 +102,13 @@ start_electrs() {
     echo "electrs: recreating the container (running=$running, cookie current=$same_cookie)"
     docker rm -f "$CONTAINER" >/dev/null
   fi
+  # Docker gives host.docker.internal an IPv6 address too, nothing answers on it, and electrs
+  # takes whichever comes first: name the IPv4 one (the name itself where there is none).
+  host=$(docker run --rm --entrypoint getent "$IMAGE" ahostsv4 host.docker.internal 2>/dev/null | awk 'NR == 1 { print $1 }')
   docker run -d --name "$CONTAINER" -p "$ELECTRS_PORT:$ELECTRS_PORT" \
     -v "$DATADIR:/root/.bitcoin:ro" "$IMAGE" \
     --network regtest --daemon-dir /root/.bitcoin \
-    --daemon-rpc-addr "host.docker.internal:$RPC_PORT" --cookie "$cookie" \
+    --daemon-rpc-addr "${host:-host.docker.internal}:$RPC_PORT" --cookie "$cookie" \
     --electrum-rpc-addr "0.0.0.0:$ELECTRS_PORT" >/dev/null
   echo "electrs: container started"
 }

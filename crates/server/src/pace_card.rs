@@ -26,8 +26,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use engine::DrawForSends;
-use planner::draw::{usual_send_range, Draw, Position};
+use engine::{DrawForSends, WaitingSend};
+use planner::draw::{usual_send_range, Draw, Place, Position};
 use planner::Dial;
 use rand::Rng;
 
@@ -62,7 +62,7 @@ pub struct Schedule {
     pub drawn_at: u64,
     /// Against the usual range for its size and pace ([`Draw::position`]).
     pub position: Position,
-    sends: Vec<i64>,
+    sends: Vec<WaitingSend>,
     draw: Draw,
 }
 
@@ -78,10 +78,11 @@ impl Schedule {
         self.position != Position::Usual
     }
 
-    /// The windows sorted by opening (what the card lists).
-    pub fn windows_by_opening(&self) -> Vec<(i64, i64)> {
-        let mut w = self.draw.windows().to_vec();
-        w.sort_unstable();
+    /// The windows sorted by opening, each with the send it goes to: `(send, opens, closes)`
+    /// (what the card lists).
+    pub fn windows_by_opening(&self) -> Vec<(i64, i64, i64)> {
+        let mut w: Vec<_> = self.sends.iter().zip(self.draw.windows()).map(|(s, &(nb, na))| (s.id, nb, na)).collect();
+        w.sort_unstable_by_key(|&(id, nb, na)| (nb, na, id));
         w
     }
 
@@ -101,7 +102,7 @@ impl Schedule {
     }
 
     /// Why this schedule can no longer be shown or applied for `waiting` at `now`, if so.
-    fn stale(&self, waiting: &[i64], now: u64) -> Option<Replaced> {
+    fn stale(&self, waiting: &[WaitingSend], now: u64) -> Option<Replaced> {
         if self.sends != waiting {
             Some(Replaced::SendsChanged)
         } else if now >= self.drawn_at + HOLD_SECS {
@@ -114,7 +115,7 @@ impl Schedule {
     }
 
     fn for_sends(&self) -> DrawForSends {
-        DrawForSends { sends: self.sends.clone(), windows: self.draw.windows().to_vec() }
+        DrawForSends { sends: self.sends.iter().map(|s| s.id).collect(), windows: self.draw.windows().to_vec() }
     }
 }
 
@@ -223,14 +224,14 @@ impl PaceCards {
     }
 
     /// The schedule `card` holds for `dial`, or a new one drawn now for `waiting` (the
-    /// waiting sends, in waiting-send order) and held. With no card, or one not held (or
+    /// waiting sends, in waiting-send order, [`engine::Engine::waiting_order`]) and held. With no card, or one not held (or
     /// bound to another session or plan), a card is opened.
     pub fn show<R: Rng>(
         &mut self,
         card: Option<&str>,
         at: Binding,
         dial: Dial,
-        waiting: &[i64],
+        waiting: &[WaitingSend],
         now: u64,
         rng: &mut R,
     ) -> Shown {
@@ -265,7 +266,7 @@ impl PaceCards {
         card: Option<&str>,
         at: Binding,
         dial: Dial,
-        waiting: &[i64],
+        waiting: &[WaitingSend],
         now: u64,
         rng: &mut R,
     ) -> Result<Shown, Refusal> {
@@ -295,7 +296,7 @@ impl PaceCards {
         at: Binding,
         dial: Dial,
         schedule: u64,
-        waiting: &[i64],
+        waiting: &[WaitingSend],
         now: u64,
         write: impl FnOnce(&DrawForSends) -> Result<T, E>,
     ) -> Result<T, ApplyError<E>> {
@@ -356,15 +357,17 @@ impl PaceCards {
     }
 }
 
-/// A new schedule for `waiting` at `dial`, anchored at `now`, placed against the usual
+/// A new schedule for `waiting` at `dial`, anchored at `now`, in the order those sends keep
+/// ([`Draw::in_order`]) and placed against the usual
 /// range for its size and pace. A draw whose first send opens less than
 /// [`FIRST_SEND_MARGIN_SECS`] from now is drawn again until it clears (Leo, 2026-12-04:
 /// about 1 draw in 300 at pace 1), so the card never shows a schedule that cannot be
 /// applied.
-fn draw<R: Rng>(id: u64, dial: Dial, waiting: &[i64], now: u64, rng: &mut R) -> Schedule {
+fn draw<R: Rng>(id: u64, dial: Dial, waiting: &[WaitingSend], now: u64, rng: &mut R) -> Schedule {
     let usual = usual_send_range(waiting.len(), dial);
+    let places: Vec<Place> = waiting.iter().map(|s| s.place).collect();
     loop {
-        let draw = Draw::pace_with(waiting.len(), dial, now, rng);
+        let draw = Draw::pace_with(waiting.len(), dial, now, rng).in_order(&places);
         let position = draw.position(now, &usual);
         let s = Schedule { id, dial, drawn_at: now, position, sends: waiting.to_vec(), draw };
         if s.stale(waiting, now).is_none() {
@@ -381,7 +384,12 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000;
     const AT: Binding = Binding { generation: 3, plan_id: 7, plan_created_at: 1_799_000_000 };
-    const SENDS: [i64; 3] = [11, 12, 13];
+    const SENDS: [WaitingSend; 3] = [send(11), send(12), send(13)];
+
+    /// A waiting send whose place in the order is free.
+    const fn send(id: i64) -> WaitingSend {
+        WaitingSend { id, place: Place { goes_first: false, part_of: None } }
+    }
 
     fn pace(v: u8) -> Dial {
         Dial::new(v).unwrap()
@@ -392,7 +400,7 @@ mod tests {
     }
 
     /// Apply through a writer that records what it was given.
-    fn apply(cards: &mut PaceCards, card: &str, at: Binding, dial: u8, schedule: u64, waiting: &[i64], now: u64) -> Result<DrawForSends, Refusal> {
+    fn apply(cards: &mut PaceCards, card: &str, at: Binding, dial: u8, schedule: u64, waiting: &[WaitingSend], now: u64) -> Result<DrawForSends, Refusal> {
         cards.apply(card, at, pace(dial), schedule, waiting, now, |d| Ok::<_, ()>(d.clone())).map_err(|e| match e {
             ApplyError::Refused(r) => r,
             ApplyError::Write(()) => unreachable!(),
@@ -410,7 +418,38 @@ mod tests {
         // Every window opens at least one minimum gap (17 s) after it was drawn.
         assert!(shown.schedule.draw().windows().iter().all(|&(nb, na)| nb >= 1_800_000_017 && na > nb), "{shown:?}");
         let by_opening = shown.schedule.windows_by_opening();
-        assert!(by_opening.windows(2).all(|w| w[0].0 <= w[1].0), "{by_opening:?}");
+        assert!(by_opening.windows(2).all(|w| w[0].1 <= w[1].1), "{by_opening:?}");
+    }
+
+    /// key-exposure 08: the schedule shown, and one drawn again, keeps the sends that go first
+    /// on the earliest windows, names the send each window goes to, and is what Apply writes.
+    #[test]
+    fn a_shown_schedule_and_one_drawn_again_keep_the_sends_that_go_first() {
+        let first = |id| WaitingSend { id, place: Place { goes_first: true, part_of: None } };
+        let waiting = [send(11), first(12), send(13), first(14)];
+        let (mut leaders, mut again) = (std::collections::BTreeSet::new(), 0);
+        for seed in 0..60 {
+            let mut cards = PaceCards::new();
+            let mut g = StdRng::seed_from_u64(seed);
+            let mut shown = cards.show(None, AT, pace(6), &waiting, NOW, &mut g);
+            if shown.schedule.can_draw_again() {
+                shown = cards.draw_again(Some(&shown.card), AT, pace(6), &waiting, NOW, &mut g).unwrap();
+                again += 1;
+            }
+            let listed = shown.schedule.windows_by_opening();
+            let mut lead = [listed[0].0, listed[1].0];
+            leaders.insert(lead[0]);
+            lead.sort_unstable();
+            assert_eq!(lead, [12, 14], "seed {seed}: {listed:?}");
+            let written = apply(&mut cards, &shown.card, AT, 6, shown.schedule.id, &waiting, NOW).unwrap();
+            assert_eq!(written.sends, [11, 12, 13, 14]);
+            for (id, nb, na) in listed {
+                let at = written.sends.iter().position(|&s| s == id).unwrap();
+                assert_eq!(written.windows[at], (nb, na), "seed {seed}, send {id}");
+            }
+        }
+        assert_eq!(leaders.into_iter().collect::<Vec<_>>(), [12, 14], "shuffled inside the part");
+        assert!(again > 0, "Draw again was seen");
     }
 
     #[test]
@@ -454,14 +493,14 @@ mod tests {
         let mut g = rng();
         let first = cards.show(None, AT, pace(6), &SENDS, NOW, &mut g);
         // Send 11 went out.
-        let after = cards.show(Some(&first.card), AT, pace(6), &[12, 13], NOW + 60, &mut g);
+        let after = cards.show(Some(&first.card), AT, pace(6), &[send(12), send(13)], NOW + 60, &mut g);
         assert_eq!(after.card, first.card);
         assert_eq!(after.replaced, Some(Replaced::SendsChanged));
         assert_eq!(after.schedule.drawn_at, 1_800_000_060);
         // Asked again with the same sends, it is simply held.
-        let again = cards.show(Some(&first.card), AT, pace(6), &[12, 13], NOW + 90, &mut g);
+        let again = cards.show(Some(&first.card), AT, pace(6), &[send(12), send(13)], NOW + 90, &mut g);
         assert_eq!((again.replaced, &again.schedule), (None, &after.schedule));
-        assert_eq!(apply(&mut cards, &first.card, AT, 6, after.schedule.id, &[12, 13], NOW + 90).unwrap().sends, vec![12, 13], "drawn for the sends waiting now");
+        assert_eq!(apply(&mut cards, &first.card, AT, 6, after.schedule.id, &[send(12), send(13)], NOW + 90).unwrap().sends, vec![12, 13], "drawn for the sends waiting now");
     }
 
     #[test]
@@ -522,7 +561,7 @@ mod tests {
             (cards, card)
         };
         // (name, binding asked with, pace, waiting sends, refusal, its words)
-        type Case<'a> = (&'a str, Binding, u8, &'a [i64], Refusal, &'a str);
+        type Case<'a> = (&'a str, Binding, u8, &'a [WaitingSend], Refusal, &'a str);
         let cases: [Case; 6] = [
             ("unknown card", AT, 6, &SENDS, Refusal::UnknownCard,
              "the server no longer holds this card's schedules (it restarted, or the card was closed) — nothing was moved; the card now shows a new schedule"),
@@ -534,7 +573,7 @@ mod tests {
              "the plan was reset and made again since this schedule was drawn — nothing was moved; the card now shows a new schedule"),
             ("no schedule for the pace", AT, 5, &SENDS, Refusal::NoSchedule { dial: 5 },
              "this card shows no schedule for pace 5 — move the dial to it to see one; nothing was moved"),
-            ("sends changed", AT, 6, &[12, 13], Refusal::SendsChanged { plan_id: 7 },
+            ("sends changed", AT, 6, &[send(12), send(13)], Refusal::SendsChanged { plan_id: 7 },
              "the waiting sends changed since this schedule was drawn — nothing was moved"),
         ];
         for (name, at, dial, waiting, want, words) in cases {

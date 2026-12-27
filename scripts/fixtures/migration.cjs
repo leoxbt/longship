@@ -188,7 +188,7 @@ function bothWallets() {
 function coinsFor(n, planned = 0, now = 0) {
   return Array.from({ length: n }, (_, i) => ({ outpoint: hex64((i + 1) % 10).slice(0, 60) + String(i).padStart(4, '0') + ':' + (i % 3), amount_sats: 100000 * (n - i) + 12345,
     address: oldAddr(i), confirmations: i === n - 1 && n > 3 ? 0 : 6 + i, confirmed_at_ts: i === n - 1 && n > 3 ? null : now - (i + 1) * D,
-    is_change: i % 4 === 3, coins_on_address: i === 2 ? 2 : 1, address_history_count: i === 1 ? 3 : i === 5 ? null : 1,
+    is_change: i % 4 === 3, coins_on_address: i === 2 ? 2 : 1, address_history_count: i === 1 ? 3 : i === 5 ? null : 1, key_visible: false,
     wallet_id: 1, account: 0, script_type: 'wpkh', planned: i < planned }));
 }
 
@@ -454,7 +454,11 @@ function assemble(w, name, opts) {
     utxo_count: w.coins.filter(c => !c.planned).length, utxo_total_sats: w.coins.filter(c => !c.planned).reduce((a, c) => a + c.amount_sats, 0),
     plan: plan ? { id: plan.id, status: plan.status, dial: plan.dial, created_at: plan.created_at, is_current: !history, tx_count: total, confirmed, confirming,
       verification, started_at: plan.started_at, can_start: canStart, unsigned_count: unsignedCount, start_preview: startPreview,
-      pace: { dial: plan.dial, original_dial: plan.dial, changed_at: null } } : null,
+      pace: { dial: plan.dial, original_dial: plan.dial, changed_at: null },
+      // D153: the gap limit the destination wallet's software needs, as the engine answers it:
+      // null when the usual 20 covers the plan (every plan here pays fewer than 20 addresses),
+      // `gapLimit` for a plan that reaches further.
+      destination_gap_limit: w.gapLimit ?? null } : null,
     awaiting_signature: by('awaiting_signature'), signed_held: signedHeld,
     engine: { paused: w.paused, confirmed, confirming, confirmation_depth: depth, total, expired_signed: expiredSigned, conflicted, failed, drivable: engine.drivable, settling, settled_depth: 6 },
     scheduler_live: w.scheduler_live, scheduler_last_beat_age_secs: engine.scheduler_last_beat_age_secs, network: w.network,
@@ -497,7 +501,7 @@ function assemble(w, name, opts) {
   const nodeOk = w.chain !== 'node-down', tor = w.chain === 'tor-unverified', isRegtest = w.network === 'Regtest';
   // `startos`: the wrapper's boot default sends through the same server (first-box-run 08).
   const splitBroadcast = !tor && !isRegtest && !w.startos;
-  const chain = { network: w.network, startos: !!w.startos, electrum_url: isRegtest ? 'tcp://127.0.0.1:60401' : tor ? 'tcp://' + 'r'.repeat(56) + '.onion:50001' : 'tcp://10.0.3.1:50001',
+  const chain = { network: w.network, startos: !!w.startos, docker: !!w.docker, server_chosen: true, electrum_url: isRegtest ? 'tcp://127.0.0.1:60401' : tor ? 'tcp://' + 'r'.repeat(56) + '.onion:50001' : 'tcp://10.0.3.1:50001',
     broadcast: { split: splitBroadcast, electrum_url: splitBroadcast ? pool[0] : null, pool: splitBroadcast ? pool : [], last_server: splitBroadcast ? pool[1] : null, servers: [],
       health: {}, transport: splitBroadcast ? 'tor' : isRegtest ? 'direct' : 'tor', transport_label: splitBroadcast ? 'tor (verified)' : isRegtest ? 'direct' : 'tor (unverified)', isolated: !isRegtest,
       electrum: splitBroadcast ? { ok: nodeOk, detail: nodeOk ? 'Fulcrum responding · tip 900031' : text('no server responding', hostile) } : null },
@@ -508,6 +512,10 @@ function assemble(w, name, opts) {
     rotation: { configured: false, control_addr: null, auth: null, policy: 'proceed-unrotated', held: false, last: null, socks_owned_by_control: null } };
   // The box's node at a new port, for a vault that saved the old one (first-box-run follow-ups 08).
   chain.offered_node = w.offeredNode ? { electrum_url: w.offeredNode, electrum_local: true } : null;
+  // The Docker version before a server is saved (its ticket 15): nothing to read from, nothing tested.
+  if (w.chain === 'no-server') Object.assign(chain, { server_chosen: false, electrum_url: null, electrum: null, proof: null, proof_at: null,
+    tor_enabled: true, electrum_local: false, transport: 'tor', transport_label: 'tor (unverified)', transport_verified: false,
+    broadcast: { ...chain.broadcast, split: false, electrum_url: null, pool: [], last_server: null, transport_label: 'tor (unverified)', electrum: null } });
   const poolDefaults = { network: w.network, urls: pool, source_commit: 'a'.repeat(40), empty_reason: 'No bundled onion servers for this network.',
     checked_at: null, checked_by: null, usable_count: 0, bundled_count: pool.length, found: [], max: 64, servers: [] };
 
@@ -532,8 +540,8 @@ function assemble(w, name, opts) {
   if (w.priceUsd) priceSetting = { ...priceSetting, mode: 'manual', manual_usd: w.priceUsd, manual_at: now };
   if (w.priceSource) priceSetting = { ...priceSetting, mode: 'fetch', source: w.priceSource, source_label: w.priceSource === 'startos-mempool' ? 'StartOS mempool' : w.priceSource };
   const json = v => v, routes = {
-    '/health': { network: w.network },
-    '/api/vault/status': { unlocked: false, network: w.network, boot_network: w.bootNetwork || w.network || 'Signet', create_networks: w.createNetworks || ['Bitcoin', 'Signet', 'Testnet', ...(w.network === 'Regtest' ? ['Regtest'] : [])], vault_path: `vaults/${vaultName}.db` },
+    '/health': { network: w.network, docker: !!w.docker },
+    '/api/vault/status': { unlocked: false, keep_sending_after_restart: !!w.automaticContinue, network: w.network, boot_network: w.bootNetwork || w.network || 'Signet', create_networks: w.createNetworks || ['Bitcoin', 'Signet', 'Testnet', ...(w.network === 'Regtest' ? ['Regtest'] : [])], vault_path: `vaults/${vaultName}.db` },
     '/api/vault/list': { vaults: [{ name: vaultName, network: w.network, unstamped: false, last_opened_at: now - 2 * D }, { name: 'older-vault', network: null, unstamped: true, last_opened_at: now - 90 * D }] },
     '/api/vault/create': (_url, body) => {
       calls.vaultCreates.push(body || {});
@@ -645,7 +653,7 @@ function assemble(w, name, opts) {
       const again = url.searchParams.get('draw_again') === '1';
       // The words of the server's Refusal::InsideUsualRange (pace_card.rs), copied for the mock.
       if (again && d && waiting && !why && (w.pacePosition || 'usual') === 'usual') return { status: 409, body: { error: `this schedule at pace ${d} is inside the usual range — Draw again is only for a schedule earlier or later than usual; nothing was changed` } };
-      return { plan_id: plan.id, now, dial: plan.dial, original_dial: plan.dial, changed_at: null, waiting, in_flight: 0,
+      return { plan_id: plan.id, now, dial: plan.dial, original_dial: plan.dial, changed_at: null, waiting, order: 'shuffled', in_flight: 0,
         keep_times: { need_signature: unsignedCount, failed }, paused: w.paused, can_change: !why, why_not: why,
         spread: d && waiting ? { dial: d, first_send_secs: [d * 300, d * 900, d * 2400], last_send_secs: [waiting * d * 1800, waiting * d * 3000, waiting * d * 4800], mean_gap_secs: d * 3200 } : null,
         // D127: for another pace, the card id and the real schedule it holds (sorted by opening).
@@ -656,7 +664,7 @@ function assemble(w, name, opts) {
           // send) so the page can tell it is new.
           const replaced = w.paceReplaced && url.searchParams.get('card') ? w.paceReplaced : null;
           const gap = d * (again ? 3100 : replaced ? 3300 : 2900), first = now + d * (again ? 700 : replaced ? 800 : 600);
-          const sends = Array.from({ length: waiting }, (_, i) => ({ opens_at: first + i * gap, closes_at: first + i * gap + 7200 }));
+          const sends = txs.filter(t => t.state === 'signed').map((t, i) => ({ id: t.id, opens_at: first + i * gap, closes_at: first + i * gap + 7200 }));
           const expires = w.paceReplaced && !replaced ? now + 1 : Math.min(now + 900, sends[0].opens_at - 120);
           return { card: url.searchParams.get('card') || 'fixture-card', draw: { id: again ? 2 : replaced ? 3 : 1, dial: d, drawn_at: now, expires_at: expires, first_send_at: sends[0].opens_at, last_send_at: sends[waiting - 1].opens_at,
             last_window_closes_at: sends[waiting - 1].closes_at, sends, position, can_draw_again: position !== 'usual', replaced } };
@@ -684,12 +692,13 @@ function assemble(w, name, opts) {
           const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
           const privIp = ipv4
             ? [1, 2, 3, 4].map(i => +ipv4[i]).every(n => n <= 255) && (+ipv4[1] === 127 || +ipv4[1] === 10 || (+ipv4[1] === 172 && +ipv4[2] >= 16 && +ipv4[2] <= 31) || (+ipv4[1] === 192 && +ipv4[2] === 168))
-            : (host === '::1' || /^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host));
+            : (host === '::1' || /^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host) || (!!w.docker && host === 'host.docker.internal'));
           if (!privIp) {
             return { status: 400, body: { error: `a local node must be given as a private IP literal (loopback, 10/8, 172.16/12, 192.168/16, link-local, or an IPv6 ULA) — '${host}' is a hostname, which cannot be verified as local` } };
           }
         }
         chain.electrum_url = body.electrum_url;
+        chain.server_chosen = true;
         if (body.electrum_url === w.offeredNode) chain.offered_node = null;
         chain.electrum_local = !!body.local;
         chain.tor_enabled = !!body.tor_enabled;
@@ -773,7 +782,7 @@ function assemble(w, name, opts) {
     connect: { state: nodeOk ? 'ok' : 'bad', badge: !nodeOk ? 'bad' : tor ? 'warn' : 'ok' },
   };
   if (opts.fail) { const f = routes[opts.fail]; if (f === undefined) throw new Error(`no such route to fail: ${opts.fail}`); routes[opts.fail] = { status: 503, body: { error: `${opts.fail} temporarily unavailable (fixture)` } }; }
-  return { name, variant: opts.fail ? `fail:${opts.fail}` : hostile ? 'hostile' : '', now, hostile, fail: opts.fail || null, routes, expect, network: w.network, vaultName, calls };
+  return { name, variant: opts.fail ? `fail:${opts.fail}` : hostile ? 'hostile' : '', now, hostile, fail: opts.fail || null, routes, expect, network: w.network, priced: w.network === 'Bitcoin' && !!w.priceUsd, vaultName, calls };
 }
 
 function scenario(name, opts = {}) {
@@ -785,8 +794,9 @@ function scenario(name, opts = {}) {
   // Coins of given sizes: plain confirmed receive coins, each on its own address; `planned` lists the
   // positions (from 0) of the ones already in the plan.
   if (opts.coinSats) w.coins = opts.coinSats.map((sats, i) => ({ outpoint: 'c'.repeat(62) + String(i + 1).padStart(2, '0') + ':0', amount_sats: sats, address: oldAddr(i),
-    confirmations: 20 + i, confirmed_at_ts: now - (i + 1) * D, is_change: false, coins_on_address: 1, address_history_count: 1, wallet_id: 1, account: 0, script_type: 'wpkh', planned: (opts.planned || []).includes(i) }));
+    confirmations: 20 + i, confirmed_at_ts: now - (i + 1) * D, is_change: false, coins_on_address: 1, address_history_count: 1, key_visible: false, wallet_id: 1, account: 0, script_type: 'wpkh', planned: (opts.planned || []).includes(i) }));
   if (opts.feePerCoin) w.feePerCoin = opts.feePerCoin;
+  if (opts.gapLimit) w.gapLimit = opts.gapLimit;
   if (opts.paceDraw) w.paceDraw = opts.paceDraw;
   if (opts.paceRedraw) w.paceRedraw = opts.paceRedraw;
   if (opts.pacePosition) w.pacePosition = opts.pacePosition;
@@ -800,6 +810,8 @@ function scenario(name, opts = {}) {
   if (opts.detectTried) w.detectTried = opts.detectTried;
   if (opts.recoverOnSave) w.recoverOnSave = true;
   if (opts.startos) w.startos = true;
+  if (opts.docker) w.docker = true;
+  if (opts.automaticContinue) w.automaticContinue = true;
   if (opts.priceSource) w.priceSource = opts.priceSource;
   if (opts.priceUsd) w.priceUsd = opts.priceUsd; // a price the user typed; mainnet only, as the server answers it
   if (opts.offeredNode) w.offeredNode = opts.offeredNode;
@@ -811,13 +823,14 @@ function scenario(name, opts = {}) {
     // `held` are signed and held. Their PSBTs are real base64 that begins with the PSBT magic
     // bytes, because the page turns them into files.
     const held = new Set(opts.held || []);
+    // hover-dollar-values 01: `txAmounts` gives a transaction its amount and fee, by id: { 1: { amount, fee } }.
     // Follow-ups 09: with `toPrepare`, nothing is prepared yet.
     const stateOf = i => opts.toPrepare ? 'queued' : opts.prepared ? (held.has(i) ? 'signed' : 'awaiting_signature') : i <= fifth ? 'signed' : i > n - fifth ? 'queued' : 'awaiting_signature';
     w.coins = coinsFor(n + 2, n, now);
     w.txs = schedule(Array.from({ length: n }, (_, k) => {
       const i = k + 1, s = stateOf(i);
       // `seq` counts from 0 as the server's does, so transaction id 30 reads "30" on the page.
-      return { ...makeTx(i, s, { updated_at: now - H + i * 60, lifecycle: s === 'signed' ? { built_at: now - 2 * H, signed_at: now - H + i * 60 } : s === 'awaiting_signature' ? { built_at: now - 2 * H } : {} }), seq: k };
+      return { ...makeTx(i, s, { ...(opts.txAmounts && opts.txAmounts[i]), updated_at: now - H + i * 60, lifecycle: s === 'signed' ? { built_at: now - 2 * H, signed_at: now - H + i * 60 } : s === 'awaiting_signature' ? { built_at: now - 2 * H } : {} }), seq: k };
     }), w.plan.created_at + 30 * 60, 3 * H);
     w.awaiting = w.txs.filter(t => t.state === 'awaiting_signature').map(t => ({ id: t.id, psbt: opts.prepared ? Buffer.concat([Buffer.from('70736274ff', 'hex'), Buffer.from('unsigned fixture transaction ' + t.id)]).toString('base64') : 'cHNidP8BAA-fixture-' + t.id }));
   }

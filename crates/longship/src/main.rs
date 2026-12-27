@@ -14,6 +14,12 @@
 //!                                  [--keep-sending-after-restart]
 //!                                  [--startos [--startos-mempool URL]
 //!                                             [--startos-mempool-link URL]]
+//!                                  [--docker]   (not with --startos)
+//!   longship link [--port N] --token-file PATH
+//!   longship restore <backup.zip> [--vault-dir DIR]
+
+mod link;
+mod restore;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,12 +31,13 @@ struct Config {
     db: PathBuf,
     port: u16,
     network: Network,
-    electrum: String,
+    /// `--electrum`, when it was given; what the server starts with is [`boot_electrum`].
+    electrum: Option<String>,
     use_tor: bool,
     /// `--electrum` names a trusted LOCAL node on this host / private network (the StartOS
     /// same-box electrs over the container bridge): direct connection, allowed on mainnet
     /// without the clearnet ack, transport label `local node`. Refused at parse time unless
-    /// the URL's host is a private-range IP literal or StartOS's `startos.internal`, and
+    /// the URL's host is a private-range IP literal or an accepted name (`chain::own_host`), and
     /// refused together with `--tor` (D58).
     electrum_local: bool,
     /// The **broadcast pool** (D60/D62): public Electrum servers reached over Tor (SOCKS5,
@@ -51,7 +58,8 @@ struct Config {
     /// off, which leaves broadcasting to the one-tx-per-click manual tick (audit F6).
     tick_secs: u64,
     /// Bind address. Default 127.0.0.1 (localhost-only). A non-loopback bind is for running
-    /// behind a TLS/Tor reverse proxy ONLY (e.g. StartOS) — never raw LAN HTTP.
+    /// behind a TLS/Tor reverse proxy ONLY (e.g. StartOS) — never raw LAN HTTP — or inside the
+    /// Docker version's container (`--docker`).
     bind: std::net::IpAddr,
     /// Pinned Tor SOCKS5 proxy address (None = auto-detect 9050, then Tor Browser 9150).
     /// Needed where Tor isn't on localhost — e.g. StartOS provides it as a service host.
@@ -78,11 +86,24 @@ struct Config {
     /// `--startos-mempool-link <url>`: the Mempool address a browser can open (explorer
     /// links). The saved-explorer rule applies; needs `--startos`.
     startos_mempool_link: Option<String>,
+    /// `--docker`: this process runs as the Docker version (`docker/compose.yaml`), whose page
+    /// is published on this computer only. The page is told so. Never with `--startos`.
+    docker: bool,
 }
+
+/// The page's port unless `--port` names another.
+const DEFAULT_PORT: u16 = 8734;
 
 /// Default heartbeat interval. Matches the StartOS package's default and `run.sh`. Idle beats
 /// cost one store read (no network); the interval is also the floor between two broadcasts.
 const DEFAULT_TICK_SECS: u64 = 60;
+
+/// The read server a vault has before it saves its own: the given `--electrum`, else the
+/// developer default. The Docker version has no default: there it would be an address inside the
+/// container, so the vault says that no server is chosen yet.
+fn boot_electrum(cfg: &Config) -> Option<String> {
+    cfg.electrum.clone().or_else(|| (!cfg.docker).then(|| server::DEFAULT_ELECTRUM_URL.to_string()))
+}
 
 fn parse_args() -> Result<Config, String> {
     parse_args_from(std::env::args().skip(1))
@@ -94,9 +115,9 @@ fn parse_args() -> Result<Config, String> {
 fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Config, String> {
     let mut cfg = Config {
         db: PathBuf::from("data/longship.db"),
-        port: 8734,
+        port: DEFAULT_PORT,
         network: Network::Regtest, // safe default for development; production passes --network bitcoin
-        electrum: "tcp://127.0.0.1:60401".into(),
+        electrum: None,
         use_tor: false,
         electrum_local: false,
         broadcast_pool: Vec::new(),
@@ -113,6 +134,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Config, String
         startos: false,
         startos_mempool: None,
         startos_mempool_link: None,
+        docker: false,
     };
     let mut args = args.peekable();
     while let Some(a) = args.next() {
@@ -138,7 +160,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Config, String
                     other => return Err(format!("--network must be bitcoin|testnet|signet|regtest, got '{other}'")),
                 };
             }
-            "--electrum" => cfg.electrum = value("--electrum", &mut args)?,
+            "--electrum" => cfg.electrum = Some(value("--electrum", &mut args)?),
             "--electrum-local" => cfg.electrum_local = true,
             "--broadcast-electrum" => {
                 let v = value("--broadcast-electrum", &mut args)?;
@@ -180,6 +202,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Config, String
             "--token-file" => cfg.token_file = Some(PathBuf::from(value("--token-file", &mut args)?)),
             "--keep-sending-after-restart" => cfg.keep_sending_after_restart = true,
             "--startos" => cfg.startos = true,
+            "--docker" => cfg.docker = true,
             "--startos-mempool" => {
                 let v = value("--startos-mempool", &mut args)?;
                 cfg.startos_mempool = Some(
@@ -220,6 +243,9 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Config, String
         server::check_broadcast_electrum_url_for(url, cfg.network)
             .map_err(|e| format!("--broadcast-electrum: {e}"))?;
     }
+    if cfg.docker && cfg.startos {
+        return Err("--docker and --startos cannot be combined: longship runs in one of them".into());
+    }
     // After the loop: --startos may come in any position.
     if !cfg.startos {
         if cfg.startos_mempool.is_some() {
@@ -236,10 +262,11 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Config, String
                         host/private network and cannot be combined with --tor (drop one)"
                 .into());
         }
+        let place = if cfg.docker { server::Place::DockerVersion } else { server::Place::Elsewhere };
         // The locality is structural: the same private-IP-literal rule the backend enforces,
         // applied here so a misconfigured service fails at boot with the reason instead of
         // at the first chain call.
-        server::check_local_electrum_url(&cfg.electrum)
+        server::check_local_electrum_url(cfg.electrum.as_deref().unwrap_or(server::DEFAULT_ELECTRUM_URL), place)
             .map_err(|e| format!("--electrum-local: {e}"))?;
     }
     Ok(cfg)
@@ -281,6 +308,13 @@ async fn main() {
     if let Err(e) = check_legacy_env_vars() {
         eprintln!("argument error: {e}");
         std::process::exit(2);
+    }
+    // Commands with a module of their own. They start no server and write no process log.
+    let mut words = std::env::args_os().skip(1);
+    match words.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("link") => std::process::exit(link::run(words)),
+        Some("restore") => std::process::exit(restore::run(words)),
+        _ => {}
     }
     {
         use tracing_subscriber::prelude::*;
@@ -421,7 +455,7 @@ async fn main() {
     // The control-port password (when --tor-auth password) is read from the env at connect time,
     // never stored. --tor-control with no address uses the default 127.0.0.1:9051.
     let chain = ChainSettings {
-        electrum_url: Some(cfg.electrum.clone()),
+        electrum_url: boot_electrum(&cfg),
         tor_enabled: Some(cfg.use_tor),
         clearnet_ack: false,
         tor_control_addr: cfg
@@ -497,6 +531,7 @@ async fn main() {
         mempool: cfg.startos_mempool.clone(),
         mempool_link: cfg.startos_mempool_link.clone(),
     }));
+    state.set_docker(cfg.docker);
 
     // Headless/service runs (StartOS): expose the per-run token via a 0600 file the service
     // wrapper can surface (Properties panel) — nobody is reading the printed URL there.
@@ -665,7 +700,7 @@ mod tests {
         .unwrap();
         assert!(cfg.electrum_local);
         assert!(!cfg.use_tor);
-        assert_eq!(cfg.electrum, "tcp://10.0.3.1:50001");
+        assert_eq!(cfg.electrum.as_deref(), Some("tcp://10.0.3.1:50001"));
         // order-independent: the check runs after the whole line is parsed
         assert!(parse_args_from(args(&["--electrum-local", "--electrum", "ssl://192.168.1.9:50002"])).is_ok());
         // the binary default (127.0.0.1:60401) is loopback, so the bare flag is accepted
@@ -696,7 +731,7 @@ mod tests {
         ]))
         .unwrap();
         assert!(cfg.electrum_local);
-        assert_eq!(cfg.electrum, "tcp://startos.internal:49517");
+        assert_eq!(cfg.electrum.as_deref(), Some("tcp://startos.internal:49517"));
         assert_eq!(cfg.startos_mempool.as_deref(), Some("http://startos.internal:49720"));
 
         for bad in [
@@ -738,6 +773,29 @@ mod tests {
         assert!(parse_args_from(args(&["--startos", "--startos-mempool-link", "http://startos.internal:49720"])).is_err());
         let e = parse_args_from(args(&["--network", "signet", "--broadcast-electrum", "tcp://startos.internal:49517"])).err().expect("refused");
         assert!(e.contains("this StartOS box"), "{e}");
+    }
+
+    /// `--electrum-local` follows the rule of the place the flags name, in any order.
+    #[test]
+    fn electrum_local_takes_the_docker_name_with_docker_only() {
+        let name = ["--electrum", "tcp://host.docker.internal:50001", "--electrum-local"];
+        assert!(parse_args_from(args(&[&name[..], &["--docker"]].concat())).unwrap().electrum_local);
+        assert!(parse_args_from(args(&name)).is_err());
+        let e = parse_args_from(args(&["--docker", "--electrum", "tcp://127.0.0.1:50001", "--electrum-local"])).err().expect("refused");
+        assert!(e.contains("tcp://host.docker.internal:50001"), "{e}");
+    }
+
+    /// The server can tell a given `--electrum` from none, also when it names the default's
+    /// address. Without one, only the Docker version starts with no read server.
+    #[test]
+    fn only_the_docker_version_starts_without_a_read_server() {
+        let boot = |v: &[&str]| boot_electrum(&parse_args_from(args(v)).unwrap());
+        let default = Some("tcp://127.0.0.1:60401".to_string());
+        assert_eq!(boot(&["--docker", "--network", "bitcoin", "--tor"]), None);
+        assert_eq!(boot(&["--docker", "--electrum", "tcp://127.0.0.1:60401"]), default);
+        assert_eq!(boot(&["--electrum", "tcp://10.0.0.5:50001", "--docker"]), Some("tcp://10.0.0.5:50001".to_string()));
+        assert_eq!(boot(&[]), default);
+        assert_eq!(boot(&["--startos"]), default);
     }
 
     /// The StartOS wrapper's flags: `--startos`, where the server reaches Mempool over the
@@ -813,6 +871,18 @@ mod tests {
             "--startos-mempool-link: explorer URL must start with http:// or https:// (e.g. https://192.168.1.10:4080/)"
         );
         assert_eq!(refused(&["--startos", "--startos-mempool-link", ""]), "--startos-mempool-link: the address is empty");
+    }
+
+    /// `--docker` marks the Docker version. It and `--startos` name two different places to
+    /// run, so together they are refused, in either order.
+    #[test]
+    fn docker_flag_parses_and_is_refused_with_startos() {
+        assert!(!parse_args_from(args(&[])).unwrap().docker);
+        assert!(parse_args_from(args(&["--docker"])).unwrap().docker);
+        for line in [["--docker", "--startos"], ["--startos", "--docker"]] {
+            let e = parse_args_from(args(&line)).err().unwrap_or_else(|| panic!("{line:?} must be refused"));
+            assert_eq!(e, "--docker and --startos cannot be combined: longship runs in one of them");
+        }
     }
 
     /// Audit F6: the scheduler — the privacy mechanism — is ON by default; `0` is the

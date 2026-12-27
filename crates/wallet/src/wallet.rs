@@ -28,6 +28,11 @@ pub struct LocalUtxo {
     /// the ON-CHAIN received time, distinct from any row-insertion timestamp downstream.
     /// `None` = unconfirmed.
     pub confirmed_at_ts: Option<u64>,
+    /// Key exposure: `true` = **Key visible** (the synced history holds a transaction that
+    /// spends an output of this coin's script, or the script is Taproot), `false` =
+    /// **Key hidden** (it holds none). There is no third value here: a coin is listed only
+    /// from a finished sync. Not known is a coin no such list ever described.
+    pub key_visible: bool,
 }
 
 /// A watch-only wallet bound to a network, backed by an in-memory BDK wallet.
@@ -112,6 +117,16 @@ impl WatchWallet {
             .collect()
     }
 
+    /// Every outpoint a transaction the synced wallet has seen spends: `op` is in it exactly
+    /// when [`Self::spending_txs_of`] names a transaction for it. One walk of the history,
+    /// for a caller that asks about many coins.
+    pub fn spent_outpoints(&self) -> std::collections::HashSet<String> {
+        self.wallet
+            .transactions()
+            .flat_map(|t| t.tx_node.tx.input.iter().map(|i| i.previous_output.to_string()).collect::<Vec<_>>())
+            .collect()
+    }
+
     /// Every txid in the synced graph that spends `outpoint` — canonical OR NOT. When a
     /// read server reports two conflicting unconfirmed spends (ours and a competitor's),
     /// bdk's canonical view lists exactly one of them, so [`Self::spending_txs_of`] cannot
@@ -137,6 +152,7 @@ impl WatchWallet {
     pub fn list_utxos(&self) -> Vec<LocalUtxo> {
         use bdk_wallet::chain::ChainPosition;
         let tip = self.wallet.latest_checkpoint().height();
+        let spent_from = self.scripts_spent_from();
         self.wallet
             .list_unspent()
             .map(|u| {
@@ -166,8 +182,23 @@ impl WatchWallet {
                         .map_or(0, |h| if h <= tip { tip - h + 1 } else { 0 }),
                     confirmed_height,
                     confirmed_at_ts,
+                    key_visible: u.txout.script_pubkey.is_p2tr()
+                        || spent_from.contains(&u.txout.script_pubkey),
                 }
             })
+            .collect()
+    }
+
+    /// Every script the synced graph holds a spend from. The raw graph, not the canonical
+    /// view: a spend that never confirmed or was replaced has shown the key all the same.
+    /// The spent outputs are in the graph because a sync fetches them
+    /// (`fetch_prev_txouts`), so this asks the read server for nothing.
+    fn scripts_spent_from(&self) -> std::collections::HashSet<bdk_wallet::bitcoin::ScriptBuf> {
+        let graph = self.wallet.tx_graph();
+        graph
+            .full_txs()
+            .flat_map(|t| t.tx.input.iter().map(|i| i.previous_output).collect::<Vec<_>>())
+            .filter_map(|op| graph.get_txout(op).map(|o| o.script_pubkey.clone()))
             .collect()
     }
 
@@ -221,9 +252,22 @@ impl WatchWallet {
         for op in inputs {
             let outpoint = OutPoint::from_str(op)
                 .map_err(|e| Error::Descriptor(format!("bad outpoint '{op}': {e}")))?;
-            builder
-                .add_utxo(outpoint)
-                .map_err(|e| Error::Bdk(format!("add_utxo {op}: {e}")))?;
+            if let Err(e) = builder.add_utxo(outpoint) {
+                // The library's one refusal here: the coin is not among the wallet's unspent
+                // outputs. That alone does not say why (never seen, hidden by the server,
+                // reorganised away, another descriptor's). It is called spent only when this
+                // same synced wallet holds a transaction that spends it, the test a scan
+                // uses before it removes a coin ([`Self::spending_txs_of`]).
+                let unknown = matches!(e, bdk_wallet::AddUtxoError::UnknownUtxo(o) if o == outpoint);
+                let library = e.to_string();
+                drop(builder);
+                let spent_by = if unknown { self.spending_txs_of(op) } else { Vec::new() };
+                return Err(if spent_by.is_empty() {
+                    Error::Bdk(format!("add_utxo {op}: {library}"))
+                } else {
+                    Error::InputSpent { outpoint: op.clone(), spent_by, library }
+                });
+            }
         }
         for (addr, amt) in recipients {
             let address = Address::from_str(addr)
@@ -467,6 +511,28 @@ mod tests {
             w.build_spend_psbt(&[op], &[(dest, 99_000)], 1_000).unwrap().parse().unwrap();
         assert_eq!(psbt.unsigned_tx.lock_time, LockTime::ZERO);
         assert_ne!(psbt.unsigned_tx.lock_time, LockTime::from_height(105).unwrap());
+    }
+
+    /// The set a scan's record reads: a coin is in it once a transaction the wallet counts
+    /// spends it. A spend that lost to another is not one of those, its winner is.
+    #[test]
+    fn spent_outpoints_are_the_coins_a_counted_transaction_spends() {
+        use bdk_wallet::test_utils::{insert_seen_at, insert_tx};
+        let (mut w, op) = funded_wallet();
+        assert!(w.spent_outpoints().is_empty(), "a received coin is not a spent one");
+        let dest = w.reveal_next_address().unwrap();
+        let spend = |w: &mut WatchWallet, sats: u64| {
+            let psbt: bdk_wallet::bitcoin::Psbt =
+                w.build_spend_psbt(std::slice::from_ref(&op), &[(dest.clone(), sats)], 100_000 - sats).unwrap().parse().unwrap();
+            psbt.unsigned_tx
+        };
+        let (first, second) = (spend(&mut w, 99_000), spend(&mut w, 98_000));
+        for tx in [&first, &second] {
+            insert_tx(w.bdk_mut(), tx.clone());
+        }
+        insert_seen_at(w.bdk_mut(), second.compute_txid(), 4_000_000_000);
+        assert_eq!(w.spending_txs_of(&op), [second.compute_txid().to_string()], "the later one counts");
+        assert_eq!(w.spent_outpoints(), std::collections::HashSet::from([op]));
     }
 
     #[test]

@@ -12,6 +12,7 @@
 #           + scripts/lint-name.sh                           (no old project name outside history, D138)
 #           + scripts/lint-contrast.cjs                      (token contrast >= 4.5:1 in both themes)
 #           + scripts/hw-wasm-check.mjs                      (what the bhwi wasm needs between connect and the first command)
+#           + scripts/lint-vault-state.cjs                   (every value the page holds is put back when a vault closes, D151; no timed wait or fetch outside api() left unbound to its vault, D154)
 #   rust    cargo test --workspace --no-fail-fast            (gated regtest tests skip themselves)
 #   smoke   scripts/ui-smoke.cjs                             (one long user journey on mocked routes)
 #   states  scripts/ui-states.cjs                            (every screen × every state × two widths)
@@ -32,7 +33,7 @@ while [ $# -gt 0 ]; do
     --quick) QUICK=1 ;;
     --live) LIVE=1 ;;
     --only) shift; ONLY="$1" ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -82,6 +83,7 @@ lint_layer() {
   scripts/lint-name.sh || s=1
   node scripts/lint-contrast.cjs || s=1
   node scripts/hw-wasm-check.mjs || s=1
+  node scripts/lint-vault-state.cjs || s=1
   return $s
 }
 run lint lint_layer

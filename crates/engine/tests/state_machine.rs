@@ -44,10 +44,12 @@ fn seed_utxos(store: &Store, outpoints: &[(&str, u64)]) {
 
 fn make_utxo(outpoint: &str, amt: u64) -> InputUtxo {
     InputUtxo {
+        address: None,
         outpoint: outpoint.into(),
         amount_sats: amt,
         script_type: ScriptType::Wpkh,
         confirmations: 10,
+        key_exposure: Default::default(),
     }
 }
 

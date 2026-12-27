@@ -6,8 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
-const source = fs.readFileSync(path.join(__dirname, '../crates/server/src/ui.rs'), 'utf8');
-const html = source.split('const SPA: &str = r##"')[1].split('"##;')[0];
+const {html, source} = require('./fixtures/page.cjs');
 const origin = 'http://longship.test';
 const token = 'abcdef0123456789';
 const output = process.env.UI_SCREENSHOTS;
@@ -19,8 +18,10 @@ const HW_NAMES = {trezor:'Trezor', ledger:'Ledger', bitbox:'BitBox02', coldcard:
 // picking one still waits until the box is on screen.
 const hwBox = (page, place, device) => page.locator(place).getByRole('radio', {name:HW_NAMES[device], exact:true, includeHidden:true});
 const pickHw = (page, place, device) => hwBox(page, place, device).check();
-// The destination's address check shows its picker after "use another device" (a device import).
-const openVerifyPicker = async page => { const b=page.getByRole('button',{name:'use another device',exact:true}); if(await b.isVisible()) await b.click(); };
+// The destination's address check opens from "Verify on hardware wallet" (D172). Its picker shows at
+// once, or after "use another device" when the vault recorded the device of the import.
+const openVerify = async page => { const b=page.getByRole('button',{name:'Verify on hardware wallet',exact:true}); if(await b.getAttribute('aria-expanded')==='false') await b.click(); await page.locator('#new-verify-addrs code').first().waitFor({timeout:5000}); };
+const openVerifyPicker = async page => { await openVerify(page); const b=page.getByRole('button',{name:'use another device',exact:true}); if(await b.isVisible()) await b.click(); };
 const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {includeHidden:true}).evaluateAll(els => els.map(el => el.getAttribute('aria-label')));
 
 (async () => {
@@ -30,6 +31,9 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     const errors = [], requests = [];
     page.on('pageerror', e => errors.push(e.message));
     let unlocked = false, connectionOK = false, plan = null, appNetwork = 'Signet', engineFailure = false;
+    // The vault session the fixture's server holds, and the requests it refused for naming another.
+    let vaultGeneration = 1, sessionOpen = false; const refusedForVault = [];
+    const NO_VAULT_ROUTES = ['GET /api/vault/status','GET /api/vault/list','POST /api/vault/open','POST /api/vault/create','POST /api/vault/erase','POST /api/vault/pause-close','GET /api/chain/status'];
     let createNetworks = ['Bitcoin','Signet','Testnet'], createRequests = [], openRefusal = {status:403,error:'Fixture password rejected'};
     let delayPool = false, releasePool, poolStarted;
     let delaySave = false, releaseSave, saveStarted;
@@ -42,11 +46,20 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     let discoveryPolls=-1, discoveryDone=false, discoveryRuns=0;
     let vaults = ['design-preview'], coins=[], walletRecords=[], awaitingItems=[], awaitingFailure=false, txRows=null;
     let delayPreview=false, releasePreview, previewStarted;
-    let explorerBase=null, priceMode='off', priceAsMainnet=false, priceSource='kraken', priceManualUsd=80000;
+    let explorerBase=null, priceMode='off', priceAsMainnet=false, priceFetchFails=false, priceSource='kraken', priceManualUsd=80000;
+    // D181: bytes that are no valid text, so a download that went through text would change them.
+    const BACKUP_BYTES=Buffer.from([0x50,0x4b,0x03,0x04,0x00,0xff,0xfe,0x80,0xc3,0x28,0x0d,0x0a]);
+    let backupRefusal=null;
     let onboardingCompleted=true, landfallShownPlanId=null, createVaultSucceeds=false, openVaultSucceeds=false, lockVaultSucceeds=false, vaultLocked423=false;
     const nodePosts=[], onboardingPosts=[], landfallPosts=[], pricePosts=[], explorerPosts=[], deviceImports=[], singleSignSubmits=[];
     let mockHwJs=null;
     let syncHold=null, syncProgress=null, syncChecked=110, syncFailure=null, keyImports=[];
+    // paste-key-account 04: every scan request the page sends is counted; `syncFailOnce` fails
+    // the next one only, so the one after it answers.
+    let syncPosts=0, syncFailOnce=null;
+    // paste-key-account 02: what the server reads from a pasted key. The page sends no account;
+    // the answer and the wallet row carry the key's own.
+    let pastedKey={account:0,path:"m/84'/1'/0'"}, newKeyImports=[];
     let detailFailure=false, setupFailure=false, delayEvents=false, releaseEvents, eventsStarted;
     let journeyFixture=null;
     let delayScan=false, releaseScan, scanStarted, delayOpen=false, releaseOpen, openStarted;
@@ -80,10 +93,10 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     const scanFixture={addresses:[{path:'0/0',address:'tb1qsample'+ '1'.repeat(30),balance_sats:12345,used:true}],scanned:1,used:1,funded:1,total_balance_sats:12345};
     const coin=(n,amount,planned=false)=>({outpoint:String(n).repeat(64)+':0',amount_sats:amount,
       address:'tb1qsample'+String(n).repeat(30),confirmations:6,confirmed_at_ts:1800000000,
-      is_change:false,coins_on_address:1,address_history_count:1,wallet_id:1,account:0,script_type:'wpkh',planned});
+      is_change:false,coins_on_address:1,address_history_count:1,key_visible:false,wallet_id:1,account:0,script_type:'wpkh',planned});
     let engine = {total:0,confirmed:0,confirming:0,broadcasting:0,unsigned_count:0,
       signed_held:0,paused:false,scheduler_live:true,confirmation_depth:3};
-    let planId=1, detailPaceSpread=null, detailOutputShape='split', detailMinOutputSats=50000, resetNeedsDeadAck=false, chainStatusOverride=null, boxNodeAt=null;
+    let planId=1, detailPaceSpread=null, detailOutputShape='split', detailMinOutputSats=50000, resetNeedsDeadAck=false, chainStatusOverride=null, automaticContinue=false, boxNodeAt=null;
     const detectRequests=[];
     let detectUmbrelFound=true;
     const detail = () => ({plan_id:planId,plan_created_at:1800000000,start_unix:1800000600,end_unix:1800004200,
@@ -141,6 +154,16 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         if (fs.existsSync(fp)) return route.fulfill({contentType:name.endsWith('.svg')?'image/svg+xml':'image/png',headers:{'cache-control':'no-store'},body:fs.readFileSync(fp)});
         return route.fulfill({status:404,body:'brand asset not found'});
       }
+      // The server's rule (vault-and-scan-follow-ups 06): each open is a vault session of its
+      // own, and a vault route is refused unless the request names the session that is open.
+      // The fixture's `unlocked` is set from many places, so a new session is counted here,
+      // when a request first finds a vault open again.
+      if(unlocked && !sessionOpen) vaultGeneration++;
+      sessionOpen=unlocked;
+      if(url.pathname.startsWith('/api/') && !NO_VAULT_ROUTES.includes(request.method()+' '+url.pathname) && request.headers()['x-longship-vault']!==String(vaultGeneration)){
+        refusedForVault.push(request.method()+' '+url.pathname+' as '+(request.headers()['x-longship-vault']??'no vault'));
+        return route.fulfill({status:412,contentType:'application/json',body:JSON.stringify({error:'this page was opened under a vault that is no longer the open one',vault_changed:true})});
+      }
       // D88: the explorer is a per-vault setting, absent by default.
       if(url.pathname==='/api/settings/explorer'){
         if(request.method()==='POST'){
@@ -180,7 +203,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         }
         return route.fulfill({contentType:'application/json',body:JSON.stringify({mode:priceMode,manual_usd:priceMode==='manual'?priceManualUsd:null,manual_at:1800000000,source:priceSource,source_label:priceSource==='coinbase'?'Coinbase':priceSource==='kraken'?'Kraken':priceSource,mainnet:appNetwork==='Bitcoin'||priceAsMainnet})});
       }
-      if(url.pathname==='/api/price') return route.fulfill({contentType:'application/json',body:JSON.stringify(priceMode==='off'?{usd:null,mode:'off'}:appNetwork!=='Bitcoin'&&!priceAsMainnet?{usd:null,mode:priceMode,reason:'dollar values are shown on mainnet only — test coins have no value'}:{usd:80000,at:1800000000,source:'typed by you',mode:priceMode})});
+      if(url.pathname==='/api/price') return route.fulfill({contentType:'application/json',body:JSON.stringify(priceMode==='off'?{usd:null,mode:'off'}:appNetwork!=='Bitcoin'&&!priceAsMainnet?{usd:null,mode:priceMode,reason:'dollar values are shown on mainnet only — test coins have no value'}:priceFetchFails?{usd:null,mode:priceMode,source:priceSource,error:'price refused by test'}:{usd:80000,at:1800000000,source:'typed by you',mode:priceMode,...(priceMode==='fetch'?{over_tor:priceSource!=='http://192.168.1.50:3006/'}:{})})});
       if(url.pathname === '/hw/bhwi_wasm.js' && mockHwJs) return route.fulfill({contentType:'application/javascript',body:mockHwJs});
       if(url.pathname.startsWith('/hw/')) return route.abort();
       if(url.pathname==='/api/plan/detail' && detailFailure) return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'Plan temporarily unavailable'})});
@@ -215,7 +238,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
       if(url.pathname==='/api/wallets/new/verify-address' && request.method()==='POST'){
         const body=JSON.parse(request.postData()||'{}');
         trezorMsVerifyCalls.push(body);
-        return route.fulfill({contentType:'application/json',body:JSON.stringify({cosigner_fingerprint:'aaaaaaaa',cosigner_path:"m/48'/1'/0'/2'",firmware:'2.8.0',ordering:'sorted'})});
+        return route.fulfill({contentType:'application/json',body:JSON.stringify({device:destAddressesOverride[body.index],cosigner_fingerprint:'aaaaaaaa',cosigner_path:"m/48'/1'/0'/2'",firmware:'2.8.0',ordering:'sorted'})});
       }
       if(url.pathname==='/api/wallets/new/addresses' && destAddressesOverride){
         const start=+(url.searchParams.get('start')||0), count=+(url.searchParams.get('count')||3);
@@ -223,18 +246,27 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
       }
       // first-box-run 04/07: the scan answers once, at the end (`syncHold` keeps it open); the
       // progress route says how far it is meanwhile.
-      if(url.pathname==='/api/wallets/old/sync/progress') return route.fulfill({contentType:'application/json',body:JSON.stringify(syncProgress||{running:false,checked:0,started_at:null})});
+      if(url.pathname==='/api/wallets/old/sync/progress') return route.fulfill({contentType:'application/json',body:JSON.stringify(syncProgress||{running:false,checked:0,started_at:null,second_try:false,last:null})});
       if(url.pathname==='/api/wallets/old/sync' && request.method()==='POST'){
+        syncPosts++;
         if(syncHold) await syncHold;
+        if(syncFailOnce){ const error=syncFailOnce; syncFailOnce=null; return route.fulfill({status:502,contentType:'application/json',body:JSON.stringify({error})}).catch(()=>{}); }
         if(syncFailure) return route.fulfill({status:502,contentType:'application/json',body:JSON.stringify({error:syncFailure})}).catch(()=>{});
         return route.fulfill({contentType:'application/json',body:JSON.stringify({utxos:coins.length,total_sats:coins.reduce((s,c)=>s+c.amount_sats,0),pruned:0,suspicious:false,checked:syncChecked})}).catch(()=>{});
       }
       if(url.pathname==='/api/wallets/old/import' && request.method()==='POST'){
         const body=JSON.parse(request.postData());
         keyImports.push(body);
-        walletRecords=[...walletRecords.filter(w=>w.role!=='old'),{id:1,role:'old',active:true,script_type:body.script_type,account:body.account||0,source:'key',path:`m/84'/1'/${body.account||0}'`,
-          descriptor:`${body.script_type}([976d1a60/84'/1'/${body.account||0}']${body.xpub}/<0;1>/*)`,label:body.label||null}];
-        return route.fulfill({contentType:'application/json',body:JSON.stringify({wallet_id:1})});
+        walletRecords=[...walletRecords.filter(w=>w.role!=='old'),{id:1,role:'old',active:true,script_type:body.script_type,account:pastedKey.account,source:'key',path:pastedKey.path,
+          descriptor:`${body.script_type}([976d1a60/${pastedKey.path.slice(2)}]${body.xpub}/<0;1>/*)`,label:body.label||null}];
+        return route.fulfill({contentType:'application/json',body:JSON.stringify({wallet_id:1,...pastedKey})});
+      }
+      if(url.pathname==='/api/wallets/new/import' && request.method()==='POST'){
+        const body=JSON.parse(request.postData());
+        newKeyImports.push(body);
+        walletRecords=[...walletRecords.filter(w=>w.role!=='new'),{id:2,role:'new',active:true,script_type:body.script_type,account:pastedKey.account,source:'key',path:pastedKey.path,
+          descriptor:`${body.script_type}([976d1a60/${pastedKey.path.slice(2)}]${body.xpub}/<0;1>/*)`,label:body.label||null}];
+        return route.fulfill({contentType:'application/json',body:JSON.stringify({wallet_id:2,...pastedKey})});
       }
       if(url.pathname==='/api/txs/1/submit-signed' && request.method()==='POST'){
         const body=JSON.parse(request.postData());
@@ -277,6 +309,10 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
       if(url.pathname==='/api/events/export') return route.fulfill({contentType:'application/json',
         headers:{'Content-Disposition':'attachment; filename="longship-activity-signet-20261005-120000.json"'},
         body:JSON.stringify({format:'longship-activity-log',completeness:{complete:true},events:eventRows})});
+      if(url.pathname==='/api/vault/backup'){
+        if(backupRefusal) return route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({error:backupRefusal})});
+        return route.fulfill({contentType:'application/zip',headers:{'Content-Disposition':'attachment; filename="longship-backup-smoke-signet-20261224-120000.zip"'},body:BACKUP_BYTES});
+      }
       if(url.pathname==='/api/events/export/diagnostic') return route.fulfill({contentType:'application/json',
         headers:{'Content-Disposition':'attachment; filename="longship-diagnostic-signet.json"'},
         body:JSON.stringify({format:'longship-diagnostic-log',events:[{t:'+0d 00:00',kind:'vault.opened',detail:'read_via=node'}]})});
@@ -455,8 +491,8 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         })});
       }
       const responses = {
-        '/health':{network:appNetwork},
-        '/api/vault/status':{unlocked,network:appNetwork,boot_network:'Signet',create_networks:createNetworks,vault_path:'vaults/design-preview.db'},
+        '/health':{network:appNetwork,docker:!!chainStatusOverride?.docker},
+        '/api/vault/status':{unlocked,keep_sending_after_restart:automaticContinue,generation:vaultGeneration,network:appNetwork,boot_network:'Signet',create_networks:createNetworks,vault_path:'vaults/design-preview.db'},
         '/api/vault/list':{vaults:vaults.map(v=>typeof v==='string'?{name:v,network:null,unstamped:false,last_opened_at:null}:v)},
         '/api/setup/status':setup(),
         '/api/engine/status':engine,
@@ -1155,7 +1191,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     walletRecords=bothWallets;
     await page.evaluate(()=>wizardResume());
     await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
-    await page.waitForFunction(a=>document.getElementById('new-first-addr')?.textContent===a, firstAddress);
+    await page.locator('#new-status-pill').getByText('stored in this vault').waitFor({timeout:5000});
     assert.equal(await page.locator('#wallets-conn-banner').isVisible(), false, 'healthy stored Wallets has no connection banner');
     assert.equal(await page.locator('#old-import').isVisible(),false,'stored source hides import form by default');
     assert.equal(await page.locator('#new-import').isVisible(),false,'stored destination hides import form by default');
@@ -1173,15 +1209,19 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     assert.ok((await page.locator('#new-captured').innerText()).includes(publicFixture),'full destination public key remains visible for verification');
     assert.ok((await page.locator('#new-captured').innerText()).includes('imported from hardware wallet'),'walletSource recognizes hw-browser');
     assert.ok((await page.locator('#new-captured').innerText()).includes("m/84'/1'/0'"),'the path is shown with the account');
-    assert.equal(await page.locator('#new-first-addr').textContent(), firstAddress,'first receive address derived in hero');
     assert.equal(await page.locator('#new-copy-key').getAttribute('data-copy'), publicFixture);
-    assert.equal(await page.getByRole('button',{name:'Show the address on my Trezor',exact:true}).isVisible(),true,'a device-imported destination offers one button naming the device');
+    // D172: no address is asked for or shown until the check is opened, and no device is picked for the user.
+    const addressAsks=()=>requests.filter(r=>r.path==='/api/wallets/new/addresses').length;
+    assert.equal(addressAsks(),0,'no address was asked for before the check was opened');
+    assert.equal((await page.locator('#wz-3').textContent()).includes(firstAddress),false,'no address on the card before the check was opened');
+    assert.equal(await page.locator('#new-verify-status').textContent(),'not checked on a device');
     assert.equal(await page.getByRole('button',{name:'Verify on device',exact:true}).count(),0,'no button is called "Verify on device"');
-    assert.equal(await page.locator('#verify-hw-device').isVisible(),false,'no device picker until "use another device"');
-    assert.equal(await page.locator('#new-facts').textContent(),"First receive address. Check it on your Trezor's own screen: a compromised computer cannot draw there.");
-    await page.getByRole('button',{name:'use another device',exact:true}).click();
-    assert.equal(await page.locator('#verify-hw-device').isVisible(),true,'"use another device" opens the picker');
-    assert.equal(await page.getByRole('radiogroup',{name:'Hardware wallet for address verification',exact:true}).isVisible(),true,'the verify picker is a named radio group');
+    await page.getByRole('button',{name:'Verify on hardware wallet',exact:true}).click();
+    await page.waitForFunction(a=>document.getElementById('new-first-addr')?.textContent===a, firstAddress);
+    assert.equal(addressAsks(),1,'the address is asked for once, when the check opens');
+    assert.equal(await page.getByRole('radiogroup',{name:'Hardware wallet for address verification',exact:true}).isVisible(),true,'the vault did not record the device, so the check opens with its picker, a named radio group');
+    assert.equal(await page.locator('#verify-hw-device input:checked').count(),0,'no device is picked for the user');
+    assert.equal(await page.getByRole('button',{name:'Show the address on my device',exact:true}).isDisabled(),true,'nothing to press before a device is picked');
     assert.deepEqual(await hwBoxNames(page,'#verify-hw-device'),['Trezor','Ledger','BitBox02','Coldcard','Jade']);
     assert.deepEqual(await page.locator('#verify-hw-device label').evaluateAll(ls=>ls.map(l=>l.innerText.replace(/\s+/g,' ').trim())),
       ['Trezor','Ledger','BitBox02','Coldcard','Jade'],'the compact box shows the mark and the name only');
@@ -1200,11 +1240,12 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     assert.equal(await page.locator('#new-hw-device').isVisible(),true,'device picker visible in Destination import');
     assert.equal(await page.locator('#new-import-device').textContent(),'Connect hardware wallet');
     await pickHw(page,'#new-hw-device','ledger');
-    for(const place of ['#old-hw-device','#new-hw-device','#verify-hw-device','#ms-hw-device','#sign-hw-device','#tool-hw-device']){
+    for(const place of ['#old-hw-device','#new-hw-device','#ms-hw-device','#sign-hw-device','#tool-hw-device']){
       assert.equal(await hwBox(page,place,'ledger').isChecked(),true,`picking Ledger in Destination import picks it in ${place}`);
       assert.equal(await hwBox(page,place,'trezor').isChecked(),false,`${place} lets go of Trezor`);
       assert.equal(await page.locator(`${place} input:checked`).count(),1,`${place} has one box picked`);
     }
+    assert.equal(await page.locator('#verify-hw-device input:checked').count(),0,'a device picked for an import is not picked for the address check');
     assert.equal(await page.locator('#usb-device-name').textContent(),'Ledger','Sign dock header reflects selected device');
     assert.match(await page.locator('#hw-note-new').textContent(),/Ledger/,'the note under the form names the picked device');
     // The keyboard moves through the group like any radio group, and the other places follow.
@@ -1231,6 +1272,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     // The Source card, once stored: balance hero, coin summary, account details, + Add multisig source.
     assert.match(await page.locator('#old-headline').textContent(),/0\.00500000\s*BTC/);
     assert.match(await page.locator('#old-facts').textContent(),/1 coin, all confirmed/);
+    assert.equal(await page.locator('#old-exposure').textContent(),'No visible keys found.','key exposure in one line, nothing more');
     assert.ok((await page.locator('#old-captured').innerText()).includes(publicFixture));
     assert.equal(await page.locator('#old-add-multisig-btn').isVisible(),true,'+ Add multisig source offered when only single-sig is present');
     await screenshot('source-stored');
@@ -1566,7 +1608,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     assert.equal(await page.locator('#p-score').textContent(),'0.67');
     assert.match(await page.locator('#p-outs-l').textContent(),/outputs · 2–2 per coin/);
     assert.match(await page.locator('#p-dates').textContent(),/Not started · first window opens ≈ 10m 0s after Start/);
-    assert.deepEqual(await page.locator('#p-checks span').allTextContents(),['one coin per transaction; coins are never combined','a fresh destination address for every output'],'checks are derived from the plan rows');
+    assert.deepEqual(await page.locator('#p-checks span').allTextContents(),['coins on one address move together; coins on different addresses never do','a fresh destination address for every output'],'checks are derived from the plan rows');
     assert.equal(await page.locator('#p-checks span.no').count(),0);
     assert.match(await page.locator('#p-fee-table').textContent(),/2 · 400 sats in fees/);
     assert.equal(await page.locator('#p-flows tr.c-row').count(),2);
@@ -1778,13 +1820,29 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     assert.match(await page.locator('#sign-now .wb-dev-status.confirm').textContent(),/waiting for your confirmation/,'the device status says what the device is doing');
     assert.match(await page.locator('#sign-now .wb-verify').textContent(),/Verify these values on your Trezor/);
     assert.equal(await page.locator('#sign-now img').count(),0,'signing details are escaped');
-    assert.equal(await page.locator('#sign-now .c-io > div').nth(0).locator('.line').count(),1);
-    assert.equal(await page.locator('#sign-now .c-io > div').nth(1).locator('.line').count(),2);
-    const firstOutput=page.locator('#sign-now .c-io > div').nth(1).locator('.line').first();
-    assert.match(await firstOutput.textContent(),/output 1 of 2/);
-    assert.equal(await firstOutput.locator('.entity-value').textContent(),signOut1,'the full address, not a shortened one');
-    assert.match(await firstOutput.textContent(),/0\.0006 BTC · 60,000 sats/);
-    assert.match(await page.locator('#sign-now .signing-now-total').textContent(),/Fee 0\.00000149 BTC · 149 sats.*Total spent 0\.001 BTC · 100,000 sats/);
+    // signing-values-layout 01: one column, in this order: the outputs as the device walks them,
+    // the fee, the total, then the input. An address is one value, written in groups of four.
+    const sv=page.locator('#sign-now .signing-now'), svSaid=(await sv.innerText()).replace(/\s+/g,' ');
+    const svOrder=['Outputs · to the new wallet, in the device’s order 2 to compare','Fee · to the miners','Total leaving the old wallet','Input · the coin being spent'].map(t=>svSaid.indexOf(t));
+    assert.ok(svOrder[0]>=0 && svOrder.every((at,i)=>!i || at>svOrder[i-1]),`the panel reads outputs, fee, total, input (found at ${svOrder} in: ${svSaid})`);
+    assert.doesNotMatch(svSaid,/not shown by every device|group|in fours/i,'the panel says nothing about what a device shows or how it groups an address');
+    const svSpaced=async l=>(await l.innerText()).replace(/\s+/g,' ').trim();
+    const firstOutput=sv.getByRole('img',{name:signOut1,exact:true});
+    assert.equal(await firstOutput.count(),1,'the whole address is the name of the first output');
+    assert.equal(await firstOutput.textContent(),signOut1,'the full address, not a shortened one');
+    assert.deepEqual(await firstOutput.locator('> *').allTextContents(),['tb1q','xxxx','xxxx','xxxx','xxxx','xxxx','xxxx','xxxx','xxxx','xxxx','xx'],'an address is written in groups of four');
+    await firstOutput.selectText();
+    assert.equal(await page.evaluate(()=>String(getSelection())),signOut1,'an address selected on the panel is the address with no spaces');
+    await page.evaluate(()=>getSelection().removeAllRanges());
+    assert.equal(await sv.getByText(signOut2,{exact:true}).count(),1,'a value that is no address is written as it is');
+    // hover-dollar-values 01: the amounts in the signing panel are drawn as amounts, so with a price
+    // each carries its dollar value as hover text. None here: this vault holds test coins.
+    assert.equal(await svSpaced(sv.locator('[data-sats="60000"]')),'0.0006 BTC 60,000 sats','an output of the signing panel is an amount, bitcoin above sats');
+    assert.equal(await svSpaced(sv.locator('[data-sats="149"]')),'0.00000149 BTC 149 sats','the fee of the signing panel is an amount');
+    assert.deepEqual(await Promise.all((await sv.locator('[data-sats="100000"]').all()).map(svSpaced)),['0.001 BTC 100,000 sats','0.001 BTC 100,000 sats'],'the total and the input of the signing panel are amounts');
+    assert.equal(await page.locator('#sign-now [data-sats][title]').count(),0,'no hover text on a test network');
+    const svCoin='7'.repeat(64)+':1';
+    assert.equal(await sv.locator(`[title="${svCoin}"]`).textContent(),'77777777777777…777777:1','the coin being spent is shortened on screen and whole in its title');
     assert.equal(await page.locator('#sign-list tr.c-row.cur').count(),1,'the list marks the transaction on the device');
     assert.equal(await page.locator('#sign-list tr.c-row.cur[aria-expanded="true"] + tr.c-detail #sign-now').isVisible(),true,'the values to compare sit in the open row of the transaction on the device');
     assert.equal(await page.locator('#sign-now').evaluate(el=>{ const r=el.getBoundingClientRect(); return r.top>=0 && r.top<innerHeight; }),true,'the open row of the transaction on the device is in view');
@@ -1818,14 +1876,30 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     assert.match(await page.locator('#sign-facts').textContent(),/1 on the device now/);
     assert.match(await page.locator('#usb-next-line').textContent(),/Signing on Trezor · 1 of 1/);
     assert.equal(await page.locator('#sign-stop').isVisible(),true,'a running batch can be stopped after the current transaction');
-    await firstOutput.locator('.entity-copy').click();
-    assert.equal(await page.evaluate(()=>window.copiedFixture),signOut1,'one value copies in full');
+    assert.deepEqual(await sv.locator('[data-copy]').allTextContents(),['copy','copy address','copy coin'],'copy is a text link: one for an address that can be copied, two for the input');
+    // The toast names what was copied in the link's own words: "copy coin" copies a coin id.
+    for(const [link,copied,said] of [['Copy address of output 1',signOut1,'address copied.'],['Copy address of input 1','tb1q'+'s'.repeat(38),'address copied.'],['Copy coin id of input 1',svCoin,'coin id copied.']]){
+      await page.evaluate(()=>document.getElementById('toasts').replaceChildren());
+      await sv.getByRole('button',{name:link,exact:true}).click();
+      assert.equal(await page.evaluate(()=>window.copiedFixture),copied,`"${link}" copies the whole value`);
+      assert.deepEqual(await page.locator('#toasts .toast.ok > span').allTextContents(),[said],`what the page says "${link}" copied`);
+    }
+    // Where the browser gives the page no clipboard (a page not served over https), a link
+    // selects the whole value in place instead, as the Copy buttons of this panel did.
+    await page.waitForFunction(()=>!document.querySelector('#sign-now [data-copied]'));
+    await page.evaluate(()=>{ window.__clipboard=navigator.clipboard; Object.defineProperty(navigator,'clipboard',{configurable:true,value:undefined}); });
+    for(const [link,selected] of [['Copy address of output 1',signOut1],['Copy coin id of input 1',svCoin]]){
+      await sv.getByRole('button',{name:link,exact:true}).click();
+      assert.equal(await page.evaluate(()=>String(getSelection())),selected,`with no clipboard, "${link}" selects the whole value`);
+    }
+    await page.evaluate(()=>{ getSelection().removeAllRanges(); Object.defineProperty(navigator,'clipboard',{configurable:true,value:window.__clipboard}); });
     await page.locator('#sign-copy-all').click();
     const copiedAll=await page.evaluate(()=>window.copiedFixture);
-    assert.ok(copiedAll.includes('transaction #1') && copiedAll.includes('7'.repeat(64)+':1') && copiedAll.includes(signOut1) && copiedAll.includes(signOut2) && copiedAll.includes('Fee: 0.00000149 BTC · 149 sats'),'the whole transaction copies as text');
+    assert.ok(copiedAll.includes('transaction #1') && copiedAll.includes(svCoin) && copiedAll.includes(signOut1) && copiedAll.includes(signOut2) && copiedAll.includes('Fee: 0.00000149 BTC · 149 sats'),'the whole transaction copies as text');
     await page.evaluate(()=>window.__rejectSign());
     await page.waitForSelector('#sign-now [data-signing-state="failed"]');
     await page.getByText('Trezor batch: 0 signed & held, 1 failed',{exact:true}).first().waitFor();
+    assert.match((await page.locator('#toasts .toast.err').allTextContents()).join(' | '),/Trezor batch: 0 signed & held, 1 failed: .*rejected on the device/,'the toast, which the log keeps, says why');
     assert.match(await page.locator('#sign-now').textContent(),/not signed[\s\S]*rejected on the device/);
     assert.equal(posts(),postsBefore,'a rejected signature submits nothing (only the error message is reported to the log)');
     assert.equal(await page.locator('#sign-stop').isVisible(),false,'the stop control leaves with the batch');
@@ -1950,7 +2024,8 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     assert.equal(await page.locator('#track-journey .c-step.now .lbl').textContent(),'Start');
     assert.equal(await page.locator('#start-what').isVisible(),true);
     assert.match(await page.locator('#start-what-kv').textContent(),/≈ 10m 0s after Start[\s\S]*closes ≈ 1h 0m after Start/);
-    assert.match(await page.locator('#pf-card-keep').textContent(),/Start cannot be undone/);
+    assert.match(await page.locator('#pf-card-keep').innerText(),/Leave on\s+keep this app running[\s\S]*Start cannot be undone/);
+    assert.doesNotMatch(await page.locator('#pf-card-keep').innerText(),/awake/,'only the Docker version speaks of sleep there');
     assert.match(await page.locator('#pf-card-route').textContent(),/Tor[\s\S]*Reads[\s\S]*Sends[\s\S]*Address check/);
     assert.equal(await page.locator('#pf-route-manage').isVisible(),true,'Route card shows quiet Manage connection link');
     assert.equal((await page.locator('#pf-route-manage').textContent()).trim(),'Manage connection →');
@@ -2146,6 +2221,19 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     assert.equal(await page.locator('#s-help #explorer-base').count(),0,'explorer form moved out of Help to Settings');
     assert.equal(await page.locator('#s-help #help-price').count(),0,'dollar values form moved out of Help to Settings');
     await page.evaluate(()=>show('settings'));
+    // D181: Download backup, under "This vault": one press, the server's name, the bytes as they came.
+    const vaultCard=page.getByRole('region',{name:'This vault',exact:true}), backupButton=vaultCard.getByRole('button',{name:'Download backup',exact:true});
+    assert.match(await vaultCard.textContent(),/Never run two copies of the same vault/);
+    const [backup]=await Promise.all([page.waitForEvent('download'),backupButton.click()]);
+    assert.equal(backup.suggestedFilename(),'longship-backup-smoke-signet-20261224-120000.zip');
+    assert.deepEqual(fs.readFileSync(await backup.path()),BACKUP_BYTES,'the file is saved byte for byte');
+    await vaultCard.getByText('Downloaded longship-backup-smoke-signet-20261224-120000.zip.',{exact:true}).waitFor();
+    assert.equal(requests.filter(r=>r.path==='/api/vault/backup').at(-1).headers['x-longship-token'],token);
+    backupRefusal='salt sidecar not found';
+    await backupButton.click();
+    await vaultCard.getByText('No backup was downloaded: salt sidecar not found',{exact:true}).waitFor();
+    assert.equal(await backupButton.isEnabled(),true,'it can be pressed again');
+    backupRefusal=null;
     await page.locator('#explorer-base').fill('https://192.168.1.171:63683');
     await page.locator('button:has-text("Save explorer")').click();
     await page.waitForFunction(()=>document.getElementById('explorer-msg').textContent.includes('saved'));
@@ -2167,7 +2255,9 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     await copy.click();
     assert.equal(await page.evaluate(()=>getSelection().toString()),'7'.repeat(64),'clipboard failure selects the complete reference');
     assert.equal(await copy.getAttribute('data-copied'),null,'a failed second copy must not retain the previous success state');
-    await page.evaluate(()=>{showWelcome(true);showWelcome(false);show('dash');});
+    // Closing a vault forgets its explorer too (D151), and the vault session the page names in
+    // its requests (ticket 06); the page reads both again when a vault opens.
+    await page.evaluate(async()=>{showWelcome(true);showWelcome(false);vaultSession=(await vaultStatus()).generation;await loadExplorerSetting();show('dash');});
     await page.evaluate(()=>loadTxs());
     assert.equal(await page.locator('#dash-todo .ov-row').count(),3,'reopening the same vault must not leave loading placeholders');
     assert.equal(await page.locator('#dash-todo .skeleton').count(),0);
@@ -2314,7 +2404,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     priceMode='fetch'; priceAsMainnet=true;
     await page.evaluate(()=>loadPriceSetting());
     assert.equal(await page.evaluate(()=>priceTimer!==null && priceInfo!==null),true,'fetch mode keeps a refresh going');
-    assert.equal(await page.evaluate(()=>{showWelcome(true); const gone=priceInfo===null&&priceSetting===null&&priceTimer===null; showWelcome(false); show('viz'); return gone;}),true,'closing the vault forgets its price');
+    assert.equal(await page.evaluate(async()=>{showWelcome(true); const gone=priceInfo===null&&priceSetting===null&&priceTimer===null; showWelcome(false); vaultSession=(await vaultStatus()).generation; show('viz'); return gone;}),true,'closing the vault forgets its price');
     priceMode='off'; priceAsMainnet=false;
     await page.evaluate(()=>loadViz());
     await page.waitForFunction(()=>!/≈ \$/.test(document.getElementById('viz-rows').textContent));
@@ -2643,6 +2733,15 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
       await screenshot(screen+'-mobile');
       await page.setViewportSize({width:1440,height:1050});
     }
+    // D176: a beat that waits for a slow node is said to be running; under a minute it is not.
+    const beatSaid=running=>page.evaluate(secs=>{
+      live.status={started_at:nowS()-600,paused:false,plan_status:'active',scheduler_live:true,total:2,confirmed:0,scheduler_last_beat_age_secs:300,scheduler_beat_running_secs:secs};
+      live.at=nowS(); renderChip();
+      return [document.getElementById('health-sched-val').textContent,document.getElementById('mig-chip').title];
+    },running);
+    const [slowVal,slowTitle]=await beatSaid(240), [quickVal,quickTitle]=await beatSaid(20);
+    assert.equal(slowVal,'Beat running'); assert.match(slowTitle,/one is running now, 4 min so far/);
+    assert.match(quickVal,/^Beat \d+s ago$/); assert.doesNotMatch(quickTitle,/running now/);
     // Lock modal is context-aware: concise bullets when sending (noting restart key trade-off when active); single sentence when idle.
     await page.evaluate(()=>{
       live.status = { started_at: Math.floor(Date.now()/1000) - 600, paused: false, plan_status: 'active', scheduler_live: true, total: 2, confirmed: 0 };
@@ -2651,7 +2750,16 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     await page.locator('#dlg-body').waitFor({ state: 'visible' });
     assert.ok(await page.locator('#dlg-body ul li').count() >= 3, 'sending lock modal uses scannable bullet list');
     assert.match(await page.locator('#dlg-body').textContent(), /keeps sending in the background/);
+    assert.doesNotMatch(await page.locator('#dlg-body').textContent(), /key is saved/, 'no saved key without sending after a restart');
     await page.locator('#dlg-no').click();
+    // Where it keeps sending after a restart, the whole risk of the saved key is named (D188).
+    automaticContinue=true;
+    await page.locator('#lock-btn').click();
+    await page.locator('#dlg-body').waitFor({ state: 'visible' });
+    const savedKey=await page.locator('#dlg-body').textContent();
+    assert.ok(savedKey.includes('Whoever takes the machine can open that vault, read it, and send the signed transactions that still wait, all at once. They cannot move your coins anywhere else.'),savedKey);
+    await page.locator('#dlg-no').click();
+    automaticContinue=false;
     await page.evaluate(()=>{
       live.status = { started_at: null, paused: false, plan_status: 'draft', scheduler_live: true, total: 0, confirmed: 0 };
     });
@@ -2683,7 +2791,10 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     releaseOpen(); await page.waitForFunction(()=>!document.getElementById('open-vault-btn').disabled);
     assert.match(await page.locator('#open-msg').textContent(),/Fixture password rejected/);
     assert.equal(await page.locator('#open-pass').inputValue(),'synthetic-password');
-    await page.evaluate(()=>showWelcome(false));
+    // A closed vault's explorer, progress and vault session are forgotten with it (D151, ticket
+    // 06). This shortcut skips the reads a real open makes, so it puts back what the steps below
+    // were handed before the close.
+    await page.evaluate(async()=>{showWelcome(false);vaultSession=(await vaultStatus()).generation;await loadExplorerSetting();wiz.maxDone=3;});
 
     // Completion and Start controls recover visibly after unavailable status.
     plan={id:1,status:'completed',is_current:false,verification:{status:'verified',outputs_checked:4,source_residual_sats:0}};
@@ -2934,6 +3045,13 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
     assert.equal(await page.locator('#nav').isVisible(),true,'onboarding keeps left sidebar visible');
     assert.equal(await page.locator('#nav button.nv[data-step="1"]').isDisabled(),true,'move steps stay gated during onboarding');
     assert.equal(await page.locator('#page-title').textContent(),'Set up this vault');
+    // D181: a new vault offers its backup at once, without a step of its own.
+    const setupScreen=page.getByRole('region',{name:'Set up this vault',exact:true});
+    assert.match(await setupScreen.textContent(),/never run two copies of the same vault/);
+    const [firstBackup]=await Promise.all([page.waitForEvent('download'),setupScreen.getByRole('button',{name:'Download backup',exact:true}).click()]);
+    assert.equal(firstBackup.suggestedFilename(),'longship-backup-smoke-signet-20261224-120000.zip');
+    await setupScreen.getByText('Downloaded longship-backup-smoke-signet-20261224-120000.zip.',{exact:true}).waitFor();
+    await screenshot('vault-setup-backup');
     assert.equal(await page.locator('#ob-step-ind-2').isVisible(),true,'Mainnet shows 2-step indicator');
     assert.equal(await page.locator('#conn-read-found .nd-name').textContent(),'StartOS','the found row names the box');
     assert.equal(await page.locator('#conn-read-found .nd-url').textContent(),'tcp://10.0.3.1:50001');
@@ -3211,7 +3329,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
       plan={status:'approved',is_current:true,can_start:false,unsigned_count:1,dial:5,created_at:1800000000,pace:{dial:5,original_dial:5,changed_at:null}};
       engine={total:1,confirmed:0,confirming:0,broadcasting:0,unsigned_count:1,signed_held:0,paused:false,scheduler_live:true,confirmation_depth:3};
       txRows=[{id:1,seq:0,state:'awaiting_signature',signing:'device',signatures:null,not_before:1800000600,not_after:1800002400}];
-      awaitingItems=[{id:1,psbt:'cHNidP8BAA-test-fixture',signing:'device',signatures:null}];
+      awaitingItems=[{id:1,psbt:'cHNidP8BAA-test-fixture',signing:'device',signatures:null,source:{script_type:'wpkh',descriptor:"wpkh([a1b2c3d4/84'/1'/0']"+publicFixture+"/<0;1>/*)"}}];
       walletRecords=[
         {id:1,role:'old',active:true,script_type:'wpkh',account:0,source:'hw-browser',path:"m/84'/1'/0'",descriptor:"wpkh([a1b2c3d4/84'/1'/0']"+publicFixture+"/<0;1>/*)"},
         {id:2,role:'new',active:true,script_type:'wpkh',account:0,source:'hw-browser',path:"m/84'/1'/0'",descriptor:"wpkh([b2c3d4e5/84'/1'/0']"+publicFixture+"/<0;1>/*)"},
@@ -3373,6 +3491,8 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
             if((this._dev==='trezor' || this._dev==='coldcard') && (policyName!=null || walletDesc!=null || walletHmac!=null)){
               throw new Error(this._dev+' SignTx does not support device context');
             }
+            // The real module's rule, pinned by scripts/hw-wasm-check.mjs: a Ledger signs with a wallet policy only.
+            if(this._dev==='ledger' && walletDesc==null) throw new Error('Failed to sign psbt: Interpreter(MissingCommandInfo("ledger sign tx context"))');
             if(walletHmac!=null && (!policyName || !walletDesc)) throw new Error('wallet_hmac_hex requires policy_name and wallet_descriptor');
             if((policyName!=null) !== (walletDesc!=null)) throw new Error('policy_name and wallet_descriptor must be provided together');
             return 'cHNidP8BAA-signed-'+this._dev+(policyName?'-ms':'');
@@ -3435,7 +3555,8 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         await page.waitForFunction(()=>document.querySelector('#old-msg .hw-step-count')?.textContent==='140 checked',null,{timeout:5000});
         assert.equal(await markBefore.evaluate(el=>el.isConnected),true,'the wait line is the same element after the count changed');
         assert.match(await page.locator('#old-msg .hw-step-time').textContent(),/^\d+:\d\d$/,'elapsed time beside the count');
-        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-note').textContent(),'Over Tor this can take a few minutes.','one line under the scan step');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-note').textContent(),'Asking your own node.','reads on the user\'s own node: the line under the scan step says so');
+        assert.doesNotMatch(await page.locator('#old-msg .hw-steps').textContent(),/Tor/,'own node, pasted key: no "Tor" in the step list');
         // A late, lower answer never takes the count back.
         syncProgress={running:false,checked:0,started_at:null};
         await page.waitForTimeout(1300);
@@ -3447,8 +3568,9 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         assert.equal(await page.locator('#old-msg .hw-steps').count(),0,'the step list gives way to the result');
         assert.equal(keyImports.length,1,'one key import was posted');
         assert.equal(await page.locator('#old-replace-btn').isDisabled(),false,'the card can be replaced again once the scan ended');
-        // The scan fails: its step turns red, and says the wallet is saved all the same.
-        let releaseFail; syncHold=new Promise(r=>{ releaseFail=r; }); syncFailure='electrum: the server did not answer';
+        // paste-key-account 04: the scan fails. Its step turns red with the reason, says the wallet
+        // is saved, and offers the one button that runs the scan again, right there.
+        let releaseFail; syncHold=new Promise(r=>{ releaseFail=r; }); syncFailOnce='electrum: the server did not answer';
         await page.locator('#old-replace-btn').click();
         await page.locator('#old-method-key').click();
         await page.locator('#old-import-key').click();
@@ -3457,11 +3579,440 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         syncHold=null; releaseFail();
         await page.waitForSelector('#old-msg .hw-steps li[data-state="failed"]',{timeout:5000});
         assert.deepEqual(await stepRows(),[['done','Saved as the source wallet'],['failed','Scanning addresses for coins']],'a failed scan is the red step');
-        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="failed"] .hw-step-words').textContent(),'electrum: the server did not answer — the wallet is saved; scan again in plan.','the red step says the wallet is saved');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="failed"] .hw-step-words').textContent(),'electrum: the server did not answer — the wallet is saved.','the red step keeps the reason and says the wallet is saved');
         await page.waitForFunction(()=>!document.querySelector('#old-status-pill .ls-wait'),null,{timeout:5000});
         assert.equal(await page.locator('#old-stored').isVisible(),true,'the stored wallet stays on the card after a failed scan');
+        assert.equal((await page.locator('#toasts .toast > span').allTextContents()).includes('Source wallet saved — the coin scan failed'),true,'the toast does not send the user to the plan step');
+        const scanAgain=page.getByRole('button',{name:'Scan again',exact:true});
+        assert.equal(await scanAgain.count(),1,'a failed scan offers one "Scan again" button');
+        assert.equal(await page.locator('#old-msg .hw-steps').getByRole('button',{name:'Scan again',exact:true}).count(),1,'the button is in the step list, where the scan failed');
+        assert.doesNotMatch(await page.locator('#wz-step-1').innerText(),/\bin plan\b|plan can|plan step/i,'a failed scan: no text on the Source step sends the user to the plan step');
+        // Pressing it runs the scan again in the same step: progress, route line, then the coins.
+        let releaseAgain; syncHold=new Promise(r=>{ releaseAgain=r; }); syncProgress=null;
+        const postsBeforeAgain=syncPosts;
+        await scanAgain.click();
+        for(let i=0;i<100 && syncPosts===postsBeforeAgain;i++) await page.waitForTimeout(50);
+        assert.equal(syncPosts,postsBeforeAgain+1,'"Scan again" sends one scan request');
+        await page.waitForSelector('#old-msg .hw-steps li[data-step="scan"][data-state="now"]',{timeout:5000});
+        assert.deepEqual(await stepRows(),[['done','Saved as the source wallet'],['now','Scanning addresses for coins']],'the same step runs again');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-words').textContent(),'','the old reason is gone while the scan runs again');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .ls-wait').count(),1,'the step carries the wait line again');
+        assert.equal((await page.locator('#old-status-pill').textContent()).trim(),'scanning for coins','the card says it is scanning again');
+        assert.equal(await scanAgain.count(),0,'no "Scan again" while the scan runs');
+        syncProgress={running:true,checked:60,started_at:1800000000};
+        await page.waitForFunction(()=>document.querySelector('#old-msg .hw-step-count')?.textContent==='60 checked',null,{timeout:5000});
+        assert.match(await page.locator('#old-msg .hw-step-time').textContent(),/^\d+:\d\d$/,'the second scan shows its time');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-note').textContent(),'Asking your own node.','the second scan names the read route');
+        syncHold=null; releaseAgain();
+        await page.waitForFunction(()=>!document.querySelector('#old-status-pill .ls-wait'),null,{timeout:5000});
+        assert.equal((await page.locator('#old-status-pill').textContent()).trim(),'3 coins · 0.01000000 BTC','after the second scan the card shows the coins');
+        assert.equal(await page.locator('#old-msg').textContent(),'Found 3 coins on 2 addresses after checking 180 addresses.','the second scan says what it found');
+        assert.equal(await scanAgain.count(),0,'a source with coins offers no "Scan again"');
         syncFailure=null;
         coins=coinsBefore; syncProgress=null; syncChecked=110;
+        await page.evaluate(()=>document.getElementById('toasts').replaceChildren());
+      }
+
+      // paste-key-account 02: a pasted key names its own account. The "Account number" field and
+      // its "why" show for a hardware wallet only; a paste sends no account, and what the page
+      // says afterwards comes from the import answer, never from the hidden field.
+      {
+        const coinsBefore=coins, walletsBefore=walletRecords;
+        const acct=role=>page.locator(`#${role}-import`).getByLabel('Account number',{exact:true});
+        const why=role=>page.locator(`#${role}-acct-why summary`);
+        const scanEnded=()=>page.waitForFunction(()=>!document.querySelector('#old-status-pill .ls-wait') && !document.getElementById('old-replace-btn').disabled,null,{timeout:5000});
+        // Source card.
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-key').click();
+        assert.equal(await acct('old').isVisible(),false,'source, paste: no Account number field');
+        assert.equal(await why('old').isVisible(),false,'source, paste: no "why" for it');
+        assert.equal(await page.locator('#old-key-intro').textContent(),'Watch-only: paste the source account xpub. The key carries its own account number; Longship reads it from the key.','the source paste intro says where the account comes from');
+        await page.locator('#old-method-device').click();
+        assert.equal(await acct('old').isVisible(),true,'source, hardware wallet: the Account number field shows');
+        assert.equal(await why('old').isVisible(),true,'source, hardware wallet: its "why" shows');
+        await why('old').click();
+        assert.equal(await page.locator('#old-acct-help').isVisible(),true,'the source "why" opens');
+        assert.equal(await page.locator('#old-acct-help').textContent(),'Which account the device is asked for (m/purpose\'/coin\'/N\'). The first account is 0. "Scan all types" ignores it and reads every account.','the source help is about the device');
+        await page.locator('#old-method-key').click();
+        assert.equal(await acct('old').isVisible(),false,'source, back to paste: the field is hidden again');
+        assert.equal(await why('old').isVisible(),false,'source, back to paste: the "why" is hidden again');
+        // A device import still sends the number in the field.
+        await page.locator('#old-method-device').click();
+        await acct('old').fill('3');
+        await pickHw(page,'#old-hw-device','ledger');
+        const deviceBefore=deviceImports.length;
+        await page.evaluate(()=>{ window.__hwMock.calls=[]; });
+        await page.locator('#old-import-device').click();
+        await page.waitForSelector('#old-import.hidden',{state:'attached',timeout:5000});
+        assert.equal(deviceImports.length,deviceBefore+1,'the device import was posted');
+        assert.equal(deviceImports.at(-1).body.accounts[0].account,3,'a device import sends the account in the field');
+        assert.equal((await page.evaluate(()=>window.__hwMock.calls)).find(c=>c.fn==='get_extended_pubkey').path,"m/84'/1'/3'",'the device is asked for that account');
+        await scanEnded();
+        // The field still holds 3. A paste after it sends no account at all.
+        pastedKey={account:1,path:"m/84'/1'/1'"};
+        await page.locator('#old-replace-btn').click();
+        assert.equal(await acct('old').inputValue(),'3','the device-mode field keeps its 3');
+        await page.locator('#old-method-key').click();
+        await page.locator('#old-xpub').fill(publicFixture);
+        const keyBefore=keyImports.length;
+        await page.locator('#old-import-key').click();
+        await page.waitForSelector('#old-import.hidden',{state:'attached',timeout:5000});
+        assert.equal(keyImports.length,keyBefore+1,'the source paste import was posted');
+        assert.equal(Object.keys(keyImports.at(-1)).includes('account'),false,'the source paste request has no account key');
+        assert.equal(keyImports.at(-1).xpub,publicFixture,'it carries the pasted key');
+        await scanEnded();
+        assert.match((await page.locator('#old-stored').innerText()).replace(/\s+/g,' '),/Account 1 · path m\/84'\/1'\/1'/,'the stored source card shows the account and path of the key, not the field');
+        // Destination card.
+        pastedKey={account:1,path:"m/84'/0'/1'"};
+        await page.locator('#new-replace-btn').click();
+        await page.locator('#new-method-key').click();
+        assert.equal(await acct('new').isVisible(),false,'destination, paste: no Account number field');
+        assert.equal(await why('new').isVisible(),false,'destination, paste: no "why" for it');
+        assert.equal(await page.locator('#new-key-intro').textContent(),'Watch-only: paste the destination account xpub. Never a seed. The key carries its own account number; Longship reads it from the key.','the destination paste intro says where the account comes from');
+        await page.locator('#new-method-device').click();
+        assert.equal(await acct('new').isVisible(),true,'destination, hardware wallet: the Account number field shows');
+        assert.equal(await why('new').isVisible(),true,'destination, hardware wallet: its "why" shows');
+        await why('new').click();
+        assert.equal(await page.locator('#new-acct-help').isVisible(),true,'the destination "why" opens');
+        assert.equal(await page.locator('#new-acct-help').textContent(),'Which account the device is asked for, and so the account that is paid. The first account is 0. Destinations are never auto-discovered.','the destination help is about the device');
+        await acct('new').fill('3');
+        await page.locator('#new-method-key').click();
+        assert.equal(await acct('new').isVisible(),false,'destination, back to paste: the field is hidden again');
+        assert.equal(await why('new').isVisible(),false,'destination, back to paste: the "why" is hidden again');
+        await page.locator('#new-xpub').fill(publicFixture);
+        await page.evaluate(()=>document.getElementById('toasts').replaceChildren());
+        await page.locator('#new-import-key').click();
+        await page.waitForSelector('#new-import.hidden',{state:'attached',timeout:5000});
+        assert.equal(newKeyImports.length,1,'the destination paste import was posted');
+        assert.equal(Object.keys(newKeyImports[0]).includes('account'),false,'the destination paste request has no account key');
+        assert.equal(await page.locator('#new-msg').isVisible(),true,'the destination message is on screen');
+        assert.equal(await page.locator('#new-msg').textContent(),"Destination wallet imported (Native SegWit, account 1 · m/84'/0'/1'). Compare the fingerprint above with your wallet software, and the first receive address (press “Verify on hardware wallet” to see it).",'the destination message names the account and path of the answer, not the field');
+        assert.deepEqual(await page.locator('#toasts .toast.ok > span').allTextContents(),['Destination wallet imported (Native SegWit, account 1)'],'the destination toast names the account of the answer');
+        // Key exposure 10: a Taproot destination is imported only after a question. Cancel has
+        // the focus and stores nothing; for a device nothing is asked of it before the answer.
+        {
+          const TAPROOT='Taproot shows the public key as soon as coins arrive. Native SegWit keeps it hidden until you spend.';
+          const asked=async where=>{
+            await page.waitForSelector('#dlg-title',{timeout:5000}).catch(()=>{ throw new Error(`${where}: a Taproot destination was not asked about`); });
+            assert.equal(await page.locator('#dlg-body').textContent(),TAPROOT,`${where}: the warning`);
+            assert.equal(await page.evaluate(()=>document.activeElement.textContent),'Cancel',`${where}: Cancel has the focus`);
+          };
+          const stored=()=>page.locator('#new-captured').innerText();
+          const before=await stored(), keys=newKeyImports.length, devices=deviceImports.length;
+          await page.locator('#new-replace-btn').click();
+          await page.locator('#new-method-key').click();
+          await page.locator('#new-xpub').fill(publicFixture);
+          await page.locator('#new-st').selectOption('tr');
+          await page.locator('#new-import-key').click();
+          await asked('paste');
+          await page.keyboard.press('Enter');
+          await page.waitForSelector('#dlg-title',{state:'detached',timeout:5000});
+          await page.locator('#new-method-device').click();
+          await page.evaluate(()=>{ window.__hwMock.calls=[]; });
+          await page.locator('#new-import-device').click();
+          await asked('device');
+          await page.keyboard.press('Escape');
+          await page.waitForSelector('#dlg-title',{state:'detached',timeout:5000});
+          assert.deepEqual(await page.evaluate(()=>window.__hwMock.calls),[],'a cancelled device import asks nothing of the device');
+          assert.deepEqual([newKeyImports.length,deviceImports.length],[keys,devices],'a cancelled Taproot import sends nothing');
+          assert.equal(await stored(),before,'the stored destination is unchanged');
+          assert.equal(await page.locator('#new-st').inputValue(),'tr','the form keeps what was chosen');
+          // Going on: the import works as for any other type.
+          await page.locator('#new-import-device').click();
+          await asked('device, again');
+          await page.getByRole('button',{name:'Import Taproot',exact:true}).click();
+          await page.waitForSelector('#new-import.hidden',{state:'attached',timeout:5000});
+          assert.deepEqual(deviceImports.slice(devices).map(d=>[d.role,d.body.accounts[0].script_type]),[['new','tr']],'the confirmed device import was posted once');
+          await page.locator('#new-replace-btn').click();
+          await page.locator('#new-method-key').click();
+          await page.locator('#new-xpub').fill(publicFixture);
+          await page.locator('#new-import-key').click();
+          await asked('paste, again');
+          await page.getByRole('button',{name:'Import Taproot',exact:true}).click();
+          await page.waitForSelector('#new-import.hidden',{state:'attached',timeout:5000});
+          assert.deepEqual(newKeyImports.slice(keys).map(b=>b.script_type),['tr'],'the confirmed paste import was posted once');
+          // A Taproot source is not asked about.
+          const sources=keyImports.length;
+          await page.locator('#old-replace-btn').click();
+          await page.locator('#old-method-key').click();
+          await page.locator('#old-xpub').fill(publicFixture);
+          await page.locator('#old-st').selectOption('tr');
+          await page.locator('#old-import-key').click();
+          await page.waitForSelector('#old-import.hidden',{state:'attached',timeout:5000});
+          assert.deepEqual(keyImports.slice(sources).map(b=>b.script_type),['tr'],'a Taproot source is imported with no question');
+          await scanEnded();
+          // Both forms back on Native SegWit, as the checks below found them.
+          for(const role of ['old','new']){
+            await page.locator(`#${role}-replace-btn`).click();
+            await page.locator(`#${role}-st`).selectOption('wpkh');
+            await page.locator(`#${role}-import-cancel`).click();
+          }
+        }
+        // Leave both fields at 0, as the checks below found them.
+        await page.locator('#new-replace-btn').click();
+        await page.locator('#new-method-device').click();
+        await acct('new').fill('0');
+        await page.locator('#new-method-key').click();
+        await page.locator('#new-import-cancel').click();
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-device').click();
+        await acct('old').fill('0');
+        await pickHw(page,'#old-hw-device','trezor');
+        await page.locator('#old-method-key').click();
+        await page.locator('#old-import-cancel').click();
+        pastedKey={account:0,path:"m/84'/1'/0'"}; coins=coinsBefore; walletRecords=walletsBefore;
+        await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+        await page.evaluate(()=>document.getElementById('toasts').replaceChildren());
+      }
+
+      // paste-key-account 03: the line under the scan step names the route the reads take, as
+      // the status route reports it. Own node is checked where the scan's progress is (above and
+      // below); here a server over Tor, a direct server that is not the user's, and no answer.
+      {
+        const coinsBefore=coins, walletsBefore=walletRecords;
+        const scanEnded=()=>page.waitForFunction(()=>!document.querySelector('#old-status-pill .ls-wait') && !document.getElementById('old-replace-btn').disabled,null,{timeout:5000});
+        // One import with the scan held open: what stands under the scan step while it runs.
+        const scanLine=async (how,secondTry)=>{
+          let release; syncHold=new Promise(r=>{ release=r; });
+          await page.locator('#old-replace-btn').click();
+          if(how==='paste'){
+            await page.locator('#old-method-key').click();
+            await page.locator('#old-xpub').fill(publicFixture);
+            await page.locator('#old-import-key').click();
+          } else {
+            await page.locator('#old-method-device').click();
+            await pickHw(page,'#old-hw-device','ledger');
+            await page.locator('#old-import-device').click();
+          }
+          await page.waitForFunction(()=>document.querySelector('#old-msg .hw-steps li[data-state="now"] .hw-step-label')?.textContent==='Scanning addresses for coins',null,{timeout:5000});
+          const note=page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-note');
+          if(secondTry){
+            syncProgress={running:true,checked:10,started_at:1800000000,second_try:true};
+            await page.waitForFunction(()=>document.querySelector('#old-msg .hw-steps li[data-step="scan"] .hw-step-words')?.textContent==='No answer, trying once more…',null,{timeout:5000});
+            syncProgress=null;
+          }
+          const seen={text:await note.textContent(),visible:await note.isVisible(),list:await page.locator('#old-msg .hw-steps').textContent()};
+          syncHold=null; release();
+          await scanEnded();
+          return seen;
+        };
+        chainStatusOverride={electrum_url:'tcp://'+'c'.repeat(56)+'.onion:50001',electrum_local:false,transport:'tor',tor_enabled:true};
+        assert.equal((await scanLine('paste')).text,'Over Tor this can take a few minutes.','a server over Tor, pasted key: the line under the scan step');
+        assert.equal((await scanLine('device')).text,'Over Tor this can take a few minutes. You can unplug the device.','a server over Tor, device import: the line under the scan step');
+        assert.equal((await scanLine('paste',true)).text,'Over Tor this can take a few minutes.','a server over Tor, second try: the line already says how long, so it is not said twice');
+        chainStatusOverride={electrum_url:'tcp://203.0.113.9:50001',electrum_local:false,transport:'clearnet (override)',tor_enabled:false};
+        assert.equal((await scanLine('paste')).text,'Asking the read server directly, without Tor.','a direct server that is not the user\'s own, pasted key');
+        assert.equal((await scanLine('device')).text,'Asking the read server directly, without Tor. You can unplug the device.','a direct server that is not the user\'s own, device import');
+        // The route is not known: nothing is said about it.
+        chainStatusOverride=null; quickStatusFails=true;
+        const unknown=await scanLine('paste');
+        assert.deepEqual([unknown.text,unknown.visible],['',false],'route not known, pasted key: no line under the scan step');
+        assert.doesNotMatch(unknown.list,/Tor|node|server/,'route not known: the step list names no route');
+        assert.equal((await scanLine('device')).text,'You can unplug the device.','route not known, device import: the unplug line stands alone');
+        quickStatusFails=false;
+        // The stored card's summary says where the account came from.
+        assert.match(await page.locator('#old-facts').textContent(),/ · one address type at account 0, as chosen$/,'after a device import the account is the one chosen');
+        await scanLine('paste');
+        assert.match(await page.locator('#old-facts').textContent(),/ · one address type at account 0, from the key$/,'after a paste the account is the key\'s; nothing was chosen');
+        // The fold names the account field by where it is, true with and without it on screen.
+        await page.locator('#old-replace-btn').click();
+        const foldText='Pick the address type your wallet uses — most modern wallets use Native SegWit. Not sure? "Scan all types" checks every standard type so no coins are missed. Hardware wallet import with "Scan all types" imports the whole wallet: every address type and every account the seed has used (account 0, 1, 2 … stopping at the first account with no history; at most 20 per type). With one address type it imports that type at the account number set under "Hardware wallet" — the way to reach an account another wallet created with a gap.';
+        for(const mode of ['key','device']){
+          await page.locator('#old-method-'+mode).click();
+          assert.equal(await page.locator('#old-single-help p').textContent(),foldText,`the address-type fold, ${mode} mode: no field "above"`);
+        }
+        await pickHw(page,'#old-hw-device','trezor');
+        await page.locator('#old-method-key').click();
+        await page.locator('#old-import-cancel').click();
+        coins=coinsBefore; walletRecords=walletsBefore;
+        await page.evaluate(()=>document.getElementById('toasts').replaceChildren());
+      }
+
+      // paste-key-account 04: a failed scan can be run again where it failed, every scan shows
+      // the same progress, and a scan that is running is shown, never doubled.
+      {
+        const coinsBefore=coins, walletsBefore=walletRecords;
+        const scanAgain=page.getByRole('button',{name:'Scan again',exact:true});
+        const idle=()=>page.waitForFunction(()=>!document.querySelector('#old-status-pill .ls-wait') && !document.getElementById('old-replace-btn').disabled,null,{timeout:8000});
+        const posted=async(n,why)=>{ for(let i=0;i<100 && syncPosts<n;i++) await page.waitForTimeout(50); assert.equal(syncPosts,n,why); };
+        const hold=()=>{ let release; syncHold=new Promise(r=>{ release=r; }); return ()=>{ syncHold=null; release(); }; };
+        const count=sel=>page.waitForFunction(([sel,want])=>document.querySelector(sel+' .hw-step-count')?.textContent===want,sel,{timeout:5000});
+        // paste-key-account 06: the step's words, beside its count.
+        const words=(sel,want)=>page.waitForFunction(([sel,want])=>document.querySelector(sel+' .hw-steps li[data-step="scan"] .hw-step-words')?.textContent===want,[sel,want],{timeout:5000});
+        // The page frees "Sync source wallet" first, reads the coin list again and only then writes
+        // how the scan ended, so the line itself is what to wait for, not the button.
+        const scanLine=async(want,why)=>{
+          await page.waitForFunction(want=>document.getElementById('sync-msg').textContent===want,want,{timeout:8000}).catch(()=>{});
+          assert.equal(await page.locator('#sync-msg').textContent(),want,why);
+        };
+        const noPlanText=async why=>assert.doesNotMatch(await page.locator('#wz-step-1').innerText(),/\bin plan\b|plan can|plan step/i,why+': no text on the Source step sends the user to the plan step');
+
+        // No plan yet, so the plan step shows its coins and "Sync source wallet".
+        const planBefore=plan, engineBefore=engine; plan=null; engine={...engine,total:0,unsigned_count:0,plan_status:''};
+        // After a device import: the failed step keeps the reason and offers the scan again.
+        coins=[coin(1,500000)]; syncFailOnce='electrum: the server did not answer';
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-device').click();
+        await pickHw(page,'#old-hw-device','ledger');
+        await page.locator('#old-import-device').click();
+        await page.waitForSelector('#old-msg .hw-steps li[data-step="scan"][data-state="failed"]',{timeout:5000});
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="failed"] .hw-step-words').textContent(),'electrum: the server did not answer — the wallet is saved.','device import: the red step keeps the reason');
+        await idle();
+        assert.equal(await scanAgain.count(),1,'device import: one "Scan again" after a failed scan');
+        await noPlanText('device import, failed scan');
+        let release=hold(), before=syncPosts;
+        await scanAgain.click();
+        await posted(before+1,'device import: "Scan again" sends one scan request');
+        await page.waitForSelector('#old-msg .hw-steps li[data-step="scan"][data-state="now"]',{timeout:5000});
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-note').textContent(),'Asking your own node. You can unplug the device.','device import: the second scan keeps the route and the unplug line');
+        syncProgress={running:true,checked:60,started_at:1800000000,second_try:false};
+        await count(['#old-msg','60 checked']);
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-step="scan"] .hw-step-words').textContent(),'','the import\'s scan step: no words while the first try runs');
+        // paste-key-account 06: the progress route reports a second try. The import's scan
+        // step says so for as long as it runs, and its count does not go down with it.
+        syncProgress={running:true,checked:10,started_at:1800000000,second_try:true};
+        await words('#old-msg','No answer, trying once more…');
+        const noteIs=(sel,want)=>page.waitForFunction(([sel,want])=>document.querySelector(sel+' .hw-steps li[data-step="scan"] .hw-step-note')?.textContent===want,[sel,want],{timeout:5000});
+        await noteIs('#old-msg','Asking your own node. This can take a few minutes. You can unplug the device.');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-step="scan"] .hw-step-words').isVisible(),true,'the import\'s scan step shows the second try');
+        assert.equal(await page.locator('#old-msg .hw-step-count').textContent(),'60 checked','the import\'s scan step: the count does not go down in the second try');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-step="scan"]').getAttribute('data-state'),'now','the second try is the same running step, not a failure');
+        syncProgress={running:true,checked:80,started_at:1800000000,second_try:false};
+        await words('#old-msg','');
+        await count(['#old-msg','80 checked']);
+        syncProgress=null; release();
+        await idle();
+        assert.equal((await page.locator('#old-status-pill').textContent()).trim(),'1 coin · 0.00500000 BTC','device import: after the second scan the card shows the coin');
+        assert.equal(await page.locator('#old-msg').textContent(),'Found 1 coin on 1 address after checking 110 addresses.','device import: the second scan says what it found');
+
+        // A scan that finds nothing: the stored card offers the scan again; nothing points at the plan step.
+        coins=[];
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-key').click();
+        await page.locator('#old-xpub').fill(publicFixture);
+        await page.locator('#old-import-key').click();
+        await page.waitForFunction(()=>document.getElementById('old-msg').textContent.startsWith('Found no coins'),null,{timeout:8000});
+        assert.equal(await page.locator('#old-msg').textContent(),'Found no coins after checking 110 addresses. If you expected funds, try the "Scan all types" option.','a scan that found nothing does not send the user to the plan step');
+        assert.equal(await page.locator('#old-headline').textContent(),'No coins found yet');
+        assert.equal(await scanAgain.count(),1,'a source with no coins offers one "Scan again"');
+        assert.equal(await page.locator('#old-stored .wz-card-foot').getByRole('button',{name:'Scan again',exact:true}).count(),1,'it is on the stored source card');
+        await noPlanText('no coins found');
+        // Pressing it shows the scan as a step with its progress and route line.
+        coins=[coin(1,500000),coin(2,300000)];
+        release=hold(); before=syncPosts;
+        await scanAgain.click();
+        await posted(before+1,'the card\'s "Scan again" sends one scan request');
+        await page.waitForSelector('#old-msg .hw-steps li[data-step="scan"][data-state="now"]',{timeout:5000});
+        assert.deepEqual(await stepRows(),[['now','Scanning addresses for coins']],'the card\'s scan is the one step');
+        syncProgress={running:true,checked:60,started_at:1800000000};
+        await count(['#old-msg','60 checked']);
+        assert.match(await page.locator('#old-msg .hw-step-time').textContent(),/^\d+:\d\d$/,'the card\'s scan shows its time');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-note').textContent(),'Asking your own node.','the card\'s scan names the read route');
+        assert.equal((await page.locator('#old-status-pill').textContent()).trim(),'scanning for coins');
+        assert.equal(await scanAgain.count(),0,'no "Scan again" while the scan runs');
+        // The plan step's button, pressed while this scan runs, shows this scan and sends no second request.
+        await page.locator('#nav button.nv[data-s="wizard"][data-step="2"]').click();
+        await page.waitForSelector('#wz-step-2:not(.hidden) #coins-sync',{state:'visible',timeout:5000});
+        await page.locator('#coins-sync').click();
+        await count(['#sync-msg','60 checked']);
+        syncProgress={running:true,checked:90,started_at:1800000000};
+        await count(['#sync-msg','90 checked']);
+        assert.equal(syncPosts,before+1,'a scan running on this page: the plan step\'s button sends no second scan request');
+        assert.equal(await page.locator('#coins-sync').getAttribute('aria-busy'),'true','the plan step\'s button waits for the running scan');
+        syncProgress=null; release();
+        await page.locator('#coins-sync:not([disabled])').waitFor({timeout:8000});
+        await scanLine('Scan complete — found 2 coins totaling 0.008 BTC.','the plan step says what the shared scan found');
+        assert.equal(syncPosts,before+1,'one scan request for the two screens');
+
+        // The plan step's own scan: the same step, count, time and route line; then the result.
+        await page.evaluate(()=>document.getElementById('toasts').replaceChildren());
+        release=hold(); before=syncPosts;
+        await page.locator('#coins-sync').click();
+        await posted(before+1,'"Sync source wallet" sends one scan request');
+        await page.waitForSelector('#sync-msg .hw-steps li[data-step="scan"][data-state="now"]',{timeout:5000});
+        assert.deepEqual(await page.locator('#sync-msg .hw-steps li').evaluateAll(ls=>ls.map(l=>[l.dataset.state,l.querySelector('.hw-step-label').textContent])),[['now','Scanning addresses for coins']],'the plan step shows the scan step');
+        syncProgress={running:true,checked:75,started_at:1800000000};
+        await count(['#sync-msg','75 checked']);
+        // paste-key-account 06: the plan step shows the second try the same way.
+        syncProgress={running:true,checked:10,started_at:1800000000,second_try:true};
+        await words('#sync-msg','No answer, trying once more…');
+        await noteIs('#sync-msg','Asking your own node. This can take a few minutes.');
+        assert.equal(await page.locator('#sync-msg .hw-steps li[data-step="scan"] .hw-step-words').isVisible(),true,'the plan step shows the second try');
+        assert.equal(await page.locator('#sync-msg .hw-step-count').textContent(),'75 checked','the plan step: the count does not go down in the second try');
+        assert.equal(await page.locator('#coins-sync').getAttribute('aria-busy'),'true','the plan step\'s button still waits during the second try');
+        syncProgress={running:true,checked:75,started_at:1800000000,second_try:false};
+        await words('#sync-msg','');
+        await noteIs('#sync-msg','Asking your own node.');
+        assert.match(await page.locator('#sync-msg .hw-step-time').textContent(),/^\d+:\d\d$/,'the plan step shows the running time');
+        assert.equal(await page.locator('#sync-msg .hw-step-note').textContent(),'Asking your own node.','the plan step names the read route');
+        assert.equal(await page.locator('#sync-msg').isVisible(),true);
+        assert.equal(await page.getByRole('button',{name:'Sync source wallet',exact:true}).count(),1,'the plan step keeps its one button');
+        syncProgress=null; release();
+        await page.locator('#coins-sync:not([disabled])').waitFor({timeout:8000});
+        await scanLine('Scan complete — found 2 coins totaling 0.008 BTC.','the plan step says what the scan found');
+
+        // A failed plan-step scan: the reason stays on screen, the button is usable again.
+        syncFailOnce='electrum: the server did not answer';
+        await page.locator('#coins-sync').click();
+        await page.waitForSelector('#sync-msg .hw-steps li[data-step="scan"][data-state="failed"]',{timeout:5000});
+        await page.evaluate(()=>document.getElementById('toasts').replaceChildren());
+        assert.equal(await page.locator('#sync-msg .hw-step-words').textContent(),'electrum: the server did not answer','the plan step keeps the whole reason on screen');
+        assert.equal(await page.locator('#sync-msg .hw-step-words').isVisible(),true,'the reason is on screen without a toast');
+        assert.equal(await page.locator('#sync-msg').getAttribute('role'),'alert','the failure is announced');
+        assert.equal(await page.locator('#coins-sync').isDisabled(),false,'the button is usable after a failed scan');
+        assert.equal(await page.locator('#coins-sync').getAttribute('aria-busy'),null,'the button no longer waits');
+        assert.equal(await page.locator('#sync-msg button').count(),0,'the plan step has one scan button, not a second one in the line');
+
+        // A scan the progress route reports as running (another tab's): the button shows it,
+        // waits for it and sends no request of its own.
+        syncProgress={running:true,checked:20,started_at:1800000000}; before=syncPosts;
+        await page.locator('#coins-sync').click();
+        await count(['#sync-msg','20 checked']);
+        assert.equal(await page.locator('#coins-sync').getAttribute('aria-busy'),'true');
+        syncProgress={running:true,checked:45,started_at:1800000000};
+        await count(['#sync-msg','45 checked']);
+        coins=[coin(1,500000)]; syncProgress=null;
+        await page.locator('#coins-sync:not([disabled])').waitFor({timeout:8000});
+        assert.equal(syncPosts,before,'a scan already running: the plan step sends no scan request');
+        await scanLine('The scan has ended. 1 coin is recorded.','a watched scan has no answer: the line says it ended and what the coin list holds, not that it succeeded');
+
+        // The same from the stored card's button, with a watched scan that leaves no coins.
+        await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+        await page.waitForSelector('#wz-step-1:not(.hidden) #old-stored',{state:'visible',timeout:5000});
+        coins=[]; release=hold();
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-key').click();
+        await page.locator('#old-import-key').click();
+        await page.waitForSelector('#old-status-pill .ls-wait',{timeout:5000});
+        release();
+        await page.waitForFunction(()=>document.getElementById('old-msg').textContent.startsWith('Found no coins'),null,{timeout:8000});
+        syncProgress={running:true,checked:30,started_at:1800000000}; before=syncPosts;
+        await scanAgain.click();
+        await count(['#old-msg','30 checked']);
+        assert.equal((await page.locator('#old-status-pill').textContent()).trim(),'scanning for coins');
+        syncProgress=null;
+        await page.waitForFunction(()=>document.getElementById('old-msg').textContent==='The scan has ended. No coins are recorded.',null,{timeout:8000});
+        assert.equal(syncPosts,before,'a scan already running: the card\'s "Scan again" sends no scan request');
+        assert.equal(await scanAgain.count(),1,'the card offers the scan again once the watched scan ended without coins');
+        syncProgress={running:true,checked:30,started_at:1800000000};
+        await scanAgain.click();
+        await count(['#old-msg','30 checked']);
+        coins=[coin(1,500000)]; syncProgress=null;
+        await idle();
+        assert.equal(await page.locator('#old-msg').textContent(),'The scan has ended. 1 coin is recorded.','a watched scan that left a coin');
+        assert.equal(syncPosts,before,'still no scan request from this page');
+        assert.equal(await scanAgain.count(),0);
+
+        // Back to where the checks below start: the Trezor in the picker, a pasted key stored.
+        coins=coinsBefore; walletRecords=walletsBefore; syncProgress=null; syncChecked=110; plan=planBefore; engine=engineBefore;
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-device').click();
+        await pickHw(page,'#old-hw-device','trezor');
+        await page.locator('#old-method-key').click();
+        await page.locator('#old-import-key').click();
+        await page.waitForFunction(()=>/^Found /.test(document.getElementById('old-msg').textContent),null,{timeout:8000});
+        await idle();
+        coins=coinsBefore; walletRecords=walletsBefore;
         await page.evaluate(()=>document.getElementById('toasts').replaceChildren());
       }
 
@@ -3553,7 +4104,8 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         assert.deepEqual(await stepRows(),[['done','Connected'],['done','Unlocked on the device'],['done','Passphrase entered on the device'],['done','Account key read'],['done','Saved as the source wallet'],['now','Scanning addresses for coins']],
           'five ticked steps and the scan as the current one');
         assert.deepEqual(await page.locator('#old-msg .hw-steps li[data-state="done"] .hw-step-tail').allTextContents(),['Trezor (Safe 3)','','','1ed9e401',''],'the model and the fingerprint beside their steps');
-        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-note').textContent(),'Over Tor this can take a few minutes. You can unplug the device.','one line under the scan step');
+        assert.equal(await page.locator('#old-msg .hw-steps li[data-state="now"] .hw-step-note').textContent(),'Asking your own node. You can unplug the device.','reads on the user\'s own node, device import: the line under the scan step');
+        assert.doesNotMatch(await page.locator('#old-msg .hw-steps').textContent(),/Tor/,'own node, device import: no "Tor" in the step list');
         await page.waitForFunction(()=>document.querySelector('#old-msg .hw-step-count')?.textContent==='40 checked',null,{timeout:5000});
         syncProgress={running:true,checked:140,started_at:1800000000};
         await page.waitForFunction(()=>document.querySelector('#old-msg .hw-step-count')?.textContent==='140 checked',null,{timeout:5000});
@@ -3614,7 +4166,8 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
       await page.waitForFunction(()=>/signed on Ledger/.test(document.getElementById('batch-results')?.textContent||''));
       assert.equal(singleSignSubmits[0],'cHNidP8BAA-signed-ledger','Ledger signed PSBT submitted');
       hwCalls=await page.evaluate(()=>window.__hwMock.calls);
-      assert.deepEqual(hwCalls.find(c=>c.fn==='sign_psbt'),{fn:'sign_psbt',dev:'ledger',psbt:'cHNidP8BAA-test-fixture',policyName:null,walletDesc:null,walletHmac:null});
+      assert.deepEqual(hwCalls.find(c=>c.fn==='sign_psbt'),{fn:'sign_psbt',dev:'ledger',psbt:'cHNidP8BAA-test-fixture',policyName:'',walletDesc:"wpkh([a1b2c3d4/84'/1'/0']"+publicFixture+"/<0;1>/*)",walletHmac:null},'a Ledger is given the source wallet as a policy with no name and no HMAC');
+      assert.equal(hwCalls.filter(c=>c.fn==='register_wallet').length,0,'a single-key source is not registered on the Ledger');
 
       // 2. Coldcard (USB): Destination xpub import -> Verify address -> Sign PSBT
       await page.evaluate(({addr})=>{ window.__hwMock.calls=[]; window.__hwMock.nextVerifyAddr=addr; }, {addr: firstAddress});
@@ -3645,6 +4198,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
       await pickHw(page,'#sign-hw-device','ledger');
       await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
       await page.evaluate(()=>{ window.__hwMock.calls=[]; });
+      await openVerify(page);
       await page.getByRole('button',{name:'Show the address on my Coldcard',exact:true}).click();
       await page.waitForFunction(()=>/device matches/i.test(document.getElementById('new-verify-device-msg')?.textContent||''));
       assert.match(await page.locator('#new-verify-device-msg').textContent(),/Coldcard confirmed/,'the Coldcard answered');
@@ -3852,14 +4406,15 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         assert.equal(await page.evaluate(() => window.__hwMock.calls.some(c => c.fn === 'free')), false, 'the BitBox02 client is not freed while its unlock is still running');
         assert.equal(deviceImports.length, importsBefore, 'cancelled BitBox02 pairing does not import');
         // Late settlement + late disconnect on abandoned client frees client and causes no stray toast/error
-        const toastsBefore = await page.locator('#toasts > *').count();
+        // Toasts already up go by themselves, so they are cleared first and none may be there after.
+        await page.evaluate(() => document.getElementById('toasts').replaceChildren());
         await page.evaluate(async () => {
           window.__hwMock.fireBitboxClose();
           window.__hwMock.rejectBitbox(new Error('aborted'));
           await new Promise(r => setTimeout(r, 20));
         });
         assert.equal(await page.evaluate(() => window.__hwMock.calls.some(c => c.fn === 'free' && c.dev === 'bitbox')), true, 'abandoned BitBox02 client freed on settlement');
-        assert.equal(await page.locator('#toasts > *').count(), toastsBefore, 'late disconnect on abandoned BitBox02 client produces no stray toast');
+        assert.equal(await page.locator('#toasts > *').count(), 0, 'late disconnect on abandoned BitBox02 client produces no stray toast');
 
         // 2b. The user rejects the pairing on the BitBox02. bhwi reports that as AuthenticationRefused
         // (read from its source at the pinned commit; the fake in hw-wasm-check.mjs cannot get there).
@@ -3997,7 +4552,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         ];
         msPsbt = msUnsigned;
         awaitingItems = [
-          {id: 1, psbt: 'cHNidP8BAA-test-fixture', signing: 'device', signatures: null},
+          {id: 1, psbt: 'cHNidP8BAA-test-fixture', signing: 'device', signatures: null, source: {script_type: 'wpkh', descriptor: "wpkh([a1b2c3d4/84'/1'/0']" + publicFixture + "/<0;1>/*)"}},
           {id: 2, psbt: msUnsigned, signing: 'coordinator', signatures: {have: 0, need: 2}},
         ];
         const singleBefore = singleSignSubmits.length;
@@ -4029,7 +4584,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         assert.deepEqual(regCalls1[0], {fn: 'register_wallet', dev: 'ledger', name: 'Vault 2of3', policy: msDescriptor});
         const signCalls1 = ledgerCalls1.filter(c => c.fn === 'sign_psbt');
         assert.equal(signCalls1.length, 2, 'Ledger signs both single-sig tx 1 and multisig tx 2');
-        assert.deepEqual(signCalls1[0], {fn: 'sign_psbt', dev: 'ledger', psbt: 'cHNidP8BAA-test-fixture', policyName: null, walletDesc: null, walletHmac: null}, 'single-sig tx never sends policy context');
+        assert.deepEqual(signCalls1[0], {fn: 'sign_psbt', dev: 'ledger', psbt: 'cHNidP8BAA-test-fixture', policyName: '', walletDesc: "wpkh([a1b2c3d4/84'/1'/0']" + publicFixture + "/<0;1>/*)", walletHmac: null}, 'single-sig tx 1 passes its own wallet, unnamed and unregistered, never the multisig policy');
         assert.deepEqual(signCalls1[1], {fn: 'sign_psbt', dev: 'ledger', psbt: msUnsigned, policyName: 'Vault 2of3', walletDesc: msDescriptor, walletHmac: ledgerHmacA}, 'multisig tx passes (psbt, policyName, descriptor, hmac) in exact order');
         assert.equal(singleSignSubmits.length, singleBefore + 1, 'single-sig tx 1 submitted');
         assert.equal(msSubmitted[0], 'cHNidP8BAA-signed-ledger-ms', 'Ledger multisig PSBT submitted to tx 2');
@@ -4183,12 +4738,13 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
           await loadWallets();
         }, msDestAddrs[0]);
         await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
-        await page.waitForSelector('#new-ms-verify [data-ms-verify-btn="0"]', {timeout: 5000});
+        await openVerify(page);
+        await page.waitForSelector('#new-verify-addrs [data-ms-verify-btn="0"]', {timeout: 5000});
         assert.equal(await page.locator('#verify-hw-device').isVisible(), true, 'device picker visible for multisig destination verification');
 
         // 1. Ledger: Verify via #new-verify-device-btn (index 0) -> register_wallet ONCE + display_address_by_descriptor(name, 0, false, true, hmac, desc)
         await openVerifyPicker(page); await pickHw(page,'#verify-hw-device','ledger');
-        assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), 'Show the address on my Ledger');
+        assert.equal(await page.locator('#new-verify-addrs [data-ms-verify-btn="0"]').textContent(), 'Show the address on my Ledger');
         await page.locator('#new-verify-device-btn').click();
         await page.waitForFunction(() => /device matches/i.test(document.getElementById('new-verify-device-msg')?.textContent || ''), null, {timeout: 5000});
         let calls = await page.evaluate(() => window.__hwMock.calls);
@@ -4202,7 +4758,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
 
         // 2. Ledger: Verify index 1 via per-address button -> cache HIT (register_wallet NOT called again!)
         await page.evaluate((addr1) => { window.__hwMock.calls = []; window.__hwMock.nextMsVerifyAddr = addr1; }, msDestAddrs[1]);
-        await page.locator('#new-ms-verify [data-ms-verify-btn="1"]').click();
+        await page.locator('#new-verify-addrs [data-ms-verify-btn="1"]').click();
         await page.waitForFunction(() => /device matches/i.test(document.querySelector('.ms-verify-1')?.textContent || ''), null, {timeout: 5000});
         calls = await page.evaluate(() => window.__hwMock.calls);
         assert.equal(calls.filter(c => c.fn === 'register_wallet').length, 0, 'second multisig address on same Ledger reuses cached HMAC');
@@ -4214,10 +4770,10 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
 
         // 3. Ledger: Mismatch on index 2 warns clearly, and empty shown address reports verification failed
         await page.evaluate(() => { window.__hwMock.calls = []; window.__hwMock.nextMsVerifyAddr = 'tb1qwrongmsdestaddress00000000000000000000000000000000000'; });
-        await page.locator('#new-ms-verify [data-ms-verify-btn="2"]').click();
+        await page.locator('#new-verify-addrs [data-ms-verify-btn="2"]').click();
         await page.waitForFunction(() => /address mismatch/i.test(document.querySelector('.ms-verify-2')?.textContent || ''), null, {timeout: 5000});
         await page.evaluate(() => { window.__hwMock.calls = []; window.__hwMock.nextMsVerifyAddr = ''; });
-        await page.locator('#new-ms-verify [data-ms-verify-btn="2"]').click();
+        await page.locator('#new-verify-addrs [data-ms-verify-btn="2"]').click();
         await page.waitForFunction(() => /verification failed/i.test(document.querySelector('.ms-verify-2')?.textContent || ''), null, {timeout: 5000});
         assert.doesNotMatch(await page.locator('.ms-verify-2').textContent(), /device matches/i, 'empty multisig shown address never reports match');
 
@@ -4227,7 +4783,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
           window.__hwMock.fpOverride = {ledger: 'bbbbbbbb', bitbox: 'bbbbbbbb'};
           window.__hwMock.nextMsVerifyAddr = addr0;
         }, msDestAddrs[0]);
-        await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').click();
+        await page.locator('#new-verify-addrs [data-ms-verify-btn="0"]').click();
         await page.waitForFunction(() => /device matches/i.test(document.querySelector('.ms-verify-0')?.textContent || ''), null, {timeout: 5000});
         calls = await page.evaluate(() => window.__hwMock.calls);
         assert.equal(calls.filter(c => c.fn === 'register_wallet').length, 1, 'different Ledger cosigner fingerprint registers its own policy HMAC');
@@ -4244,8 +4800,8 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         // 6. BitBox02: register_wallet returns {status:'complete'} without HMAC; display_address_by_descriptor receives (name, idx, false, true, null, desc)
         await page.evaluate((addr0) => { window.__hwMock.calls = []; window.__hwMock.nextMsVerifyAddr = addr0; }, msDestAddrs[0]);
         await openVerifyPicker(page); await pickHw(page,'#verify-hw-device','bitbox');
-        assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), 'Show the address on my BitBox02');
-        await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').click();
+        assert.equal(await page.locator('#new-verify-addrs [data-ms-verify-btn="0"]').textContent(), 'Show the address on my BitBox02');
+        await page.locator('#new-verify-addrs [data-ms-verify-btn="0"]').click();
         await page.waitForFunction(() => /BitBox02/.test(document.querySelector('.ms-verify-0')?.textContent || '') && /device matches/i.test(document.querySelector('.ms-verify-0')?.textContent || ''), null, {timeout: 5000});
         calls = await page.evaluate(() => window.__hwMock.calls);
         assert.equal(calls.filter(c => c.fn === 'register_wallet').length, 1, 'BitBox02 registers destination policy once');
@@ -4255,7 +4811,7 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
           walletHmacHex: null, walletDescriptor: msDestDescriptor,
         });
         await page.evaluate((addr1) => { window.__hwMock.calls = []; window.__hwMock.nextMsVerifyAddr = addr1; }, msDestAddrs[1]);
-        await page.locator('#new-ms-verify [data-ms-verify-btn="1"]').click();
+        await page.locator('#new-verify-addrs [data-ms-verify-btn="1"]').click();
         await page.waitForFunction(() => /BitBox02/.test(document.querySelector('.ms-verify-1')?.textContent || '') && /device matches/i.test(document.querySelector('.ms-verify-1')?.textContent || ''), null, {timeout: 5000});
         calls = await page.evaluate(() => window.__hwMock.calls);
         assert.equal(calls.filter(c => c.fn === 'register_wallet').length, 0, 'BitBox02 reuses cached destination registration');
@@ -4269,12 +4825,12 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
           window.__hwMock.registerHook = async () => ({status: 'pending_user_confirmation'});
         }, msDestAddrs[0]);
         await openVerifyPicker(page); await pickHw(page,'#verify-hw-device','ledger');
-        await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').click();
+        await page.locator('#new-verify-addrs [data-ms-verify-btn="0"]').click();
         await page.waitForFunction(() => /confirmation/i.test(document.querySelector('.ms-verify-0')?.textContent || ''), null, {timeout: 5000});
         calls = await page.evaluate(() => window.__hwMock.calls);
         assert.equal(calls.filter(c => c.fn === 'display_address_by_descriptor').length, 0, 'pending_user_confirmation must not proceed to display_address_by_descriptor');
         await page.evaluate(() => { window.__hwMock.calls = []; window.__hwMock.registerHook = null; });
-        await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').click();
+        await page.locator('#new-verify-addrs [data-ms-verify-btn="0"]').click();
         await page.waitForFunction(() => /device matches/i.test(document.querySelector('.ms-verify-0')?.textContent || ''), null, {timeout: 5000});
         calls = await page.evaluate(() => window.__hwMock.calls);
         assert.equal(calls.filter(c => c.fn === 'register_wallet').length, 1, 'incomplete pending_user_confirmation was not cached');
@@ -4282,10 +4838,14 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         // 8. Trezor preserves server-USB POST /wallets/new/verify-address and never calls browser register_wallet
         await page.evaluate(() => { window.__hwMock.calls = []; });
         await openVerifyPicker(page); await pickHw(page,'#verify-hw-device','trezor');
-        assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), 'Show the address on my Trezor');
-        await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').click();
+        assert.equal(await page.locator('#new-verify-addrs [data-ms-verify-btn="0"]').textContent(), 'Show the address on my Trezor');
+        await page.locator('#new-verify-addrs [data-ms-verify-btn="0"]').click();
         await page.waitForFunction(() => /cosigner aaaaaaaa/.test(document.querySelector('.ms-verify-0')?.textContent || ''), null, {timeout: 5000});
         assert.deepEqual(trezorMsVerifyCalls, [{index: 0}], 'Trezor multisig verify still uses server-USB /wallets/new/verify-address');
+        assert.equal(await page.locator('#new-verify-status').textContent(), 'not checked on a device', 'address 2 gave a wrong answer on the Ledger: a match on address 0 does not hide it');
+        await page.locator('#new-verify-addrs [data-ms-verify-btn="2"]').click();
+        await page.locator('#new-verify-status').getByText('checked on Trezor', {exact: true}).waitFor({timeout: 5000});
+        assert.deepEqual(trezorMsVerifyCalls, [{index: 0}, {index: 2}], 'each press asks for its own address');
         calls = await page.evaluate(() => window.__hwMock.calls);
         assert.equal(calls.filter(c => c.fn === 'register_wallet' || c.fn === 'display_address_by_descriptor').length, 0, 'Trezor never calls browser policy registration');
 
@@ -4293,13 +4853,13 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
         for (const dev of ['coldcard', 'jade']) {
           await page.evaluate(() => { window.__hwMock.calls = []; });
           await openVerifyPicker(page); await pickHw(page,'#verify-hw-device',dev);
-          assert.equal(await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').textContent(), {coldcard: 'Show the address on my Coldcard', jade: 'Show the address on my Jade'}[dev]);
-          await page.locator('#new-ms-verify [data-ms-verify-btn="0"]').click();
+          assert.equal(await page.locator('#new-verify-addrs [data-ms-verify-btn="0"]').textContent(), {coldcard: 'Show the address on my Coldcard', jade: 'Show the address on my Jade'}[dev]);
+          await page.locator('#new-verify-addrs [data-ms-verify-btn="0"]').click();
           await page.waitForFunction(() => /not checked/i.test(document.querySelector('.ms-verify-0')?.textContent || ''), null, {timeout: 5000});
           calls = await page.evaluate(() => window.__hwMock.calls);
           assert.equal(calls.filter(c => c.fn === 'register_wallet' || c.fn === 'display_address_by_descriptor').length, 0, `${dev} does not call browser policy registration`);
         }
-        assert.equal(trezorMsVerifyCalls.length, 1, 'Coldcard/Jade never hit Trezor server-USB verify route');
+        assert.equal(trezorMsVerifyCalls.length, 2, 'Coldcard/Jade never hit Trezor server-USB verify route');
 
         // 10. Single-sig (wpkh) verify on Ledger & BitBox02 uses display_address_by_path directly (zero register_wallet)
         destAddressesOverride = null;
@@ -4371,12 +4931,57 @@ const hwBoxNames = (page, place) => page.locator(place).getByRole('radio', {incl
       mockHwJs=null;
     }
 
+    // Docker version, ticket 07: the vault list and Help name the way to a new link of the place
+    // longship runs in, and what a restart does there. Only the Docker version has its texts.
+    for(const [place,override,continues] of [['plain',null,false],['startos',{startos:true},true],['docker',{docker:true},false],['docker',{docker:true},true]]){
+      const docker=place==='docker', command=/docker compose exec longship longship link/, auth=/Show Auth Token/;
+      chainStatusOverride=override; automaticContinue=continues; unlocked=false; vaultLocked423=false; openVaultSucceeds=true;
+      await page.goto('about:blank');
+      await page.goto(origin+'/#token='+token);
+      await page.waitForSelector('.vault-item');
+      await page.locator('.gate-adv > summary').click();
+      const gate=await page.locator('.gate-adv').innerText();
+      await page.locator('.vault-item').first().click();
+      await page.locator('#open-pass').fill('synthetic-password');
+      await page.locator('#open-vault-btn').click();
+      await page.waitForSelector('#welcome.hidden',{state:'attached',timeout:5000});
+      await page.getByRole('button',{name:'help and privacy',exact:true}).click();
+      await page.waitForSelector('#s-help:not(.hidden)');
+      const help=await page.locator('#help-server').innerText();
+      for(const [where,said] of [['the vault list',gate],['Help',help]]){
+        assert.equal(command.test(said),docker,`${place}: ${where} names the Docker command only there`);
+        assert.equal(auth.test(said),!docker,`${place}: ${where} names Show Auth Token everywhere else`);
+        assert.equal(/on and awake/.test(said),docker,`${place}: ${where} and the computer's sleep`);
+        assert.equal(/Automatic continue is off/.test(said),docker&&!continues,`${place}: ${where} with Automatic continue off`);
+        assert.equal(/Automatic continue is on/.test(said),docker&&continues,`${place}: ${where} with Automatic continue on`);
+      }
+    }
+    chainStatusOverride=null; automaticContinue=false;
+
+    // The Dollar values badge says how the shown price came: the user's own Mempool is asked directly.
+    priceAsMainnet=true; priceMode='off';
+    await page.locator('#nav').getByRole('button',{name:'settings',exact:true}).click();
+    const price=page.locator('#settings-price'), badge=page.locator('#price-badge');
+    const savePrice=async (source,typed,says)=>{
+      await price.locator('input[value="fetch"]').check();
+      await price.locator('#price-source').selectOption(source);
+      if(typed) await price.locator('#price-custom').fill(typed);
+      await price.getByRole('button',{name:'Save',exact:true}).click();
+      await badge.filter({hasText:new RegExp(`^${says}$`)}).waitFor({timeout:5000}).catch(async()=>assert.fail(`the badge for ${typed||source} says "${await badge.textContent()}", not "${says}"`));
+    };
+    await savePrice('coinbase',null,'over Tor');
+    await savePrice('custom','http://192.168.1.50:3006/','direct');
+    priceFetchFails=true;
+    await savePrice('kraken',null,'no price');
+    priceFetchFails=false; priceAsMainnet=false; priceMode='off';
+
     const duplicates=await page.evaluate(()=>{
       const ids=[...document.querySelectorAll('[id]')].map(el=>el.id);
       return ids.filter((id,i)=>ids.indexOf(id)!==i);
     });
     assert.deepEqual(duplicates,[]);
     assert.deepEqual(errors,[]);
+    assert.deepEqual(refusedForVault,[],'every vault request of the journey names the vault session that is open');
     for(const request of requests.filter(r=>r.path.startsWith('/api/')))
       assert.equal(request.headers['x-longship-token'],token,'API calls keep token header authentication');
     assert.deepEqual(requests.filter(r=>r.method!=='GET' && !r.deliberate && !['/api/plan/preview','/api/chain/node','/api/chain/detect','/api/tools/xpub-scan','/api/vault/open','/api/vault/create','/api/vault/lock','/api/settings/explorer','/api/settings/price','/api/settings/onboarding','/api/settings/landfall','/api/events/client','/api/plan/review','/api/chain/pool-discover'].includes(r.path)),[],

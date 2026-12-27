@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.75"
@@ -46,6 +46,12 @@ rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"]
 argon2 = { version = "0.5", features = ["zeroize"] }
 rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
+
+# The backup file (D181): a plain zip of files that are already encrypted, so no compression
+# method and no other default feature is built in.
+zip = { version = "2.4.2", default-features = false }
+# Unpacking a backup that another program packed again (D187), in Rust only (miniz_oxide).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # Errors / logging / serde
 thiserror = "1"

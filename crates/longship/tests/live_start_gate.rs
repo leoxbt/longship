@@ -110,12 +110,21 @@ struct Api {
 }
 
 impl Api {
+    /// The vault session open in the server now: every vault route wants it named
+    /// (vault-and-scan-follow-ups 06). Read for each request, so a restart is followed.
+    async fn vault(&self) -> String {
+        let status: serde_json::Value = self.client.get(format!("{}/api/vault/status", self.base)).header("x-longship-token", &self.tok)
+            .send().await.unwrap().json().await.unwrap();
+        status["generation"].as_u64().unwrap().to_string()
+    }
     async fn get(&self, path: &str) -> serde_json::Value {
         self.client.get(format!("{}/api/{path}", self.base)).header("x-longship-token", &self.tok)
+            .header("x-longship-vault", self.vault().await)
             .send().await.unwrap().json().await.unwrap()
     }
     async fn post(&self, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
         let r = self.client.post(format!("{}/api/{path}", self.base)).header("x-longship-token", &self.tok)
+            .header("x-longship-vault", self.vault().await)
             .json(&body).send().await.unwrap();
         let status = r.status().as_u16();
         (status, r.json().await.unwrap_or(serde_json::json!(null)))
@@ -157,7 +166,7 @@ async fn live_regtest_start_gate_preview_and_completion() {
 
     // The served SPA carries the new copy (served, not just compiled).
     let html = a.html().await;
-    for needle in ["Start migration", "Not started", "What the dial trades", "Scan from Trezor",
+    for needle in ["Start migration", "Not started", "What pace trades", "Scan from a hardware wallet",
                    "data-countdown", "/plan/preview", "/plan/start", "/chain/fee",
                    "Export log", "/events/export", "/events/sends"] {
         assert!(html.contains(needle), "served SPA lacks {needle:?}");

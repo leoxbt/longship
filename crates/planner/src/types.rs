@@ -11,12 +11,79 @@ use serde::{Deserialize, Serialize};
 pub struct InputUtxo {
     /// `"<txid>:<vout>"`.
     pub outpoint: String,
+    /// The source address the coin sits on. Coins with the same address form one address
+    /// group and leave in one send (ADR 0001). `None`: not known, so the coin is planned
+    /// alone and never combined with another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// Value in satoshis.
     pub amount_sats: u64,
     /// Script type of the output (affects tx weight → fee).
     pub script_type: ScriptType,
     /// Confirmations as of planning time.
     pub confirmations: u32,
+    /// Whether the public key of its address can be read on the chain.
+    #[serde(default)]
+    pub key_exposure: KeyExposure,
+}
+
+/// Key exposure (GLOSSARY.md): whether a public key can already be read on the chain, as far as
+/// the read server shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyExposure {
+    /// The address was spent from before, or is Taproot.
+    Visible,
+    /// No spend from the address was found.
+    Hidden,
+    /// The check did not finish.
+    #[default]
+    NotKnown,
+}
+
+impl KeyExposure {
+    /// The form the vault and the API hold: `visible`, `hidden` or `not_known`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyExposure::Visible => "visible",
+            KeyExposure::Hidden => "hidden",
+            KeyExposure::NotKnown => "not_known",
+        }
+    }
+
+    /// The exposure [`Self::as_str`] wrote; `None` for anything else.
+    pub fn from_record(text: &str) -> Option<Self> {
+        [KeyExposure::Visible, KeyExposure::Hidden, KeyExposure::NotKnown].into_iter().find(|e| e.as_str() == text)
+    }
+
+    /// A send with this exposure belongs in the first part of [`SendOrder::KeyVisibleFirst`]:
+    /// doubt counts as visible.
+    pub fn goes_first(self) -> bool {
+        self != KeyExposure::Hidden
+    }
+}
+
+/// The order a plan's sends leave in (key-exposure decisions 13 and 14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SendOrder {
+    /// One full shuffle.
+    #[default]
+    Shuffled,
+    /// The sends that hold a Key visible or Not known coin first, shuffled among themselves,
+    /// then the rest, shuffled. The order is then a hint that the first ones belong together.
+    KeyVisibleFirst,
+}
+
+impl SendOrder {
+    /// The order the switch "Send key-visible coins first" asks for.
+    pub fn from_switch(key_visible_first: bool) -> Self {
+        if key_visible_first { SendOrder::KeyVisibleFirst } else { SendOrder::Shuffled }
+    }
+
+    /// How the switch stands.
+    pub fn is_key_visible_first(self) -> bool {
+        self == SendOrder::KeyVisibleFirst
+    }
 }
 
 /// Script types relevant to fee/weight estimation (mirrors wallet::ScriptType, re-declared to
@@ -74,17 +141,17 @@ impl Dial {
     }
 }
 
-/// How each coin's value is laid out across destination outputs (decision #13).
+/// How each transaction's value is laid out across destination outputs (decision #13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum OutputShape {
-    /// Privacy rule 2 — split into 1–4 non-round, non-repeated outputs, more at higher
-    /// dials and for larger coins. The default.
+    /// Privacy rule 2 — split into 1–4 non-round, non-repeated outputs. The default.
     #[default]
     Split,
-    /// One output per coin: the coin moves whole (minus its fee) to ONE fresh address.
-    /// Amount decorrelation is given up by choice; every other rule (one coin per tx,
-    /// fresh address, timing cover, fee band, per-coin fee share) still holds.
+    /// One output per transaction: a coin, or the coins of one address together, moves whole
+    /// (minus the fee) to ONE fresh address. Amount decorrelation is given up by choice;
+    /// every other rule (coins on different addresses apart, fresh address, timing cover, fee
+    /// band, fee share) still holds.
     Whole,
 }
 
@@ -160,7 +227,8 @@ impl FeeContext {
     /// planned to pay 85% of itself in fees. A coin that keeps less than 80% of itself is
     /// not worth moving in a privacy migration: the planner first shrinks the split (fewer
     /// outputs cost less) and only then gives the coin up — `Planner::plan_skipping_uneconomical`
-    /// reports it instead of failing the plan. The rule is a bound on what any ONE
+    /// reports it instead of failing the plan. The coins of one address are judged by their
+    /// total, once each has been found worth the input it adds (key-exposure decision 8). The rule is a bound on what any ONE
     /// transaction may burn; the plan-level guard below is the fatal one.
     pub const MAX_COIN_FEE_PERCENT: u64 = 20;
 
@@ -187,15 +255,14 @@ pub struct PlannedOutput {
 pub struct PlannedTx {
     /// Ordering within the plan (0-based).
     pub seq: usize,
-    /// Old-wallet outpoints this tx spends. **Always exactly one** (no common-input
-    /// co-spend): the two-input "organic-looking exception" the spec allowed was never
-    /// implemented and is a deliberate non-fix (remediation plan §3, privacy H-5) — the
-    /// migration adds zero new old-side co-spend edges, the strongest property both audits
-    /// verified, and D66 warns users against re-creating such edges afterwards. Any future
-    /// pairing must never cross wallet rows (R10).
+    /// Old-wallet outpoints this tx spends: one coin, or every coin the plan moves from one
+    /// source address, largest first (an address group, ADR 0001). Coins on different
+    /// addresses are never here together, so the migration adds no old-side link the address
+    /// did not show already, and D66 warns users against re-creating such links afterwards.
+    /// A group never crosses wallet rows (R10): one address belongs to one of them.
     pub inputs: Vec<String>,
-    /// Always `false`: the field survives for schema compatibility and as the pin for the
-    /// one-input invariant (`plan.rs`), never set by the planner.
+    /// Always `false`, also for a tx that spends several coins of one address: the field
+    /// survives for schema compatibility and is never set by the planner.
     pub is_two_input_exception: bool,
     /// Outputs (1–4), each to a fresh new-seed address.
     pub outputs: Vec<PlannedOutput>,
@@ -209,6 +276,11 @@ pub struct PlannedTx {
     /// audit's H-7 note). The band is the ±10 % envelope around a per-tx centre that is
     /// itself jittered ±25 % around the market rate at planning.
     pub fee_band_sat_per_vb: (f64, f64),
+    /// The key exposure of the address this tx spends from, when the plan was made. It is not
+    /// part of the serialized plan: the vault keeps it in a column of its own, which outlives
+    /// the coin rows. `None` only for a tx read back from its serialized form.
+    #[serde(skip)]
+    pub key_exposure: Option<KeyExposure>,
 }
 
 /// When the sends of a fresh schedule usually go out ([`crate::draw::usual_send_range`], D126):

@@ -107,7 +107,10 @@ function descriptorOf(wallet) {
 // ---------- the longship server ----------
 let TOKEN, server;
 async function api(p, opts = {}) {
-  const r = await fetch(`http://127.0.0.1:${PORT}/api${p}`, { ...opts, headers: { 'x-longship-token': TOKEN, 'content-type': 'application/json', ...(opts.headers || {}) } });
+  // Every vault route wants the open vault session named (vault-and-scan-follow-ups 06): the
+  // generation /vault/status gives, read for each request so a lock, an open and a restart are followed.
+  const session = await fetch(`http://127.0.0.1:${PORT}/api/vault/status`, { headers: { 'x-longship-token': TOKEN } }).then(s => s.json()).catch(() => ({}));
+  const r = await fetch(`http://127.0.0.1:${PORT}/api${p}`, { ...opts, headers: { 'x-longship-token': TOKEN, 'x-longship-vault': String(session.generation), 'content-type': 'application/json', ...(opts.headers || {}) } });
   const text = await r.text(); let body; try { body = JSON.parse(text); } catch { body = text; }
   if (!r.ok && !opts.allowError) throw new Error(`${opts.method || 'GET'} ${p} → ${r.status} ${typeof body === 'object' ? JSON.stringify(body) : body}`);
   return opts.full ? { status: r.status, body } : body;

@@ -16,6 +16,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use crate::own_host::{is_loopback_host, Place, DOCKER_HOST};
+
 /// Where the price comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PriceSource {
@@ -76,6 +78,22 @@ impl PriceSource {
             }
             other => Ok(other.clone()),
         }
+    }
+
+    /// Refuse a loopback address in the Docker version, where it is the container's own, with
+    /// the address to type instead. Everything else passes.
+    pub fn check_place(&self, place: Place) -> Result<(), String> {
+        let Self::Mempool(base) = self else { return Ok(()) };
+        let (tls, host, port, _) = split_url(base)?;
+        let host = host.trim_matches(['[', ']']);
+        if place != Place::DockerVersion || !is_loopback_host(host) {
+            return Ok(());
+        }
+        // The user's own port, unless it is the TLS one: no certificate names this host.
+        let port = if tls { 3006 } else { port };
+        Err(format!(
+            "In the Docker version, {host} is not this computer. For a Mempool on this computer, type http://{DOCKER_HOST}:{port}/"
+        ))
     }
 
     /// A short name for the page ("Kraken", "Coinbase", "your mempool at host").
@@ -146,9 +164,12 @@ pub fn fetch_usd(source: &PriceSource, socks: Option<&str>) -> Result<f64, Strin
     let result = (|| {
         let stream = match socks {
             Some(proxy) => crate::tor::socks5_connect_isolated(proxy, &host, port)?,
-            // By name only to the addresses that were checked (`startos_host`).
-            None if host == crate::STARTOS_HOST => TcpStream::connect(&crate::startos_host::addrs(port)?[..]).map_err(|e| format!("connect {label}: {e}"))?,
-            None => TcpStream::connect((host.as_str(), port)).map_err(|e| format!("connect {label}: {e}"))?,
+            // By name only to the addresses that were checked (`own_host`).
+            None => match crate::HostName::of(&host) {
+                Some(name) => TcpStream::connect(&name.addrs(port)?[..]),
+                None => TcpStream::connect((host.as_str(), port)),
+            }
+            .map_err(|e| format!("connect {label}: {e}"))?,
         };
         stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
@@ -263,10 +284,10 @@ mod tests {
         assert_eq!(PriceSource::Mempool("http://x.onion/".into()).resolve(None).unwrap(), PriceSource::Mempool("http://x.onion/".into()));
     }
 
-    /// Dollar values from `startos.internal` connect only to an address that was checked.
+    /// Dollar values from an accepted name connect only to an address that was checked.
     #[test]
-    fn a_price_from_startos_internal_needs_every_address_private() {
-        use crate::startos_host::fake_dns;
+    fn a_price_from_an_accepted_name_needs_every_address_private() {
+        use crate::own_host::fake_dns;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -284,6 +305,11 @@ mod tests {
         // The refused fetch never reached the server: the one it served is the second.
         let request = server.join().unwrap();
         assert!(request.starts_with("GET /api/v1/prices HTTP/1.0\r\nHost: startos.internal\r\n"), "{request}");
+        // The other accepted name keeps the same rule.
+        let source = PriceSource::Mempool(format!("http://host.docker.internal:{port}/"));
+        fake_dns::answers(&[&["192.168.65.254", "8.8.8.8"]]);
+        let refused = fetch_usd(&source, None).unwrap_err();
+        assert!(refused.contains("host.docker.internal leads to a public address (8.8.8.8)"), "{refused}");
     }
 
     #[test]

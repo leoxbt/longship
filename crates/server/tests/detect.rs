@@ -4,11 +4,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use server::detect::{
-    build_targets, detect_local_nodes, detect_targets, electrum_candidate_url, is_private_ip, parse_electrum_version_response,
+    build_targets, detect_local_nodes, detect_targets, electrum_candidate_url, explorer_candidate_urls, is_private_ip, parse_electrum_version_response,
     parse_mempool_tip_height, verify_resolved_private_addrs, CandidateKind, CandidatePreset,
     DetectConfig, DetectTarget, DetectedCandidate, TriedTarget, DEFAULT_PROBE_TIMEOUT,
 };
-use server::StartosBoot;
+use server::{Place, StartosBoot};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use wallet::Network;
@@ -154,6 +154,7 @@ fn build_targets_covers_startos_network_ports_umbrel_and_private_host_hint() {
         host_hint: Some("192.168.1.50".into()),
         timeout: DEFAULT_PROBE_TIMEOUT,
         startos: None,
+        place: Place::Elsewhere,
     });
     assert_eq!(
         targets,
@@ -234,6 +235,7 @@ fn build_targets_covers_startos_network_ports_umbrel_and_private_host_hint() {
         host_hint: Some("::1".into()),
         timeout: DEFAULT_PROBE_TIMEOUT,
         startos: None,
+        place: Place::Elsewhere,
     });
     assert_eq!(
         own_node[0],
@@ -280,6 +282,7 @@ fn build_targets_covers_startos_network_ports_umbrel_and_private_host_hint() {
             host_hint: None,
             timeout: DEFAULT_PROBE_TIMEOUT,
             startos: None,
+            place: Place::Elsewhere,
         });
         assert_eq!(ts[0].host, "127.0.0.1");
         assert_eq!(ts[0].port, want_port);
@@ -295,6 +298,7 @@ fn build_targets_covers_startos_network_ports_umbrel_and_private_host_hint() {
             host_hint: Some(ignored.into()),
             timeout: DEFAULT_PROBE_TIMEOUT,
             startos: None,
+            place: Place::Elsewhere,
         });
         assert_eq!(ts.len(), 5, "host_hint={ignored} should add zero extra targets");
         assert!(ts.iter().all(|t| t.host != "1.1.1.1" && t.host != "8.8.8.8" && !t.host.ends_with(".onion")));
@@ -642,6 +646,7 @@ fn build_targets_on_startos_yields_the_saved_node_and_the_startos_mempool_only()
             mempool: Some("http://10.0.3.1:49720".into()),
             mempool_link: Some("https://mempool.local/".into()),
         }),
+        place: Place::Elsewhere,
     });
     assert_eq!(
         targets,
@@ -666,6 +671,7 @@ fn build_targets_on_startos_yields_the_saved_node_and_the_startos_mempool_only()
         host_hint: None,
         timeout: DEFAULT_PROBE_TIMEOUT,
         startos: Some(StartosBoot { mempool: Some("http://startos.internal:49720".into()), mempool_link: None }),
+        place: Place::Elsewhere,
     });
     assert_eq!(
         by_name.iter().map(|t| (t.preset, t.label.as_str(), t.host.as_str(), t.port)).collect::<Vec<_>>(),
@@ -684,6 +690,7 @@ fn build_targets_on_startos_yields_the_saved_node_and_the_startos_mempool_only()
         host_hint: Some("192.168.1.50".into()),
         timeout: DEFAULT_PROBE_TIMEOUT,
         startos: Some(StartosBoot::default()),
+        place: Place::Elsewhere,
     });
     assert_eq!(targets, vec![saved_node]);
 
@@ -696,6 +703,7 @@ fn build_targets_on_startos_yields_the_saved_node_and_the_startos_mempool_only()
         host_hint: None,
         timeout: DEFAULT_PROBE_TIMEOUT,
         startos: Some(StartosBoot::default()),
+        place: Place::Elsewhere,
     });
     assert_eq!(targets, vec![]);
 }
@@ -713,6 +721,7 @@ fn build_targets_on_startos_also_tries_the_box_s_node_at_its_new_address() {
             host_hint: None,
             timeout: DEFAULT_PROBE_TIMEOUT,
             startos: Some(StartosBoot::default()),
+            place: Place::Elsewhere,
         })
         .into_iter()
         .map(|t| (t.kind, t.preset, t.label, t.host, t.port))
@@ -723,13 +732,65 @@ fn build_targets_on_startos_also_tries_the_box_s_node_at_its_new_address() {
     assert_eq!(at("tcp://startos.internal:50011"), vec![node("10.0.3.1", 50001), node("startos.internal", 50011)]);
 }
 
-/// A node that answered is reported at the address it was reached at, except the StartOS bridge
-/// by name: the vault saved the name, and only the same address reads as the one in use.
+/// In the Docker version `127.0.0.1` is the container and `umbrel.local` does not resolve:
+/// the user's computer is tried by Docker's name for it, for a node and for a Mempool, and a
+/// loopback address never.
 #[test]
-fn a_found_node_keeps_the_startos_bridge_name_and_no_other() {
+fn build_targets_in_the_docker_version_tries_this_computer_by_its_docker_name() {
+    let at = |network, saved: Option<&str>, hint: &str| {
+        build_targets(&DetectConfig {
+            network,
+            electrum_local: saved.is_some(),
+            electrum_url: saved.map(str::to_string),
+            offered_url: None,
+            host_hint: Some(hint.into()),
+            timeout: DEFAULT_PROBE_TIMEOUT,
+            startos: None,
+            place: Place::DockerVersion,
+        })
+        .into_iter()
+        .map(|t| (t.kind, t.preset, t.label, format!("{}:{}", t.host, t.port)))
+        .collect::<Vec<_>>()
+    };
+    let node = |label: &str, address: &str| (CandidateKind::Electrum, CandidatePreset::Localhost, label.to_string(), address.to_string());
+    let mempool = |address: &str| (CandidateKind::Explorer, CandidatePreset::Localhost, "Mempool on this computer".to_string(), address.to_string());
+    let mempools = [mempool("host.docker.internal:3006"), mempool("host.docker.internal:4080")];
+    let with_mempools = |nodes: &[_]| [nodes, &mempools[..]].concat();
+    let here = node("This computer", "host.docker.internal:50001");
+    for hint in ["127.0.0.1", "localhost", "127.0.0.2", "::1", "umbrel.local"] {
+        assert_eq!(at(Network::Bitcoin, None, hint), with_mempools(std::slice::from_ref(&here)), "{hint}");
+    }
+    assert_eq!(at(Network::Signet, None, "127.0.0.1"), with_mempools(&[node("This computer", "host.docker.internal:60601")]));
+    // A saved own node elsewhere is tried beside it; one saved at loopback, by a vault from
+    // another installation, is not.
+    assert_eq!(at(Network::Bitcoin, Some("tcp://192.168.1.9:50001"), "127.0.0.1"), with_mempools(&[node("Your node", "192.168.1.9:50001"), here.clone()]));
+    assert_eq!(at(Network::Bitcoin, Some("tcp://host.docker.internal:50001"), "127.0.0.1"), with_mempools(&[node("Your node", "host.docker.internal:50001")]));
+    assert_eq!(at(Network::Bitcoin, Some("tcp://127.0.0.1:50009"), "127.0.0.1"), with_mempools(&[here]));
+}
+
+/// A browser cannot open Docker's name for the computer, so a Mempool found there has two
+/// addresses. Every other explorer is opened where it was asked.
+#[test]
+fn a_mempool_on_this_computer_is_asked_by_the_docker_name_and_opened_at_localhost() {
+    let at = |host: &str, addr: &str| {
+        let (url, link) = explorer_candidate_urls(host, addr.parse().unwrap());
+        [url, link]
+    };
+    assert_eq!(at("host.docker.internal", "192.168.65.254:3006"), ["http://host.docker.internal:3006", "http://localhost:3006"]);
+    assert_eq!(at("host.docker.internal", "[fdc4:f303:9324::254]:4080"), ["http://host.docker.internal:4080", "http://localhost:4080"]);
+    assert_eq!(at("umbrel.local", "192.168.1.50:3006"), ["http://umbrel.local:3006", "http://umbrel.local:3006"]);
+    assert_eq!(at("127.0.0.1", "127.0.0.1:4080"), ["http://127.0.0.1:4080", "http://127.0.0.1:4080"]);
+    assert_eq!(at("startos.internal", "10.0.3.1:49720"), ["http://10.0.3.1:49720", "http://10.0.3.1:49720"]);
+}
+
+/// A node that answered is reported at the address it was reached at, except by one of the two
+/// accepted names: the vault saves the name, and only the same address reads as the one in use.
+#[test]
+fn a_found_node_keeps_an_accepted_name_and_no_other() {
     let at = |host: &str, addr: &str| electrum_candidate_url(host, addr.parse().unwrap());
     assert_eq!(at("startos.internal", "10.0.3.1:49517"), "tcp://startos.internal:49517");
     assert_eq!(at("10.0.3.1", "10.0.3.1:49517"), "tcp://10.0.3.1:49517");
+    assert_eq!(at("host.docker.internal", "192.168.65.254:50001"), "tcp://host.docker.internal:50001");
     assert_eq!(at("umbrel.local", "192.168.1.50:50001"), "tcp://192.168.1.50:50001");
     assert_eq!(at("localhost", "[::1]:50001"), "tcp://[::1]:50001");
 }
@@ -769,6 +830,7 @@ async fn detect_on_startos_finds_the_startos_mempool_with_its_browser_link() {
             mempool: Some(format!("http://127.0.0.1:{mempool_port}")),
             mempool_link: mempool_link.map(str::to_string),
         }),
+        place: Place::Elsewhere,
     };
 
     let report = detect_local_nodes(&config(Some("https://mempool-abc.local/"))).await;

@@ -32,6 +32,11 @@ pub struct SkippedCoins {
     pub uneconomical: SkippedGroup,
     /// Not yet in a block (D68).
     pub unconfirmed: SkippedGroup,
+    /// Coins the plan was not asked to move that sit on an address it spends from
+    /// (key-exposure decision 12). Empty, and absent from the vault, when there are none and
+    /// for a plan made before the coins of one address moved together.
+    #[serde(default, skip_serializing_if = "SkippedGroup::is_empty")]
+    pub not_selected: SkippedGroup,
 }
 
 /// The coins left out for one reason.
@@ -41,6 +46,17 @@ pub struct SkippedGroup {
     pub sats: u64,
     /// The coins.
     pub outpoints: Vec<String>,
+    /// Those of them that sit on an address the plan spends from, so that stay behind on an
+    /// address whose key the plan shows. Not filled for [`SkippedCoins::not_selected`], where
+    /// it would be all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_planned_address: Vec<String>,
+}
+
+impl SkippedGroup {
+    fn is_empty(&self) -> bool {
+        self.outpoints.is_empty()
+    }
 }
 
 impl Store {

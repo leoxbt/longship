@@ -20,8 +20,10 @@
 //! after a late send may also move an interrupted send (a lease left by a crash), so it is
 //! not sent sooner than the planned gap after the late one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use planner::draw::Place;
+use planner::KeyExposure;
 use rusqlite::OptionalExtension;
 
 use crate::engine::{BroadcastLease, Engine};
@@ -74,6 +76,23 @@ pub(crate) fn window_has_lapsed(not_after: i64, now: u64) -> bool {
     not_after < now as i64
 }
 
+/// A waiting send and what a new schedule keeps of the order around it (key-exposure
+/// decision 16, [`planner::draw::Draw::in_order`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingSend {
+    /// The planned tx.
+    pub id: i64,
+    pub place: Place,
+}
+
+impl WaitingSend {
+    /// Whether a new schedule for `waiting` sends some of them before the rest: the switch is
+    /// on and both kinds are still waiting. With one kind left it is one shuffle.
+    pub fn has_two_parts(waiting: &[WaitingSend]) -> bool {
+        waiting.iter().any(|s| s.place.goes_first) && waiting.iter().any(|s| !s.place.goes_first)
+    }
+}
+
 impl<'a> Engine<'a> {
     /// The waiting sends of a plan with their current windows and identity nonces, earliest
     /// window first (then plan order) — the CAS keys for a window shift. A send going out
@@ -111,8 +130,45 @@ impl<'a> Engine<'a> {
         )?)
     }
 
-    /// The ids of [`Self::waiting_sends`], in the same order: the sends a pace change's
-    /// schedule is drawn for (D127, [`crate::DrawForSends`]).
+    /// [`Self::waiting_sends`], in the same order, each with its place: what a pace change's
+    /// schedule is drawn for (D127).
+    ///
+    /// A send goes first when the plan was made with the switch "Send key-visible coins first"
+    /// and its record says it holds a Key visible or Not known coin. Waiting sends on one
+    /// address are parts of a group split for its size: since the planner plans whole
+    /// addresses (ADR 0001) nothing else leaves two. A plan from before has no record on its
+    /// sends, can hold two sends on one address for no such reason, and keeps nothing.
+    pub fn waiting_order(&self, plan_id: i64) -> Result<Vec<WaitingSend>> {
+        let conn = self.store().conn();
+        let switch_on: bool =
+            conn.query_row("SELECT key_visible_first FROM plans WHERE id = ?1", [plan_id], |r| r.get(0))?;
+        let mut stmt = conn.prepare(
+            "SELECT p.key_exposure, u.address FROM planned_txs p
+             LEFT JOIN utxos u ON u.outpoint = json_extract(CASE WHEN json_valid(p.spec) THEN p.spec END, '$.inputs[0]')
+             WHERE p.id = ?1",
+        )?;
+        let mut addresses: HashMap<String, usize> = HashMap::new();
+        self.waiting_sends(plan_id)?
+            .iter()
+            .map(|row| {
+                let (exposure, address): (Option<String>, Option<String>) =
+                    stmt.query_row([row.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let place = match exposure.as_deref().and_then(KeyExposure::from_record) {
+                    None => Place::default(),
+                    Some(exposure) => Place {
+                        goes_first: switch_on && exposure.goes_first(),
+                        part_of: address.map(|a| {
+                            let next = addresses.len();
+                            *addresses.entry(a).or_insert(next)
+                        }),
+                    },
+                };
+                Ok(WaitingSend { id: row.id, place })
+            })
+            .collect()
+    }
+
+    /// The ids of [`Self::waiting_sends`], in the same order ([`crate::DrawForSends`]).
     pub fn waiting_send_ids(&self, plan_id: i64) -> Result<Vec<i64>> {
         Ok(self.waiting_sends(plan_id)?.iter().map(|r| r.id).collect())
     }
@@ -349,6 +405,8 @@ pub struct Rescheduled {
     pub first_opens_at: Option<i64>,
     /// When the latest new window closes.
     pub last_closes_at: Option<i64>,
+    /// Whether key-visible coins were kept first ([`WaitingSend::has_two_parts`]).
+    pub key_visible_first: bool,
 }
 
 impl WindowMove {
@@ -421,7 +479,8 @@ impl<'a> Engine<'a> {
 
     /// Re-schedule (`POST /plan/reschedule`, D129): lay the windows of `draw(n)` on the `n`
     /// waiting sends of `plan_id`, window `i` on the `i`-th (earliest first; the draw itself
-    /// shuffles), through [`Self::move_windows`]. A send going out right now and a stopped
+    /// shuffles, and the order the plan keeps is kept, [`Self::waiting_order`]), through
+    /// [`Self::move_windows`]. A send going out right now and a stopped
     /// send keep their windows. If a send changed between the read and the write, nothing
     /// moves and the answer is [`Error::WindowsChanged`]. With no waiting send, nothing is
     /// drawn or written (`shifted == 0`). States and failure counters are untouched.
@@ -432,8 +491,9 @@ impl<'a> Engine<'a> {
     ) -> Result<Rescheduled> {
         let rows = self.waiting_sends(plan_id)?;
         if rows.is_empty() {
-            return Ok(Rescheduled { shifted: 0, first_opens_at: None, last_closes_at: None });
+            return Ok(Rescheduled { shifted: 0, first_opens_at: None, last_closes_at: None, key_visible_first: false });
         }
+        let waiting = self.waiting_order(plan_id)?;
         let draw = draw(rows.len());
         if draw.len() != rows.len() {
             return Err(Error::Invariant(format!(
@@ -442,9 +502,10 @@ impl<'a> Engine<'a> {
                 rows.len()
             )));
         }
+        let draw = draw.in_order(&waiting.iter().map(|s| s.place).collect::<Vec<_>>());
         let moves: Vec<WindowMove> =
             rows.iter().zip(draw.windows()).map(|(r, &(nb, na))| WindowMove::to(r, nb, na)).collect();
         let shifted = self.move_windows(plan_id, &moves)?;
-        Ok(Rescheduled { shifted, first_opens_at: draw.first_opens_at(), last_closes_at: draw.last_closes_at() })
+        Ok(Rescheduled { shifted, first_opens_at: draw.first_opens_at(), last_closes_at: draw.last_closes_at(), key_visible_first: WaitingSend::has_two_parts(&waiting) })
     }
 }

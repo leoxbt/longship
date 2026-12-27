@@ -10,6 +10,7 @@ use wallet::{LocalUtxo, WatchWallet};
 
 use crate::backend::ChainBackend;
 use crate::error::{Error, Result};
+use crate::scan_memory::ScanMemory;
 use crate::tor::{NewnymOutcome, TorControl};
 
 /// Fresh random SOCKS5 credentials for one stream-isolated connection (D60). The values
@@ -46,6 +47,10 @@ const BATCH_SIZE: usize = 10;
 /// We need previous txouts to compute fees on spends of wallet inputs.
 const FETCH_PREV_TXOUTS: bool = true;
 
+/// How long a [`ChainService`] connection waits for the server: to connect, and for each
+/// answer. Generous: a Tor circuit to a .onion electrum can take 10-20s to establish.
+pub const REQUEST_TIMEOUT_SECS: u64 = 60;
+
 /// The chain service. Owns the electrum client; applies updates to wallets.
 pub struct ChainService {
     client: BdkElectrumClient<Client>,
@@ -54,6 +59,9 @@ pub struct ChainService {
     /// [`isolation_tag`] of this connection's SOCKS5 credentials; `None` when the
     /// connection is not stream-isolated.
     isolation_tag: Option<String>,
+    /// How long this connection waits for one answer, in seconds: the timeout its client
+    /// was built with, and the number a timed-out scan names.
+    request_timeout_secs: u64,
 }
 
 /// One address's on-chain status as electrum reports it (see
@@ -85,7 +93,20 @@ impl ChainService {
     ///
     /// Enforces the Tor-for-mainnet rule before connecting (see [`ChainBackend`]).
     pub fn new(backend: ChainBackend, network: wallet::Network) -> Result<Self> {
-        Self::connect(backend, network, false)
+        Self::connect(backend, network, false, REQUEST_TIMEOUT_SECS)
+    }
+
+    /// [`Self::new`], waiting `request_timeout_secs` for each answer instead of
+    /// [`REQUEST_TIMEOUT_SECS`]. The source scan a user starts builds every one of its
+    /// connections with this, the second try's included, and passes the timeout its server
+    /// state holds: [`REQUEST_TIMEOUT_SECS`] unless a test shortened it, so that a server
+    /// that never answers is given up on in seconds, not minutes.
+    pub fn with_request_timeout(
+        backend: ChainBackend,
+        network: wallet::Network,
+        request_timeout_secs: u64,
+    ) -> Result<Self> {
+        Self::connect(backend, network, false, request_timeout_secs)
     }
 
     /// Build a chain service whose Tor connection is **stream-isolated** (D60): the SOCKS5
@@ -97,24 +118,33 @@ impl ChainService {
     /// backend, where there is nothing to isolate).
     pub fn new_isolated(backend: ChainBackend, network: wallet::Network) -> Result<(Self, bool)> {
         let isolated = backend.socks5().is_some();
-        Ok((Self::connect(backend, network, isolated)?, isolated))
+        Ok((Self::connect(backend, network, isolated, REQUEST_TIMEOUT_SECS)?, isolated))
     }
 
-    fn connect(backend: ChainBackend, network: wallet::Network, isolate: bool) -> Result<Self> {
+    fn connect(
+        backend: ChainBackend,
+        network: wallet::Network,
+        isolate: bool,
+        request_timeout_secs: u64,
+    ) -> Result<Self> {
         // Refused before anything is dialled — not a contact.
         backend.enforce_tor_for_mainnet(network)?;
         // Every connection the app makes to an Electrum server is counted here, whoever
         // asked for it (D93): the audit trail accounts for each server contacted and how.
         let (url, tor) = (backend.electrum_url().to_string(), backend.socks5().is_some());
-        let connected = Self::dial(backend, network, isolate);
+        let connected = Self::dial(backend, network, isolate, request_timeout_secs);
         crate::ledger::note(&url, tor, isolate && tor, connected.is_ok());
         connected
     }
 
-    fn dial(backend: ChainBackend, network: wallet::Network, isolate: bool) -> Result<Self> {
+    fn dial(
+        backend: ChainBackend,
+        network: wallet::Network,
+        isolate: bool,
+        request_timeout_secs: u64,
+    ) -> Result<Self> {
         let mut builder = ConfigBuilder::new();
-        // Generous timeout: a Tor circuit to a .onion electrum can take 10-20s to establish.
-        builder = builder.timeout(Some(std::time::Duration::from_secs(60)));
+        builder = builder.timeout(Some(std::time::Duration::from_secs(request_timeout_secs)));
         // An onion's address authenticates the server; its TLS certificate (if `ssl://`) is
         // typically self-signed or odd, so domain/CA validation is switched off for onions
         // only — never for a clearnet `ssl://` host.
@@ -134,8 +164,18 @@ impl ChainService {
             builder = builder.socks5(Some(config));
         }
         let config = builder.build();
-        let raw = Client::from_config(&backend.dial_url()?, config)
-            .map_err(|e| Error::Electrum(format!("connect {}: {e}", backend.electrum_url())))?;
+        let raw = Client::from_config(&backend.dial_url()?, config).map_err(|e| {
+            // Only a timeout is put in words: every other reason keeps its own, which the
+            // scheduler reads (a refused connection is a node that is not ready).
+            let reason = if timed_out(&e) {
+                // Not a warning: every caller reports the error this becomes.
+                tracing::info!(error = %e, timeout_secs = request_timeout_secs, "connecting got no answer from the server");
+                format!("it did not answer within {request_timeout_secs} s ({})", silent_because(backend.socks5().is_some()))
+            } else {
+                e.to_string()
+            };
+            Error::Electrum(format!("connect {}: {reason}", backend.electrum_url()))
+        })?;
 
         // A successful TCP connect proves nothing about the server: a port-forward (Docker,
         // SSH, socat) accepts connections even when the process behind it is dead. One ping
@@ -143,9 +183,16 @@ impl ChainService {
         {
             use electrum_client::ElectrumApi;
             raw.ping().map_err(|e| {
+                // The same words as a scan that timed out; the raw error goes to the log.
+                let reason = if timed_out(&e) {
+                    tracing::warn!(error = %e, timeout_secs = request_timeout_secs, "ping got no answer from the read server");
+                    no_answer_within(request_timeout_secs)
+                } else {
+                    e.to_string()
+                };
                 Error::Electrum(format!(
                     "{} accepted the connection but did not answer Electrum RPC — is the \
-                     server behind the port actually running? ({e})",
+                     server behind the port actually running? ({reason})",
                     backend.electrum_url()
                 ))
             })?;
@@ -163,6 +210,7 @@ impl ChainService {
             backend,
             network,
             isolation_tag: tag,
+            request_timeout_secs,
         })
     }
 
@@ -242,13 +290,34 @@ impl ChainService {
     pub fn full_scan_wallet_counted(
         &self,
         wallet: &mut WatchWallet,
+        on_checked: impl FnMut() + Send + 'static,
+    ) -> Result<Vec<LocalUtxo>> {
+        self.full_scan_with(&self.client, wallet, on_checked)
+    }
+
+    /// [`Self::full_scan_wallet_counted`] for a wallet that is scanned again and again
+    /// (D176): what `memory` holds is not downloaded again, and what this scan reads is
+    /// added to it, also when the scan fails. Only a scan reads the memory; "does the server know this transaction?"
+    /// is always asked of the server.
+    pub fn full_scan_wallet_remembering(
+        &self,
+        wallet: &mut WatchWallet,
+        memory: &ScanMemory,
+        on_checked: impl FnMut() + Send + 'static,
+    ) -> Result<Vec<LocalUtxo>> {
+        self.full_scan_with(&memory.client(&self.client.inner), wallet, on_checked)
+    }
+
+    fn full_scan_with<E: electrum_client::ElectrumApi>(
+        &self,
+        client: &BdkElectrumClient<E>,
+        wallet: &mut WatchWallet,
         mut on_checked: impl FnMut() + Send + 'static,
     ) -> Result<Vec<LocalUtxo>> {
         let request = wallet.bdk().start_full_scan().inspect(move |_, _, _| on_checked()).build();
-        let update = self
-            .client
+        let update = client
             .full_scan(request, STOP_GAP, BATCH_SIZE, FETCH_PREV_TXOUTS)
-            .map_err(|e| Error::Electrum(format!("full_scan: {e}")))?;
+            .map_err(|e| scan_error("full_scan", &e, self.request_timeout_secs))?;
         wallet
             .bdk_mut()
             .apply_update(update)
@@ -262,7 +331,7 @@ impl ChainService {
         let update = self
             .client
             .sync(request, BATCH_SIZE, FETCH_PREV_TXOUTS)
-            .map_err(|e| Error::Electrum(format!("sync: {e}")))?;
+            .map_err(|e| scan_error("sync", &e, self.request_timeout_secs))?;
         wallet
             .bdk_mut()
             .apply_update(update)
@@ -884,16 +953,22 @@ pub fn check_tip_monotonic(
 /// but still long enough for a Tor circuit to a .onion to come up.
 const PROBE_TIMEOUT_SECS: u64 = 20;
 
+/// What can be behind a server that does not answer a connection. Tor is named only when
+/// the connection goes through it (D176).
+fn silent_because(tor: bool) -> &'static str {
+    if tor { "offline, busy, or a slow Tor circuit" } else { "offline, busy, or still indexing" }
+}
+
 /// The connect error a user reads: a socket timeout surfaces from the OS as "Resource
 /// temporarily unavailable (os error 11)" / "timed out", which says nothing — name the
 /// timeout; Tor's SOCKS replies are already readable ("host unreachable" = the onion is
-/// offline or unknown).
-fn friendly_connect_error(e: &str) -> String {
+/// offline or unknown). `tor`: the connection goes through Tor, which can be the slow part.
+fn friendly_connect_error(e: &str, tor: bool) -> String {
     // Whole errno tokens: "os error 11" as a substring also matches ECONNREFUSED (111) and
     // EHOSTUNREACH (113) on Linux, which would relabel a refused proxy as a timeout.
     let errno = |n: u32| e.contains(&format!("(os error {n})"));
     if errno(11) || errno(35) || e.contains("timed out") || e.contains("WouldBlock") {
-        format!("no answer within {PROBE_TIMEOUT_SECS} s (offline, overloaded, or a slow Tor circuit)")
+        format!("no answer within {PROBE_TIMEOUT_SECS} s ({})", silent_because(tor))
     } else if errno(61) || errno(111) || e.contains("Connection refused") {
         "connection refused — nothing is listening there (over Tor: the SOCKS proxy itself is down)".into()
     } else if e.contains("host unreachable") {
@@ -962,7 +1037,7 @@ pub fn probe_electrum(backend: &ChainBackend, network: wallet::Network) -> Elect
     let connected = backend
         .dial_url()
         .map_err(|e| e.to_string())
-        .and_then(|url| Client::from_config(&url, builder.build()).map_err(|e| friendly_connect_error(&e.to_string())));
+        .and_then(|url| Client::from_config(&url, builder.build()).map_err(|e| friendly_connect_error(&e.to_string(), tor)));
     let client = match connected {
         Ok(c) => c,
         Err(e) => {
@@ -1057,6 +1132,59 @@ fn server_answered(e: &electrum_client::Error) -> bool {
     }
 }
 
+/// Did the request run into the client's timeout? Read from the error value, not its text:
+/// the OS reports a socket read that timed out as `WouldBlock` ("Resource temporarily
+/// unavailable", errno 11 on Linux and 35 on macOS) or `TimedOut`. A client that gave up
+/// after its attempts timed out only when every attempt it lists did; a refusal or a
+/// protocol error among them is the better reason, and stays.
+fn timed_out(e: &electrum_client::Error) -> bool {
+    use electrum_client::Error as E;
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    match e {
+        E::IOError(io) => matches!(io.kind(), WouldBlock | TimedOut),
+        E::SharedIOError(io) => matches!(io.kind(), WouldBlock | TimedOut),
+        E::AllAttemptsErrored(all) => !all.is_empty() && all.iter().all(timed_out),
+        _ => false,
+    }
+}
+
+/// Did the connection drop while the request was out? Read from the error value: the server
+/// closed it (`UnexpectedEof`, what the client reports for a read that ended), or the OS
+/// says it was reset, aborted or no longer there to write to. A refused connection is not
+/// one that dropped: nothing was connected. A client that gave up after its attempts was
+/// interrupted only when every attempt it lists timed out or dropped.
+fn connection_dropped(e: &electrum_client::Error) -> bool {
+    use electrum_client::Error as E;
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let dropped = |io: &std::io::Error| matches!(io.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe);
+    match e {
+        E::IOError(io) => dropped(io),
+        E::SharedIOError(io) => dropped(io),
+        E::AllAttemptsErrored(all) => !all.is_empty() && all.iter().all(|a| timed_out(a) || connection_dropped(a)),
+        _ => false,
+    }
+}
+
+/// What a user reads when a request ran into the timeout of `timeout_secs`.
+fn no_answer_within(timeout_secs: u64) -> String {
+    format!("the read server did not answer within {timeout_secs} s (busy, still indexing, or unreachable)")
+}
+
+/// A full scan or sync (`what`) that failed, as the user reads it: a timeout in words
+/// that name the timeout of that connection, every other failure with its own reason. The
+/// error as the client gave it goes to the log either way, for a bug report. A timeout and
+/// a dropped connection are [`Error::ScanInterrupted`]: they can pass by themselves.
+fn scan_error(what: &str, e: &electrum_client::Error, timeout_secs: u64) -> Error {
+    if timed_out(e) {
+        tracing::warn!(error = %e, timeout_secs, "{what} got no answer from the read server");
+        Error::ScanInterrupted(no_answer_within(timeout_secs))
+    } else if connection_dropped(e) {
+        Error::ScanInterrupted(format!("{what}: {e}"))
+    } else {
+        Error::Electrum(format!("{what}: {e}"))
+    }
+}
+
 /// A header fetch that failed (D112): [`Error::Unreachable`] when the server did not answer
 /// — an outage, not a failed check — and [`Error::Electrum`] when it answered badly.
 fn header_fetch_error(message: String, e: &electrum_client::Error) -> Error {
@@ -1101,7 +1229,22 @@ mod tests {
     }
 
     use super::*;
-    use crate::startos_host::fake_dns;
+    use crate::own_host::{fake_dns, Place};
+
+    /// D176: a server that takes the connection and then says nothing is named as that, with
+    /// the wait: never the OS's "Resource temporarily unavailable". Tor is only blamed when
+    /// the connection goes through it.
+    #[test]
+    fn a_silent_server_is_named_in_words_when_connecting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = ChainBackend::regtest(format!("tcp://{}", listener.local_addr().unwrap()));
+        let said = ChainService::with_request_timeout(backend, wallet::Network::Regtest, 1).err().expect("no answer").to_string();
+        assert!(said.contains("did not answer within 1 s") && !said.contains("os error"), "{said}");
+        for raw in ["Resource temporarily unavailable (os error 11)", "connection timed out"] {
+            assert_eq!(friendly_connect_error(raw, false), "no answer within 20 s (offline, busy, or still indexing)");
+            assert_eq!(friendly_connect_error(raw, true), "no answer within 20 s (offline, busy, or a slow Tor circuit)");
+        }
+    }
 
     /// The mainnet genesis block's header, mined at 1231006505.
     const GENESIS_HEADER: &str = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c";
@@ -1138,48 +1281,77 @@ mod tests {
         (port, connections)
     }
 
-    /// `startos.internal` is looked up once per service and the checked address is what is
+    /// The two accepted names, each where it is accepted.
+    const ACCEPTED: [(&str, Place); 2] = [("startos.internal", Place::Elsewhere), ("host.docker.internal", Place::DockerVersion)];
+
+    /// An accepted name is looked up once per service and the checked address is what is
     /// dialled, also when the connection drops: an answer that turns public later is not followed.
     #[test]
-    fn startos_internal_connects_to_the_address_that_was_checked() {
-        let (port, connections) = spawn_one_ping_electrum();
-        let backend = || ChainBackend::local(format!("tcp://startos.internal:{port}")).unwrap();
-        fake_dns::answers(&[&["127.0.0.1"], &["8.8.8.8"]]);
-        let svc = ChainService::new(backend(), wallet::Network::Bitcoin).unwrap();
-        assert_eq!(svc.backend().electrum_url(), format!("tcp://startos.internal:{port}"), "it is still named as configured");
-        assert_eq!(svc.tip().expect("the reconnect goes to the checked address"), (0, 1_231_006_505));
-        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert_eq!(fake_dns::left(), 1, "the reconnect looks nothing up");
-        // The next connection looks again, and refuses what it now finds.
-        let err = ChainService::new(backend(), wallet::Network::Bitcoin).err().expect("refused").to_string();
-        assert!(err.contains("startos.internal leads to a public address (8.8.8.8)"), "{err}");
+    fn an_accepted_name_connects_to_the_address_that_was_checked() {
+        for (name, place) in ACCEPTED {
+            let (port, connections) = spawn_one_ping_electrum();
+            let backend = || ChainBackend::local(format!("tcp://{name}:{port}"), place).unwrap();
+            fake_dns::answers(&[&["127.0.0.1"], &["8.8.8.8"]]);
+            let svc = ChainService::new(backend(), wallet::Network::Bitcoin).unwrap();
+            assert_eq!(svc.backend().electrum_url(), format!("tcp://{name}:{port}"), "it is still named as configured");
+            assert_eq!(svc.tip().expect("the reconnect goes to the checked address"), (0, 1_231_006_505));
+            assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(fake_dns::left(), 1, "the reconnect looks nothing up");
+            // The next connection looks again, and refuses what it now finds.
+            let err = ChainService::new(backend(), wallet::Network::Bitcoin).err().expect("refused").to_string();
+            assert!(err.contains(&format!("{name} leads to a public address (8.8.8.8)")), "{err}");
+        }
     }
 
     /// One public address among private ones, no address or a failed lookup: nothing is dialled,
     /// by the service or by the probe, on mainnet or on a direct regtest backend.
     #[test]
-    fn startos_internal_is_refused_unless_every_address_is_private() {
-        let (port, connections) = spawn_one_ping_electrum();
-        let url = format!("tcp://startos.internal:{port}");
-        for (answers, why) in [
-            (&[&["127.0.0.1", "8.8.8.8"][..]][..], "startos.internal leads to a public address (8.8.8.8)"),
-            (&[&["2001:db8::1", "127.0.0.1"][..]][..], "startos.internal leads to a public address (2001:db8::1)"),
-            (&[&["::ffff:8.8.8.8"][..]][..], "startos.internal leads to a public address (::ffff:8.8.8.8)"),
-            (&[&[][..]][..], "startos.internal has no address"),
-            (&[][..], "startos.internal could not be looked up: no such host"),
-        ] {
-            for (backend, network) in [
-                (ChainBackend::local(url.clone()).unwrap(), wallet::Network::Bitcoin),
-                (ChainBackend::regtest(url.clone()), wallet::Network::Regtest),
-                (ChainBackend::direct_mainnet_acknowledged(url.clone(), true).unwrap(), wallet::Network::Bitcoin),
+    fn an_accepted_name_is_refused_unless_every_address_is_private() {
+        for (name, place) in ACCEPTED {
+            let (port, connections) = spawn_one_ping_electrum();
+            let url = format!("tcp://{name}:{port}");
+            for (answers, why) in [
+                (&[&["127.0.0.1", "8.8.8.8"][..]][..], " leads to a public address (8.8.8.8)"),
+                (&[&["2001:db8::1", "127.0.0.1"][..]][..], " leads to a public address (2001:db8::1)"),
+                (&[&["::ffff:8.8.8.8"][..]][..], " leads to a public address (::ffff:8.8.8.8)"),
+                (&[&[][..]][..], " has no address"),
+                (&[][..], " could not be looked up: no such host"),
             ] {
-                fake_dns::answers(answers);
-                let err = ChainService::new(backend.clone(), network).err().expect(why).to_string();
-                assert!(err.contains(why), "{err}");
-                fake_dns::answers(answers);
-                let probe = probe_electrum(&backend, network);
-                assert!(!probe.ok && probe.detail.contains(why), "{}", probe.detail);
+                for (backend, network) in [
+                    (ChainBackend::local(url.clone(), place).unwrap(), wallet::Network::Bitcoin),
+                    (ChainBackend::regtest(url.clone()), wallet::Network::Regtest),
+                    (ChainBackend::direct_mainnet_acknowledged(url.clone(), true).unwrap(), wallet::Network::Bitcoin),
+                ] {
+                    fake_dns::answers(answers);
+                    let why = format!("{name}{why}");
+                    let err = ChainService::new(backend.clone(), network).err().expect(&why).to_string();
+                    assert!(err.contains(&why), "{err}");
+                    fake_dns::answers(answers);
+                    let probe = probe_electrum(&backend, network);
+                    assert!(!probe.ok && probe.detail.contains(&why), "{}", probe.detail);
+                }
             }
+            assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    /// A vault can come from another installation. An address that is wrong here is refused
+    /// when connecting, before any lookup: Docker's name outside the Docker version, and
+    /// loopback, which there is the container's own, inside it.
+    #[test]
+    fn a_saved_address_that_is_wrong_here_is_never_dialled() {
+        let (port, connections) = spawn_one_ping_electrum();
+        for (url, place, why) in [
+            (format!("tcp://127.0.0.1:{port}"), Place::DockerVersion, "127.0.0.1 is not this computer"),
+            (format!("tcp://host.docker.internal:{port}"), Place::Elsewhere, "'host.docker.internal' is a hostname"),
+        ] {
+            fake_dns::answers(&[&["127.0.0.1"], &["127.0.0.1"]]);
+            let backend = ChainBackend::local(url, place).expect("the status page still needs a backend");
+            let err = ChainService::new(backend.clone(), wallet::Network::Bitcoin).err().expect("refused").to_string();
+            assert!(err.contains(why), "{err}");
+            let probe = probe_electrum(&backend, wallet::Network::Bitcoin);
+            assert!(!probe.ok && probe.detail.contains(why), "{}", probe.detail);
+            assert_eq!(fake_dns::left(), 2, "nothing was looked up");
         }
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
@@ -1222,6 +1394,98 @@ mod tests {
         assert!(matches!(header_fetch_error("x".into(), &garbage), Error::Electrum(_)));
         let mixed = electrum_client::Error::AllAttemptsErrored(vec![timeout(), refused]);
         assert!(matches!(header_fetch_error("x".into(), &mixed), Error::Electrum(_)));
+    }
+
+    /// A socket read that ran into its timeout, as the OS reports it: "Resource temporarily
+    /// unavailable (os error 11)" on Linux, the same words with 35 on macOS.
+    fn read_timed_out() -> electrum_client::Error {
+        let eagain = if cfg!(target_os = "linux") { 11 } else { 35 };
+        electrum_client::Error::IOError(std::io::Error::from_raw_os_error(eagain))
+    }
+
+    #[test]
+    fn a_full_scan_that_timed_out_says_so_in_words() {
+        // What Leo read on his box (2026-12-18): the client gave up and listed the attempt.
+        let gave_up = electrum_client::Error::AllAttemptsErrored(vec![read_timed_out()]);
+        assert!(gave_up.to_string().contains("Resource temporarily unavailable (os error"), "{gave_up}");
+        let said = scan_error("full_scan", &gave_up, 60).to_string();
+        assert_eq!(
+            said,
+            "electrum backend error: the read server did not answer within 60 s (busy, still indexing, or unreachable)"
+        );
+    }
+
+    #[test]
+    fn a_sync_that_timed_out_says_so_in_words() {
+        // The reader thread hands a timed-out read on as a shared error; Windows and some
+        // TLS stacks say TimedOut where Linux says WouldBlock.
+        let shared = electrum_client::Error::SharedIOError(std::sync::Arc::new(std::io::Error::from(
+            std::io::ErrorKind::TimedOut,
+        )));
+        for e in [read_timed_out(), shared, electrum_client::Error::AllAttemptsErrored(vec![read_timed_out(), read_timed_out()])] {
+            let said = scan_error("sync", &e, 60).to_string();
+            assert!(said.contains("did not answer within 60 s"), "{said}");
+            assert!(!said.contains("Resource temporarily unavailable") && !said.contains("os error"), "{said}");
+        }
+        // The seconds are the connection's own, not a number written twice.
+        assert!(scan_error("sync", &read_timed_out(), 20).to_string().contains("did not answer within 20 s"));
+    }
+
+    #[test]
+    fn a_scan_that_failed_for_another_reason_keeps_that_reason() {
+        let refused = || {
+            electrum_client::Error::IOError(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "Connection refused (os error 111)",
+            ))
+        };
+        let protocol = || electrum_client::Error::Protocol(serde_json::json!({"code": 1, "message": "history too large"}));
+        assert_eq!(
+            scan_error("full_scan", &refused(), 60).to_string(),
+            "electrum backend error: full_scan: Connection refused (os error 111)"
+        );
+        let said = scan_error("sync", &protocol(), 60).to_string();
+        assert!(said.starts_with("electrum backend error: sync: ") && said.contains("history too large"), "{said}");
+        // Attempts that did not all time out: the other reason is the one worth reading.
+        for other in [refused(), protocol()] {
+            let mixed = electrum_client::Error::AllAttemptsErrored(vec![read_timed_out(), other]);
+            assert!(!scan_error("full_scan", &mixed, 60).to_string().contains("did not answer within"));
+        }
+        // A client that lists no attempt at all has not shown a timeout.
+        let none = electrum_client::Error::AllAttemptsErrored(vec![]);
+        assert!(!scan_error("full_scan", &none, 60).to_string().contains("did not answer within"));
+    }
+
+    /// Which scan failures can pass by themselves (paste-key-account 06): a timeout and a
+    /// connection that dropped mid-scan. Every other failure is final at once.
+    #[test]
+    fn only_a_timeout_or_a_dropped_connection_is_a_scan_that_was_interrupted() {
+        use std::io::ErrorKind;
+        let io = |kind: ErrorKind| electrum_client::Error::IOError(std::io::Error::from(kind));
+        // What the client reports when the server closes the connection mid-request, as
+        // the route test saw it: "unexpected EOF", listed as the one attempt.
+        let hung_up = electrum_client::Error::AllAttemptsErrored(vec![io(ErrorKind::UnexpectedEof)]);
+        let said = scan_error("full_scan", &hung_up, 60);
+        assert!(matches!(said, Error::ScanInterrupted(_)), "{said:?}");
+        assert!(said.to_string().starts_with("electrum backend error: full_scan: "), "its own reason stays: {said}");
+        let shared_reset = electrum_client::Error::SharedIOError(std::sync::Arc::new(std::io::Error::from(ErrorKind::ConnectionReset)));
+        let dropped_then_silent = electrum_client::Error::AllAttemptsErrored(vec![io(ErrorKind::BrokenPipe), read_timed_out()]);
+        for e in [io(ErrorKind::UnexpectedEof), io(ErrorKind::ConnectionReset), io(ErrorKind::ConnectionAborted),
+                  io(ErrorKind::BrokenPipe), shared_reset, dropped_then_silent, read_timed_out(),
+                  electrum_client::Error::AllAttemptsErrored(vec![read_timed_out()])] {
+            let said = scan_error("sync", &e, 60);
+            assert!(matches!(said, Error::ScanInterrupted(_)), "{e:?} → {said:?}");
+        }
+        let protocol = || electrum_client::Error::Protocol(serde_json::json!({"code": 1, "message": "history too large"}));
+        for e in [io(ErrorKind::ConnectionRefused), io(ErrorKind::HostUnreachable), protocol(),
+                  electrum_client::Error::InvalidResponse(serde_json::json!("zz")),
+                  electrum_client::Error::Message("wrong network".into()),
+                  electrum_client::Error::AllAttemptsErrored(vec![io(ErrorKind::UnexpectedEof), io(ErrorKind::ConnectionRefused)]),
+                  electrum_client::Error::AllAttemptsErrored(vec![read_timed_out(), protocol()]),
+                  electrum_client::Error::AllAttemptsErrored(vec![])] {
+            let said = scan_error("full_scan", &e, 60);
+            assert!(matches!(said, Error::Electrum(_)), "{e:?} → {said:?}");
+        }
     }
 
     #[test]

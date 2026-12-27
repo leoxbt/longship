@@ -1,0 +1,317 @@
+From 6e43eeceb63e006875ab79d72bd064b5574f397d Mon Sep 17 00:00:00 2001
+From: leoxbt <leoxbt@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:05:46 +0300
+Subject: [PATCH] bhwi: Trezor master fingerprint is read from an account key,
+ not the root key
+
+GetMasterFingerprint and SignTx asked the device for its root key
+(GetPublicKey with an empty path) only to learn the master fingerprint.
+Trezor firmware 2.13.1 makes the user confirm a warning before it exports a
+key at a path shorter than two levels ("A quantum computer could use this
+public key to reveal all keys derived from it."), so every signature and
+every fingerprint read stopped on that screen.
+
+Both commands now ask for the first native segwit account of the network in
+use, m/84'/0'/0' on mainnet and m/84'/1'/0' elsewhere, and take the
+fingerprint from the reply's root_fingerprint, which the device sends for a
+request at any path. No request for the root key is made then.
+
+A reply without root_fingerprint (old firmware) is followed by the request
+at the empty path, as before, and the fingerprint is taken from that reply:
+root_fingerprint if present, else the fingerprint of the root xpub. The
+account key's own fingerprint is never used.
+
+No other request in the Trezor code is at a path shorter than two levels:
+the PIN prompt already asks at m/44'/1'/0', and THP sends the interpreter's
+frames unchanged.
+
+Tests: both commands, on mainnet and on test networks, with and without
+root_fingerprint in the reply.
+---
+ bhwi/src/trezor/interpreter.rs | 193 ++++++++++++++++++++++++++++-----
+ 1 file changed, 167 insertions(+), 26 deletions(-)
+
+diff --git a/bhwi/src/trezor/interpreter.rs b/bhwi/src/trezor/interpreter.rs
+index 30be66d..fb857ff 100644
+--- a/bhwi/src/trezor/interpreter.rs
++++ b/bhwi/src/trezor/interpreter.rs
+@@ -86,8 +86,17 @@ pub struct TrezorDeviceInfo {
+     pub passphrase_protection: bool,
+ }
+ 
++/// Which key a master fingerprint request asks for.
++#[derive(Clone, Copy)]
++enum FingerprintSource {
++    /// An account key; the reply names the master fingerprint in `root_fingerprint`.
++    Account,
++    /// The root key itself, for a device whose reply has no `root_fingerprint`.
++    Root,
++}
++
+ enum PublicKeyKind {
+-    Fingerprint,
++    Fingerprint(FingerprintSource),
+     Xpub,
+ }
+ 
+@@ -109,7 +118,7 @@ enum State {
+     AwaitSetupFeatures(Box<SetupCtx>),
+     AwaitRestoreFeatures(Box<RestoreCtx>),
+     AwaitEntropyRequest([u8; 32]),
+-    AwaitSignKey(Box<Psbt>),
++    AwaitSignKey(Box<Psbt>, FingerprintSource),
+     AwaitTxRequest(Box<SignCtx>),
+     Finished(TrezorResponse),
+ }
+@@ -216,8 +225,9 @@ where
+                 api::get_features()
+             }
+             TrezorCommand::GetMasterFingerprint => {
+-                self.state = State::AwaitPublicKey(PublicKeyKind::Fingerprint);
+-                api::get_public_key(Vec::new(), false, btc::InputScriptType::Spendaddress, coin)
++                let source = FingerprintSource::Account;
++                self.state = State::AwaitPublicKey(PublicKeyKind::Fingerprint(source));
++                fingerprint_request(source, self.network)
+             }
+             TrezorCommand::GetXpub { address_n, display } => {
+                 self.state = State::AwaitPublicKey(PublicKeyKind::Xpub);
+@@ -297,8 +307,9 @@ where
+                 api::get_features()
+             }
+             TrezorCommand::SignTx(psbt) => {
+-                self.state = State::AwaitSignKey(psbt);
+-                api::get_public_key(Vec::new(), false, btc::InputScriptType::Spendaddress, coin)
++                let source = FingerprintSource::Account;
++                self.state = State::AwaitSignKey(psbt, source);
++                fingerprint_request(source, self.network)
+             }
+         };
+         Ok(T::from(bytes))
+@@ -390,12 +401,19 @@ where
+                 )
+                 .map_err(E::from)?;
+                 match kind {
+-                    PublicKeyKind::Fingerprint => {
+-                        let fingerprint = match pubkey.root_fingerprint {
+-                            Some(fingerprint) => Fingerprint::from(fingerprint.to_be_bytes()),
+-                            None => parse_xpub(&pubkey.xpub).map_err(E::from)?.fingerprint(),
+-                        };
+-                        TrezorResponse::MasterFingerprint(fingerprint)
++                    PublicKeyKind::Fingerprint(source) => {
++                        match master_fingerprint(&pubkey, *source).map_err(E::from)? {
++                            Some(fingerprint) => TrezorResponse::MasterFingerprint(fingerprint),
++                            None => {
++                                let source = FingerprintSource::Root;
++                                self.state =
++                                    State::AwaitPublicKey(PublicKeyKind::Fingerprint(source));
++                                return Ok(Some(T::from(fingerprint_request(
++                                    source,
++                                    self.network,
++                                ))));
++                            }
++                        }
+                     }
+                     PublicKeyKind::Xpub => {
+                         let xpub = parse_xpub(&pubkey.xpub).map_err(E::from)?;
+@@ -568,8 +586,9 @@ where
+                 .map_err(E::from)?;
+                 TrezorResponse::DeviceAction(true)
+             }
+-            State::AwaitSignKey(_) => {
+-                let State::AwaitSignKey(psbt) = core::mem::replace(&mut self.state, State::New)
++            State::AwaitSignKey(..) => {
++                let State::AwaitSignKey(psbt, source) =
++                    core::mem::replace(&mut self.state, State::New)
+                 else {
+                     unreachable!("state checked above")
+                 };
+@@ -580,9 +599,10 @@ where
+                     "reading master public key",
+                 )
+                 .map_err(E::from)?;
+-                let master_fp = match pubkey.root_fingerprint {
+-                    Some(fingerprint) => Fingerprint::from(fingerprint.to_be_bytes()),
+-                    None => parse_xpub(&pubkey.xpub).map_err(E::from)?.fingerprint(),
++                let Some(master_fp) = master_fingerprint(&pubkey, source).map_err(E::from)? else {
++                    let source = FingerprintSource::Root;
++                    self.state = State::AwaitSignKey(psbt, source);
++                    return Ok(Some(T::from(fingerprint_request(source, self.network))));
+                 };
+                 let tx = psbt.unsigned_tx.clone();
+                 let bytes = api::sign_tx(
+@@ -651,6 +671,42 @@ where
+     }
+ }
+ 
++/// The `GetPublicKey` that reads the master fingerprint.
++///
++/// Firmware 2.13.1 and later makes the user confirm a warning before it exports the root
++/// key, so the first request is for the first native segwit account of the network
++/// (m/84'/coin'/0'), a key wallets export anyway. Every reply carries `root_fingerprint`
++/// whatever the path. The root key is asked for only when a reply came without it.
++fn fingerprint_request(source: FingerprintSource, network: Network) -> Vec<u8> {
++    let coin_type = match network {
++        Network::Bitcoin => 0,
++        _ => 1,
++    };
++    let (address_n, script_type) = match source {
++        FingerprintSource::Account => (
++            vec![0x8000_0054, 0x8000_0000 | coin_type, 0x8000_0000],
++            btc::InputScriptType::Spendwitness,
++        ),
++        FingerprintSource::Root => (Vec::new(), btc::InputScriptType::Spendaddress),
++    };
++    api::get_public_key(address_n, false, script_type, coin_name(network))
++}
++
++/// The master fingerprint a reply gives, or `None` when the root key has to be asked for:
++/// the fingerprint of an account key is not the master fingerprint.
++fn master_fingerprint(
++    pubkey: &btc::PublicKey,
++    source: FingerprintSource,
++) -> Result<Option<Fingerprint>, TrezorError> {
++    if let Some(fingerprint) = pubkey.root_fingerprint {
++        return Ok(Some(Fingerprint::from(fingerprint.to_be_bytes())));
++    }
++    match source {
++        FingerprintSource::Account => Ok(None),
++        FingerprintSource::Root => Ok(Some(parse_xpub(&pubkey.xpub)?.fingerprint())),
++    }
++}
++
+ fn check_pin_needed(features: &mgmt::Features) -> Result<(), TrezorError> {
+     if !features.pin_protection.unwrap_or(false) {
+         return Err(TrezorError::AlreadyUnlocked(TrezorError::NO_PIN_NEEDED));
+@@ -1875,16 +1931,52 @@ mod tests {
+         }
+     }
+ 
+-    #[test]
+-    fn get_master_fingerprint_reads_root_fingerprint() {
+-        let mut interp = Interp::default();
+-        let transmit = interp.start(Command::GetMasterFingerprint).unwrap();
++    /// The BIP32 test vector 1 master key; its fingerprint is 3442193e.
++    const ROOT_XPUB: &str = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
++
++    /// m/84'/0'/0' and m/84'/1'/0'.
++    const MAINNET_ACCOUNT: [u32; 3] = [0x8000_0054, 0x8000_0000, 0x8000_0000];
++    const TESTNET_ACCOUNT: [u32; 3] = [0x8000_0054, 0x8000_0001, 0x8000_0000];
++
++    fn public_key_request(transmit: Transmit) -> btc::GetPublicKey {
+         let (msg_type, msg): (u16, btc::GetPublicKey) = decode_transmit(transmit);
+         assert_eq!(msg_type, MessageType::GetPublicKey as u16);
+-        assert!(msg.address_n.is_empty());
++        assert_eq!(msg.show_display, Some(false));
++        msg
++    }
++
++    fn sign_command() -> Command {
++        let tx = Transaction {
++            version: bitcoin::transaction::Version::TWO,
++            lock_time: bitcoin::absolute::LockTime::ZERO,
++            input: vec![bitcoin::TxIn::default()],
++            output: vec![bitcoin::TxOut {
++                value: bitcoin::Amount::from_sat(1_000),
++                script_pubkey: p2pkh_script(test_key(0)),
++            }],
++        };
++        Command::SignTx(Psbt::from_unsigned_tx(tx).unwrap(), None)
++    }
++
++    fn sign_tx_request(transmit: Transmit) -> btc::SignTx {
++        let (msg_type, msg): (u16, btc::SignTx) = decode_transmit(transmit);
++        assert_eq!(msg_type, MessageType::SignTx as u16);
++        msg
++    }
+ 
++    #[test]
++    fn get_master_fingerprint_asks_for_an_account_key_and_reads_root_fingerprint() {
++        let mut interp = Interp::default();
++        let msg = public_key_request(interp.start(Command::GetMasterFingerprint).unwrap());
++        assert_eq!(msg.address_n, MAINNET_ACCOUNT);
++        assert_eq!(msg.coin_name.as_deref(), Some("Bitcoin"));
++
++        // The account key's own fingerprint is not the answer: root_fingerprint is.
+         let reply = framed(MessageType::PublicKey, &public_key(XPUB, Some(0x1a2b_3c4d)));
+-        assert!(interp.exchange(reply).unwrap().is_none());
++        assert!(
++            interp.exchange(reply).unwrap().is_none(),
++            "no request for the root key follows"
++        );
+         match interp.end().unwrap() {
+             Response::MasterFingerprint(fingerprint) => {
+                 assert_eq!(fingerprint, Fingerprint::from([0x1a, 0x2b, 0x3c, 0x4d]))
+@@ -1894,18 +1986,67 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn get_master_fingerprint_falls_back_to_xpub() {
++    fn get_master_fingerprint_uses_the_coin_type_of_the_network() {
++        for network in [Network::Testnet, Network::Signet, Network::Regtest] {
++            let mut interp = Interp::default().with_network(network);
++            let msg = public_key_request(interp.start(Command::GetMasterFingerprint).unwrap());
++            assert_eq!(msg.address_n, TESTNET_ACCOUNT, "{network}");
++        }
++    }
++
++    #[test]
++    fn get_master_fingerprint_falls_back_to_the_root_key() {
+         let mut interp = Interp::default();
+         interp.start(Command::GetMasterFingerprint).unwrap();
++
++        // No root_fingerprint in the reply: the root key is asked for, as before.
+         let reply = framed(MessageType::PublicKey, &public_key(XPUB, None));
++        let msg = public_key_request(interp.exchange(reply).unwrap().expect("root key request"));
++        assert!(msg.address_n.is_empty());
++
++        let reply = framed(MessageType::PublicKey, &public_key(ROOT_XPUB, None));
+         assert!(interp.exchange(reply).unwrap().is_none());
+-        let expected = Xpub::from_str(XPUB).unwrap().fingerprint();
+         match interp.end().unwrap() {
+-            Response::MasterFingerprint(fingerprint) => assert_eq!(fingerprint, expected),
++            Response::MasterFingerprint(fingerprint) => {
++                assert_eq!(fingerprint, Fingerprint::from([0x34, 0x42, 0x19, 0x3e]))
++            }
+             _ => panic!("expected master fingerprint response"),
+         }
+     }
+ 
++    #[test]
++    fn sign_tx_asks_for_an_account_key_then_starts_signing() {
++        let mut interp = Interp::default();
++        let msg = public_key_request(interp.start(sign_command()).unwrap());
++        assert_eq!(msg.address_n, MAINNET_ACCOUNT);
++
++        let reply = framed(MessageType::PublicKey, &public_key(XPUB, Some(0x1a2b_3c4d)));
++        let msg = sign_tx_request(interp.exchange(reply).unwrap().expect("sign tx"));
++        assert_eq!((msg.inputs_count, msg.outputs_count), (1, 1));
++        assert_eq!(msg.coin_name.as_deref(), Some("Bitcoin"));
++    }
++
++    #[test]
++    fn sign_tx_uses_the_coin_type_of_the_network() {
++        let mut interp = Interp::default().with_network(Network::Testnet);
++        let msg = public_key_request(interp.start(sign_command()).unwrap());
++        assert_eq!(msg.address_n, TESTNET_ACCOUNT);
++    }
++
++    #[test]
++    fn sign_tx_falls_back_to_the_root_key_then_starts_signing() {
++        let mut interp = Interp::default();
++        interp.start(sign_command()).unwrap();
++
++        let reply = framed(MessageType::PublicKey, &public_key(XPUB, None));
++        let msg = public_key_request(interp.exchange(reply).unwrap().expect("root key request"));
++        assert!(msg.address_n.is_empty());
++
++        let reply = framed(MessageType::PublicKey, &public_key(ROOT_XPUB, None));
++        let msg = sign_tx_request(interp.exchange(reply).unwrap().expect("sign tx"));
++        assert_eq!((msg.inputs_count, msg.outputs_count), (1, 1));
++    }
++
+     #[test]
+     fn sign_message_encodes_the_request_then_splits_the_signature() {
+         let mut interp = Interp::default().with_network(Network::Testnet);
+-- 
+2.55.0
+

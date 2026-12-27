@@ -93,10 +93,12 @@ pub fn spawn(state: Arc<AppState>, interval: Duration) {
             let idle_gap = now_unix().saturating_sub(last_beat_end);
             let downtime = (idle_gap > downtime_threshold_secs(interval)).then_some(idle_gap);
             let st = state.clone();
+            state.set_beat_running(true);
             let beat_result = tokio::task::spawn_blocking(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| beat(&st, interval, downtime)))
             })
             .await;
+            state.set_beat_running(false);
             last_beat_end = now_unix();
             // D122: a vault sending in the background closes itself once its plan has
             // nothing left that the scheduler can do alone (settled, or waiting for you).
@@ -242,6 +244,7 @@ pub(crate) struct BeatOutcome {
 /// sleep) — surfaced in the audit trail and folded into the catch-up event.
 fn beat(state: &Arc<AppState>, interval: Duration, downtime: Option<u64>) -> Result<(), String> {
     let generation = state.generation();
+    state.trail_beat_started();
     let result = run_beat(state, BeatMode::Heartbeat { interval, downtime });
     if let Ok(out) = &result {
         for p in &out.problems {
@@ -267,6 +270,11 @@ fn end_beat_trail(state: &Arc<AppState>, generation: u64, beat_ok: Option<bool>)
     }
     crate::trail::flush(state, false);
 }
+
+/// D176: a beat that has run longer than this counts as stuck, not as slow. A slow node made
+/// beats of about ten minutes; every request in a beat has its own timeout, so half an hour
+/// is far past what a node that still answers now and then can cause.
+pub(crate) const BEAT_STUCK_SECS: u64 = 30 * 60;
 
 /// The manual tick (`POST /engine/tick`): the whole beat run by hand (post-remediation M5 —
 /// it used to run the broadcast pass alone, so a `--tick-secs 0` migration could never
@@ -512,7 +520,13 @@ fn run_beat(state: &Arc<AppState>, mode: BeatMode) -> Result<BeatOutcome, String
     // reconcile needs NO network — a confirmed tx (txid matched to a block) has consumed
     // its inputs by definition — and is idempotent, so re-running it every beat makes the
     // release crash-safe by construction.
-    prune_confirmed_inputs(&store);
+    if prune_confirmed_inputs(&store) > 0 {
+        // A scan that read those coins before the spend confirmed must not write them back (D155).
+        // The open vault's rows were removed: it is named by this store, not by the beat's start.
+        if let Ok(open_vault) = store.vault_uuid() {
+            state.coin_list.changed_outside_a_scan(&open_vault);
+        }
+    }
 
     // --- 4. prune the audit trail (unbounded growth otherwise; encrypted at rest, so this
     // is hygiene not confidentiality): keep the newest EVENTS_KEEP events; drop PSBT blobs
@@ -3164,7 +3178,7 @@ fn settle_confirm_pass(
                 continue;
             }
         };
-        let spenders: Vec<Vec<String>> = inputs
+        let mut spenders: Vec<Vec<String>> = inputs
             .iter()
             .map(|op| {
                 let mut all: Vec<String> = Vec::new();
@@ -3174,6 +3188,21 @@ fn settle_confirm_pass(
                 all
             })
             .collect();
+        // A competitor's block counts only under the same tie as our own (R2): bdk's
+        // anchor for it, verified against the header chain — never a raw height from a
+        // header nobody checked. The "provably dead — release it" prompt this feeds must
+        // not be raised by a forged anchor (the release itself re-proves it at depth).
+        let foreign_height = |txid: &str| match anchor_check(tx_anchor(&sync.wallets, txid), headers) {
+            AnchorCheck::Verified { height, .. } => Some(height),
+            _ => None,
+        };
+        // Several coins can have different competitors. A confirmed one is what makes ours
+        // dead, whichever coin it spends, so it is the one the decision names.
+        let unconfirmed = |t: &String| t == &our_txid || foreign_height(t).is_none();
+        for of_one_coin in spenders.iter_mut() {
+            of_one_coin.sort_by_key(unconfirmed);
+        }
+        spenders.sort_by_key(|of_one_coin| of_one_coin.iter().all(unconfirmed));
         let decision = confirm_decision(&our_txid, anchor, tip, &spenders);
         // Fail closed (F4 / M8): no confirmation on a beat whose header check failed; no
         // reorg demotion unless a VERIFIED, complete, coherent chain view lost the anchor.
@@ -3226,14 +3255,6 @@ fn settle_confirm_pass(
                 summary.contested += 1;
             }
         }
-        // A competitor's block counts only under the same tie as our own (R2): bdk's
-        // anchor for it, verified against the header chain — never a raw height from a
-        // header nobody checked. The "provably dead — release it" prompt this feeds must
-        // not be raised by a forged anchor (the release itself re-proves it at depth).
-        let foreign_height = |txid: &str| match anchor_check(tx_anchor(&sync.wallets, txid), headers) {
-            AnchorCheck::Verified { height, .. } => Some(height),
-            _ => None,
-        };
         match settle_watched_tx(&store, &engine, id, prior, &our_txid, decision, depth, &foreign_height) {
             WatchOutcome::Confirmed => summary.confirmed += 1,
             WatchOutcome::Confirming | WatchOutcome::ConflictWon => summary.confirming += 1,
@@ -3316,10 +3337,12 @@ struct OldWalletSync {
 /// visible, not just wpkh), verify the server's headers — over a window reaching down to
 /// the deepest block anchor among `watched_txids` (H1) — upsert the found UTXOs into the
 /// store with their REAL script type, and — when every scan succeeded — prune rows that
-/// left the live set under the note-12/57 safety rules ([`prune_spent_utxos`]).
+/// left the live set under the note-12/57 safety rules. The write is
+/// [`crate::source_coins::CoinList::record`] (D155): it is not made when the coin list was
+/// brought up to date while this scan read; the beat then goes on with what it read.
 /// Network I/O — call WITHOUT the store lock held.
 fn sync_old_wallet(state: &Arc<AppState>, watched_txids: &[String]) -> Result<OldWalletSync, String> {
-    let (descriptors, vault_uuid): (Vec<(String, String, i64)>, String) = {
+    let (descriptors, vault_uuid, memory): (Vec<(String, String, i64)>, String, Arc<chain::ScanMemory>) = {
         let store = state.store_guard().map_err(|e| e.message)?;
         let vault_uuid = store.vault_uuid().map_err(|e| e.to_string())?;
         // Only the ACTIVE old-wallet set is a scan target (F1: superseded imports are
@@ -3330,16 +3353,22 @@ fn sync_old_wallet(state: &Arc<AppState>, watched_txids: &[String]) -> Result<Ol
         let rows: Vec<(String, String, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|e| e.to_string())?
             .filter_map(|r| r.ok()).collect();
-        (rows, vault_uuid)
+        // Taken under the store guard the rows were read with: this vault session's own.
+        (rows, vault_uuid, state.scan_memory())
     };
     let network = state.network();
     let svc = chain_service(state)?;
+    // The scan's place in the order of writes (D155), taken as it begins to read.
+    let source: Vec<i64> = descriptors.iter().map(|(_, _, id)| *id).collect();
+    let reading = state.coin_list.begin_reading(&vault_uuid, &source);
     let mut wallets = Vec::new();
     let mut utxo_rows: Vec<(i64, String, wallet::LocalUtxo)> = Vec::new();
     let mut failed = Vec::new();
     for (desc, script_type, wallet_id) in descriptors {
         let mut w = wallet::WatchWallet::from_descriptor(&desc, network).map_err(|e| e.to_string())?;
-        match svc.full_scan_wallet(&mut w) {
+        // Only what cannot change is remembered between beats (D176); the wallet is built
+        // anew and every address is asked about, so what is decided is what the server says.
+        match svc.full_scan_wallet_remembering(&mut w, &memory, || ()) {
             Ok(utxos) => {
                 utxo_rows.extend(utxos.into_iter().map(|u| (wallet_id, script_type.clone(), u)));
                 wallets.push(w);
@@ -3363,6 +3392,9 @@ fn sync_old_wallet(state: &Arc<AppState>, watched_txids: &[String]) -> Result<Ol
     let headers = headers.map_err(|e| e.to_string());
     let live: std::collections::HashSet<String> = utxo_rows.iter().map(|(_, _, u)| u.outpoint.clone()).collect();
 
+    // Only a complete scan may say what was spent; read before the lock (one walk per wallet).
+    let spent = all_scans_ok.then(|| crate::source_coins::spent_coins(&wallets));
+
     // Upsert into the store (short lock) so the UI's UTXO list is fresh. Enrichment fields
     // (is_change, confirmation height/time) ride along; address_history_count does NOT —
     // that's an extra electrum round-trip per beat (chatter over Tor for data that only
@@ -3371,117 +3403,30 @@ fn sync_old_wallet(state: &Arc<AppState>, watched_txids: &[String]) -> Result<Ol
     // Audit F2 / §7 note 8: the scan ran lock-free; the vault open NOW must be the one the
     // descriptors came from, or these coins belong to a different vault. The confirm pass
     // that called us aborts too (its watch lists were read from the origin vault).
-    if store.vault_uuid().map_err(|e| e.to_string())? != vault_uuid {
-        return Err("the open vault changed during the scheduler's scan — results dropped".into());
-    }
-    upsert_utxos(&store, &utxo_rows);
-    // Prune what left the live set — ONLY against a complete live set (§7 note 30 unified
-    // with the route sync; the note-12/57 rules live in prune_spent_utxos).
-    if all_scans_ok {
-        let spender_seen = |op: &str| wallets.iter().any(|w| !w.spending_txs_of(op).is_empty());
-        prune_spent_utxos(&store, &live, &spender_seen);
-    } else {
+    // The one write (D155): upsert, and prune what left the live set — ONLY against a
+    // complete live set (§7 note 30 unified with the route sync; the note-12/57 rules live
+    // with the write). A list that changed while this scan read, or a replaced source, is
+    // not written over: the beat goes on with what it read, which is all it decides from.
+    use crate::source_coins::NotRecorded;
+    if !all_scans_ok {
         tracing::warn!("skipping spent-UTXO prune: at least one descriptor scan failed this beat");
     }
-    Ok(OldWalletSync { live, wallets, all_scans_ok, failed, headers, headers_unreachable })
-}
-
-/// Upsert scanned UTXOs (`(wallet_id, script_type, utxo)`) with their enrichment fields.
-/// Shared by the scheduler's sync and the route sync so both record the same shape.
-pub(crate) fn upsert_utxos(store: &store::Store, rows: &[(i64, String, wallet::LocalUtxo)]) {
-    // D50 (diff-review M2) defense in depth: a row may only hang off an ACTIVE wallet. A
-    // scan that outlived a source replace (route or beat) must not resurrect the
-    // superseded key's coins — nor re-anchor a same-key coin back onto its retired id.
-    // Fails closed: an unreadable wallet table refuses every row.
-    let active: std::collections::HashSet<i64> = store.conn()
-        .prepare("SELECT id FROM wallets WHERE active = 1")
-        .and_then(|mut s| s.query_map([], |r| r.get(0)).map(|it| it.filter_map(|r| r.ok()).collect()))
-        .unwrap_or_default();
-    for (wallet_id, script_type, u) in rows {
-        if !active.contains(wallet_id) {
-            tracing::warn!(wallet_id, "upsert refused: wallet no longer active (source replaced during the scan)");
-            continue;
+    match state.coin_list.record(&store, &reading, &utxo_rows, spent.as_ref()) {
+        Ok(_) => {}
+        Err(NotRecorded::VaultChanged) => {
+            return Err("the open vault changed during the scheduler's scan — results dropped".into());
         }
-        let _ = store.conn().execute(
-            "INSERT INTO utxos (outpoint, wallet_id, address, script_type, amount_sats, confirmations,
-                                is_change, confirmed_height, confirmed_at_ts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(outpoint) DO UPDATE SET wallet_id=excluded.wallet_id, amount_sats=excluded.amount_sats, confirmations=excluded.confirmations, script_type=excluded.script_type,
-                 is_change=excluded.is_change, confirmed_height=excluded.confirmed_height, confirmed_at_ts=excluded.confirmed_at_ts",
-            rusqlite::params![u.outpoint, wallet_id, u.address, script_type, u.amount_sats, u.confirmations,
-                              u.is_change, u.confirmed_height, u.confirmed_at_ts],
-        );
+        Err(NotRecorded::Unreadable(e)) => return Err(e),
+        Err(NotRecorded::SourceChanged) => {
+            tracing::warn!("the source wallet was replaced during the beat's scan — its coin list was not recorded");
+        }
+        Err(NotRecorded::ListChanged) => {
+            log(&store, "wallet.scan_not_recorded", BEAT_SCAN_NOT_RECORDED);
+            tracing::info!("the coin list changed during the beat's scan — its list was not recorded");
+        }
     }
-}
-
-/// What a prune pass did.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct PruneOutcome {
-    /// Unclaimed rows deleted because the scan SAW a spender of their outpoint.
-    pub deleted: usize,
-    /// Claimed rows that left the live set but were KEPT (their planned tx is not
-    /// confirmed at depth — the row is released by the confirmed-input prune, a reset, or
-    /// the completion archive, never by a scan).
-    pub kept_claimed: usize,
-    /// The scan was refused as authoritative for at least one coin: an unclaimed coin
-    /// vanished from the live set with NO spending transaction in the scanned history,
-    /// which is what a lying, lagging, or wrong-network server looks like. Nothing was
-    /// deleted for those coins; `chain.scan_suspicious` names them.
-    pub suspicious: bool,
-}
-
-/// Delete store UTXO rows that are no longer live on-chain, under the safety rules from
-/// audit §7 notes 12/30/57 — shared by the scheduler's sync and the manual sync route.
-/// `spender_seen(outpoint)` answers whether the scan observed a transaction spending it.
-///
-/// - a row CLAIMED by a planned tx (`spent_in_plan = 1`) is never deleted by a scan. Its
-///   spending tx may merely be in the mempool (note 12 — the retry path still needs the
-///   amount row), or the scan may be lying (note 57 — deleting the row would also drop
-///   the claim and let the coin be planned twice). Claimed rows are released only by
-///   [`prune_confirmed_inputs`] (txid-matched confirmation at depth), a plan reset, or
-///   the completion archive;
-/// - an UNCLAIMED row that left the live set is deleted only when the scan can EXPLAIN
-///   why — it saw a transaction spending that outpoint (a coin spent elsewhere, note 30).
-///   A coin that simply vanished — no spender in the history — is a server that hid
-///   history (an empty-but-"successful" scan, note 57), not a spend: the row is kept and
-///   `chain.scan_suspicious` says so.
-pub(crate) fn prune_spent_utxos(
-    store: &store::Store,
-    live: &std::collections::HashSet<String>,
-    spender_seen: &dyn Fn(&str) -> bool,
-) -> PruneOutcome {
-    let rows: Vec<(String, i64)> = store
-        .conn()
-        .prepare("SELECT outpoint, spent_in_plan FROM utxos")
-        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.filter_map(|r| r.ok()).collect()))
-        .unwrap_or_default();
-    let kept_claimed = rows.iter().filter(|(op, c)| *c == 1 && !live.contains(op)).count();
-    let (explained, unexplained): (Vec<&String>, Vec<&String>) = rows
-        .iter()
-        .filter(|(op, c)| *c == 0 && !live.contains(op))
-        .map(|(op, _)| op)
-        .partition(|op| spender_seen(op));
-    let mut deleted = 0usize;
-    for op in &explained {
-        deleted += store
-            .conn()
-            .execute("DELETE FROM utxos WHERE outpoint = ?1 AND spent_in_plan = 0", rusqlite::params![op])
-            .unwrap_or(0);
-    }
-    if deleted > 0 {
-        log(store, "wallet.utxos_pruned", &format!(
-            "{deleted} unclaimed coin(s) were spent elsewhere (a spending transaction is in the scanned history) and were removed: {}",
-            explained.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
-        tracing::info!(deleted, kept_claimed, "pruned spent unclaimed utxo rows");
-    }
-    let suspicious = !unexplained.is_empty();
-    if suspicious {
-        log_once(store, "chain.scan_suspicious", &format!(
-            "a successful scan no longer shows {} previously known unclaimed coin(s) on the source wallet but shows NO transaction spending them: {} — treated as NOT authoritative (a lying, lagging, or wrong-network server looks exactly like this); the rows were kept. If the coins really were spent elsewhere, the spend appears in the next honest scan and the rows are removed then",
-            unexplained.len(), unexplained.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
-        tracing::warn!(unexplained = unexplained.len(), "scan hid known coins without a spender — refusing to prune them (suspicious)");
-    }
-    PruneOutcome { deleted, kept_claimed, suspicious }
+    drop(store);
+    Ok(OldWalletSync { live, wallets, all_scans_ok, failed, headers, headers_unreachable })
 }
 
 /// Every tx of `plan_id` is `confirmed` (at depth) and there is at least one.
@@ -3676,6 +3621,11 @@ pub(crate) fn verify_plan_completion(state: &Arc<AppState>, plan_id: i64) -> Res
     if store.vault_uuid().map_err(|e| e.to_string())? != vault_uuid {
         return Err("the open vault changed during completion verification — result dropped".into());
     }
+    let key_visible = if verified {
+        crate::key_visible_result::of_finished_plan(&store, network, plan_id).map_err(|e| e.message)?
+    } else {
+        None // nothing is claimed about a move that is not proven
+    };
     let now = now_unix() as i64;
     let record = serde_json::json!({
         "status": if verified { "verified" } else { "failed" },
@@ -3686,6 +3636,7 @@ pub(crate) fn verify_plan_completion(state: &Arc<AppState>, plan_id: i64) -> Res
         "outputs_checked": outputs_total,
         "proof": "txid-inclusion",
         "source_residual_sats": source_residual_sats,
+        "key_visible": key_visible,
         "migrated_inputs_still_live": still_live,
         "unverified_outputs": unverified_outputs,
         "problems": problems,
@@ -4008,6 +3959,15 @@ pub(crate) fn log_event(store: &store::Store, kind: &str, detail: &str) {
     log(store, kind, detail);
 }
 
+/// The same, written only when no line of this kind with this detail is in the trail yet.
+pub(crate) fn log_event_once(store: &store::Store, kind: &str, detail: &str) {
+    log_once(store, kind, detail);
+}
+
+/// The trail line of a beat whose scan was not recorded (D155).
+const BEAT_SCAN_NOT_RECORDED: &str =
+    "the beat's scan ended after the coin list had changed — its list was not recorded; the beat went on with what it read";
+
 /// The scheduler's clock, for integration tests.
 #[doc(hidden)]
 pub fn now_unix_for_tests() -> u64 {
@@ -4315,54 +4275,6 @@ mod tests {
             settle_watched_tx(&store, &live, id, engine::TxState::Broadcasting, OUR, in_block(1, 9), 1, &|_| None),
             WatchOutcome::Confirmed
         );
-    }
-
-    /// §7 notes 12/30/57: a scan prune never deletes a CLAIMED row (its tx may be merely
-    /// in the mempool, or the scan may be lying); prunes an unclaimed row that left the
-    /// live set only when the scan SAW its spender (spent elsewhere); and keeps — flagging
-    /// as suspicious — an unclaimed coin that vanished with no spender in the history
-    /// (an empty-but-"successful" scan).
-    #[test]
-    fn prune_keeps_claimed_rows_and_refuses_unexplained_disappearances() {
-        use std::collections::HashSet;
-        let (_dir, store) = test_store();
-        seed_signed_overlapping(&store, 1_700_000_000, 1); // seed0:0 claimed by a signed tx
-        for op in ["free1:0", "free2:0"] {
-            store.conn().execute(
-                "INSERT INTO utxos (outpoint, wallet_id, address, script_type, amount_sats, confirmations)
-                 VALUES (?1, 1, 'a', 'wpkh', 1000, 5)", [op]).unwrap();
-        }
-        let rows = || -> i64 { store.conn().query_row("SELECT count(*) FROM utxos", [], |r| r.get(0)).unwrap() };
-        let no_spender = |_: &str| false;
-
-        // Malicious/empty scan: every coin vanished, no spender seen → nothing deleted.
-        let out = super::prune_spent_utxos(&store, &HashSet::new(), &no_spender);
-        assert_eq!(out, super::PruneOutcome { deleted: 0, kept_claimed: 1, suspicious: true });
-        assert_eq!(rows(), 3);
-        assert_eq!(event_count(&store, "chain.scan_suspicious"), 1);
-        super::prune_spent_utxos(&store, &HashSet::new(), &no_spender);
-        assert_eq!(event_count(&store, "chain.scan_suspicious"), 1, "logged once per detail");
-
-        // free2 spent elsewhere WITH its spender in the history → pruned; the claimed row
-        // whose outpoint is ALSO absent (its tx is in the mempool) is kept, claim intact —
-        // even though the scan saw a spender for it (ours).
-        let live: HashSet<String> = ["free1:0".to_string()].into();
-        let out = super::prune_spent_utxos(&store, &live, &|_| true);
-        assert_eq!(out, super::PruneOutcome { deleted: 1, kept_claimed: 1, suspicious: false });
-        assert_eq!(rows(), 2);
-        let claimed: i64 = store.conn().query_row(
-            "SELECT spent_in_plan FROM utxos WHERE outpoint='seed0:0'", [], |r| r.get(0)).unwrap();
-        assert_eq!(claimed, 1, "claimed row survives with its claim");
-        assert_eq!(event_count(&store, "wallet.utxos_pruned"), 1);
-
-        // free1 vanishes without a spender → kept + suspicious; the same scan explaining
-        // it later (spender seen) → pruned.
-        let out = super::prune_spent_utxos(&store, &HashSet::new(), &no_spender);
-        assert_eq!(out, super::PruneOutcome { deleted: 0, kept_claimed: 1, suspicious: true });
-        assert_eq!(rows(), 2);
-        let out = super::prune_spent_utxos(&store, &HashSet::new(), &|op| op == "free1:0");
-        assert_eq!(out, super::PruneOutcome { deleted: 1, kept_claimed: 1, suspicious: false });
-        assert_eq!(rows(), 1, "only the claimed row remains");
     }
 
     /// §7 note 17: the audit-trail prune never deletes a SIGNED blob — only unsigned

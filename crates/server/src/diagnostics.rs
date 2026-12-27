@@ -28,7 +28,7 @@ pub(crate) const KEEP: &[&str] = &[
     // The app's own errors and warnings, what it refused or failed, what the page hit.
     "log.error", "log.warn", "api.refused", "api.failed", "ui.error", "ui.error_shown",
     // Sessions and the heartbeat.
-    "vault.opened", "vault.locked", "vault.log_exported", "app.digest",
+    "vault.opened", "vault.locked", "vault.log_exported", "vault.backup_downloaded", "app.digest",
     // D122: the screen locked while the plan sends in the background, and opened again.
     "vault.screen_locked", "vault.screen_unlocked",
     // D123: the key saved on the box so the plan keeps sending after a restart, and the
@@ -65,6 +65,12 @@ pub(crate) const KEEP: &[&str] = &[
     "plan.fee_fallback", "plan.fee_warning", "plan.fee_clamped", "plan.fee_floored",
     "plan.freshness_unchecked", "plan.verification_failed", "plan.reset", "plan.redraw",
     "wallet.sync_failed",
+    // paste-key-account 06: a source scan's first try got no answer or lost its connection
+    // and a second try began: the script type and the reason, no address.
+    "wallet.sync_second_try",
+    // D155: a scan's list was not recorded because the coin list had changed while it
+    // read. Who scanned (the user or the beat), nothing else.
+    "wallet.scan_not_recorded",
     // Decision #20 (D118): a multisig source was imported — the policy shape (`threshold`,
     // `n`) only. Its per-transaction signatures (`tx.partially_signed`) are left out.
     "wallet.imported_multisig_source",
@@ -90,7 +96,7 @@ const LEFT_OUT: &[&str] = &[
     "tx.confirming", "tx.confirmed", "tx.reconfirmed", "tx.conflict_won", "tx.retried",
     "plan.generated", "plan.reviewed", "plan.started", "plan.rescheduled", "plan.repaced", "plan.selection",
     "plan.whole_coins", "plan.dust_skipped", "plan.stale_addresses_skipped",
-    "plan.unconfirmed_skipped", "plan.verified", "plan.complete", "plan.completed",
+    "plan.unconfirmed_skipped", "plan.address_split", "plan.verified", "plan.complete", "plan.completed",
     "scheduler.broadcast", "scheduler.confirmed", "engine.spent_inputs_pruned",
     "wallet.imported", "wallet.imported_trezor", "wallet.replaced", "wallet.discover",
     "wallet.synced", "wallet.utxos_pruned", "wallet.same_fingerprint", "wallet.multisig_verified",

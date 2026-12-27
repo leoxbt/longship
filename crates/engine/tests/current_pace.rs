@@ -29,7 +29,7 @@ fn test_store() -> (tempfile::TempDir, Store) {
 /// A plan made at pace 2 on the store's three coins, every send signed, then started.
 fn started_plan(engine: &Engine) -> i64 {
     let utxos: Vec<InputUtxo> = (0..3)
-        .map(|i| InputUtxo { outpoint: format!("op{i}:0"), amount_sats: 150_000, script_type: ScriptType::Wpkh, confirmations: 10 })
+        .map(|i| InputUtxo { address: None, outpoint: format!("op{i}:0"), amount_sats: 150_000, script_type: ScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() })
         .collect();
     let mut addrs = VecAddressSource::new((0..24).map(|i| format!("bc1qdst{i}")).collect());
     let plan_id = engine::generate_and_commit(engine, &utxos, &mut addrs, Dial::new(2).unwrap(),

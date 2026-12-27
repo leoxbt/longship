@@ -178,6 +178,12 @@ pub struct TrailState {
     period_start: u64,
     beats: u64,
     beats_failed: u64,
+    /// When the beat that is running now began (D176): this session's accounting, gone with
+    /// it; liveness has its own (`AppState::beat_running_since`).
+    beat_started: Option<u64>,
+    /// Seconds of this period spent inside beats that ended, and the longest of those beats.
+    beat_secs: u64,
+    slowest_beat_secs: u64,
     unauthorized: u64,
     log_rows: u64,
     log_suppressed: u64,
@@ -205,15 +211,41 @@ impl TrailState {
         *self = TrailState {
             recent: std::mem::take(&mut self.recent),
             last_probe: self.last_probe,
+            beat_started: self.beat_started,
             ..TrailState::starting(now)
         };
+    }
+
+    /// Seconds of this period spent inside beats, and the longest beat, up to `now`: the beat
+    /// that is still running counts for the part of it that has passed.
+    fn time_in_beats(&self, now: u64) -> (u64, u64) {
+        match self.beat_started {
+            Some(began) => (
+                self.beat_secs + now.saturating_sub(began.max(self.period_start)),
+                self.slowest_beat_secs.max(now.saturating_sub(began)),
+            ),
+            None => (self.beat_secs, self.slowest_beat_secs),
+        }
+    }
+
+    fn end_beat(&mut self, now: u64) {
+        (self.beat_secs, self.slowest_beat_secs) = self.time_in_beats(now);
+        self.beat_started = None;
     }
 }
 
 impl AppState {
+    /// One scheduler beat begins: the digest counts how long beats take (D176).
+    pub(crate) fn trail_beat_started(&self) {
+        if let Ok(mut t) = self.trail.lock() {
+            t.beat_started = Some(now_unix());
+        }
+    }
+
     /// One scheduler beat finished (`ok` = it ran to completion without an error).
     pub(crate) fn trail_beat(&self, ok: bool) {
         if let Ok(mut t) = self.trail.lock() {
+            t.end_beat(now_unix());
             if ok {
                 t.beats += 1;
             } else {
@@ -315,11 +347,12 @@ pub(crate) fn flush_into(state: &AppState, store: &store::Store, now: u64, force
     }
 }
 
-/// The digest line: the period, the beats that ran in it, what was counted instead of
+/// The digest line: the period, the beats that ran in it and how long they took, what was counted instead of
 /// written, and one ` | server transport ok=N failed=N` segment per server contacted.
 fn digest_detail(t: &TrailState, now: u64, contacts: &[chain::Contact]) -> String {
+    let (beat_secs, slowest) = t.time_in_beats(now);
     let mut out = format!(
-        "since={} until={now} beats={} beats_failed={} unauthorized_requests={} log_rows_suppressed={} contacts={}",
+        "since={} until={now} beats={} beats_failed={} beat_secs={beat_secs} slowest_beat_secs={slowest} unauthorized_requests={} log_rows_suppressed={} contacts={}",
         t.period_start, t.beats, t.beats_failed, t.unauthorized, t.log_suppressed, contacts.len());
     for c in contacts {
         let _ = write!(out, " | {} {} ok={} failed={}", c.server, c.transport, c.ok, c.failed);
@@ -545,19 +578,33 @@ mod tests {
     /// every server contacted with its transport — and reads back exactly.
     #[test]
     fn digest_line_reads_back() {
-        let t = TrailState { period_start: 100, beats: 58, beats_failed: 1, unauthorized: 2, log_suppressed: 3, ..Default::default() };
+        let t = TrailState { period_start: 100, beats: 58, beats_failed: 1, beat_secs: 240, slowest_beat_secs: 31, unauthorized: 2, log_suppressed: 3, ..Default::default() };
         let contacts = vec![
             chain::Contact { server: "127.0.0.1:50001".into(), transport: "direct", ok: 58, failed: 0 },
             chain::Contact { server: "abc.onion:50002".into(), transport: "tor+own_circuit", ok: 1, failed: 2 },
         ];
         let line = digest_detail(&t, 3700, &contacts);
-        assert_eq!(line, "since=100 until=3700 beats=58 beats_failed=1 unauthorized_requests=2 log_rows_suppressed=3 contacts=2 \
+        assert_eq!(line, "since=100 until=3700 beats=58 beats_failed=1 beat_secs=240 slowest_beat_secs=31 unauthorized_requests=2 log_rows_suppressed=3 contacts=2 \
                           | 127.0.0.1:50001 direct ok=58 failed=0 | abc.onion:50002 tor+own_circuit ok=1 failed=2");
         assert_eq!(digest_contacts(&line), vec![
             ("127.0.0.1:50001".to_string(), "direct".to_string(), 58, 0),
             ("abc.onion:50002".to_string(), "tor+own_circuit".to_string(), 1, 2),
         ]);
         assert!(digest_contacts("since=1 until=2 beats=0 contacts=0").is_empty());
+    }
+
+    /// D176: the time inside beats is counted for the hour it falls in, also for a beat that
+    /// is still running when the hour is closed; the longest beat keeps its whole length.
+    #[test]
+    fn a_beat_across_two_periods_counts_in_both() {
+        let mut t = TrailState { beat_started: Some(3_000), ..TrailState::starting(0) };
+        assert_eq!(t.time_in_beats(3_600), (600, 600));
+        t.next_period(3_600);
+        t.end_beat(4_000);
+        assert_eq!((t.beat_secs, t.slowest_beat_secs, t.beat_started), (400, 1_000, None));
+        t.beat_started = Some(5_000);
+        t.end_beat(5_010);
+        assert_eq!(t.time_in_beats(7_200), (410, 1_000));
     }
 
     /// A flush writes a digest when the hour is up or when forced, never an empty one, and
@@ -570,7 +617,7 @@ mod tests {
             let s = state.store_guard().unwrap();
             flush_into(&state, &s, start + 10, true);
         }
-        assert!(rows(&state, "app.digest").iter().all(|(d, _)| !d.contains(" beats=0 beats_failed=0 unauthorized_requests=0 log_rows_suppressed=0 contacts=0")),
+        assert!(rows(&state, "app.digest").iter().all(|(d, _)| !d.contains(" beats=0 beats_failed=0 beat_secs=0 slowest_beat_secs=0 unauthorized_requests=0 log_rows_suppressed=0 contacts=0")),
             "a forced flush with nothing to say writes nothing");
         let before = rows(&state, "app.digest").len();
         // The contact ledger is process-wide: a test running alongside may have noted a
@@ -593,7 +640,7 @@ mod tests {
         let digests = rows(&state, "app.digest");
         assert_eq!(digests.len(), before + 1);
         let last = &digests.last().unwrap().0;
-        assert!(last.contains(" beats=2 beats_failed=1 unauthorized_requests=1 "), "{last}");
+        assert!(last.contains(" beats=2 beats_failed=1 beat_secs=0 slowest_beat_secs=0 unauthorized_requests=1 "), "{last}");
         let t = state.trail.lock().unwrap();
         assert_eq!((t.period_start, t.beats, t.beats_failed, t.unauthorized), (start + DIGEST_PERIOD_SECS, 0, 0, 0));
     }

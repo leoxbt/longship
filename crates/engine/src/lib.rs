@@ -16,6 +16,7 @@ mod waiting_sends;
 
 pub use engine::{
     generate_and_commit, BroadcastLease, Dial, Engine, RepaceOutcome, SignedTx, Signer, StartOutcome,
+    STANDARD_GAP_LIMIT,
 };
 pub use error::{Error, Result};
 pub use pace::{CurrentPace, DrawForSends, PACE_EVENT_KIND};
@@ -23,4 +24,4 @@ pub use plan_gate::{PaceRefusal, PlanGate, RedrawRefusal, StartRefusal, Verdict}
 pub use redraw::{Discarded, Handout, NewPlan, RedrawBasis, Redrawn, ReleasedTx, ARCHIVE_EVENT_KINDS};
 pub use send_stop::{AddressUsedStop, SendAnyway, ADDRESS_USED_STOP_PREFIX, GIVEN_UP_PREFIX, SEND_ANYWAY_PREFIX};
 pub use state::TxState;
-pub use waiting_sends::{Behind, GapKept, Rescheduled, WindowMove, WindowRow};
+pub use waiting_sends::{Behind, GapKept, Rescheduled, WaitingSend, WindowMove, WindowRow};

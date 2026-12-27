@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use crate::error::{Error, Result};
-use crate::startos_host::{startos_port, STARTOS_HOST};
+use crate::own_host::{is_loopback_host, HostName, Place, DOCKER_HOST};
 use crate::tor;
 
 /// How to authenticate to the Tor control port (for NEWNYM identity rotation).
@@ -86,13 +86,15 @@ pub enum ChainBackend {
     /// machine / private network, so there is no ISP hop to observe it, and the node is the
     /// user's own. The locality is **structural**, not asserted — the only constructor,
     /// [`ChainBackend::local`], refuses any URL whose host is not a loopback / RFC 1918 /
-    /// link-local / IPv6-ULA **IP literal** (a hostname cannot be verified as local) or the one
-    /// name [`STARTOS_HOST`], which is looked up and checked at each connection instead, so this
+    /// link-local / IPv6-ULA **IP literal** (a hostname cannot be verified as local) or one
+    /// of the two names of [`crate::own_host`], looked up and checked at each connection instead, so this
     /// variant can never reach a public server. Never routed through Tor SOCKS (stock Tor
     /// refuses RFC 1918 CONNECT targets anyway). Transport label: `local node`.
     Local {
         /// Electrum server URL (`tcp://` or `ssl://`) with a private-IP host.
         electrum_url: String,
+        /// Where longship runs: an address that is wrong there is refused at each connection.
+        place: Place,
     },
 
     /// Connect directly to a local Electrum server (e.g. electrs on regtest). **Testing only.**
@@ -147,18 +149,21 @@ pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
 }
 
 /// The locality rule behind [`ChainBackend::Local`]: the URL's host must be a private-range
-/// IP literal, or `tcp://startos.internal:<port>` ([`STARTOS_HOST`], whose addresses are
-/// checked at each connection; nothing is looked up here). Shared with the CLI
-/// (`--electrum-local` is refused at parse time for a public host or any other name) and the
-/// `/api/chain/node` route, so every path to a `Local` backend runs the same check.
-pub fn check_local_electrum_url(url: &str) -> Result<()> {
+/// IP literal, or `tcp://<name>:<port>` for one of the two names of [`crate::own_host`], whose
+/// addresses are checked at each connection; nothing is looked up here. `place` decides the
+/// rest: Docker's name is accepted in the Docker version only, and loopback is refused there
+/// ([`check_node_place`]). Shared with the CLI (`--electrum-local`) and the `/api/chain/node` route.
+pub fn check_local_electrum_url(url: &str, place: Place) -> Result<()> {
+    check_node_place(url, place)?;
     let host = electrum_url_host(url).ok_or_else(|| {
         Error::NetworkMismatch(format!(
             "a local node URL must look like tcp://IP:port or ssl://IP:port, got '{url}'"
         ))
     })?;
-    if host == STARTOS_HOST {
-        return startos_electrum_port(url).map(|_| ());
+    match HostName::of(host) {
+        Some(HostName::Docker) if place != Place::DockerVersion => {}
+        Some(name) => return named_electrum_port(name, url).map(|_| ()),
+        None => {}
     }
     let ip: IpAddr = host.parse().map_err(|_| {
         Error::NetworkMismatch(format!(
@@ -178,12 +183,29 @@ pub fn check_local_electrum_url(url: &str) -> Result<()> {
     }
 }
 
-/// The port of `tcp://startos.internal:<port>`, which may hold nothing more. No `ssl://`: the
-/// connection goes to the address the name led to when it was checked, and a certificate names
-/// the host, not that address.
-fn startos_electrum_port(url: &str) -> Result<u16> {
-    url.strip_prefix("tcp://").and_then(startos_port).ok_or_else(|| {
-        Error::NetworkMismatch(format!("the StartOS bridge address must be just tcp://{STARTOS_HOST}:port, got '{url}'"))
+/// Refuses a loopback read server in the Docker version, whatever the transport: there it is
+/// the container's own loopback, where no node listens. The text names what to type instead.
+pub fn check_node_place(url: &str, place: Place) -> Result<()> {
+    let Some(host) = electrum_url_host(url).filter(|h| place == Place::DockerVersion && is_loopback_host(h)) else {
+        return Ok(());
+    };
+    // The user's own port, unless it is the TLS one: the name takes no `ssl://`.
+    let port = url
+        .strip_prefix("tcp://")
+        .and_then(|rest| rest.split('/').next()?.rsplit_once(':')?.1.parse::<u16>().ok())
+        .unwrap_or(50001);
+    Err(Error::WrongPlace(format!(
+        "In the Docker version, {host} is not this computer. For a node on this computer, choose \
+         Own node and type tcp://{DOCKER_HOST}:{port}"
+    )))
+}
+
+/// The port of `tcp://<name>:<port>`, which may hold nothing more. No `ssl://`: the connection
+/// goes to the address the name led to when it was checked, and a certificate names the host,
+/// not that address.
+fn named_electrum_port(name: HostName, url: &str) -> Result<u16> {
+    url.strip_prefix("tcp://").and_then(|authority| name.port(authority)).ok_or_else(|| {
+        Error::NetworkMismatch(format!("{} must be just tcp://{}:port, got '{url}'", name.meaning(), name.name()))
     })
 }
 
@@ -199,10 +221,11 @@ pub fn check_broadcast_electrum_url(url: &str) -> Result<()> {
             "a broadcast server URL must look like tcp://host:port or ssl://host:port, got '{url}'"
         ))
     })?;
-    if host == STARTOS_HOST {
+    if let Some(name) = HostName::of(host) {
         return Err(Error::NetworkMismatch(format!(
-            "'{host}' is this StartOS box — the broadcast server is a PUBLIC Electrum server reached \
-             over Tor (a .onion, ideally); the box's own node is the node setting"
+            "'{host}' is {} — the broadcast server is a PUBLIC Electrum server reached \
+             over Tor (a .onion, ideally); your own node is the node setting",
+            name.meaning()
         )));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
@@ -298,13 +321,18 @@ impl ChainBackend {
     }
 
     /// A direct backend to a **trusted node on this host / private network** — refused unless
-    /// the URL passes [`check_local_electrum_url`], so the variant carries its own proof of
-    /// locality (`startos.internal` is proved at each connection). This is the StartOS same-box electrs path:
-    /// no Tor, no clearnet acknowledgment, allowed on mainnet.
-    pub fn local(electrum_url: impl Into<String>) -> Result<Self> {
+    /// the URL can be an own node somewhere ([`check_local_electrum_url`]), so the variant
+    /// carries its own proof of locality (an accepted name is proved at each connection). No
+    /// Tor, no clearnet acknowledgment, allowed on mainnet.
+    ///
+    /// An address that is only wrong in this `place` still builds: a vault can come from another
+    /// installation, and its status page needs a backend to say what is wrong. Connecting
+    /// refuses it ([`Self::dial_url`]).
+    pub fn local(electrum_url: impl Into<String>, place: Place) -> Result<Self> {
         let electrum_url = electrum_url.into();
-        check_local_electrum_url(&electrum_url)?;
-        Ok(ChainBackend::Local { electrum_url })
+        check_local_electrum_url(&electrum_url, Place::Elsewhere)
+            .or_else(|_| check_local_electrum_url(&electrum_url, Place::DockerVersion))?;
+        Ok(ChainBackend::Local { electrum_url, place })
     }
 
     /// Attach (or replace) the Tor control-port config. No-op on non-Tor backends.
@@ -328,21 +356,23 @@ impl ChainBackend {
         match self {
             ChainBackend::Tor { electrum_url, .. } => electrum_url,
             ChainBackend::Direct { electrum_url, .. } => electrum_url,
-            ChainBackend::Local { electrum_url } => electrum_url,
+            ChainBackend::Local { electrum_url, .. } => electrum_url,
             ChainBackend::Regtest { electrum_url } => electrum_url,
         }
     }
 
     /// The URL to hand to an Electrum client: [`Self::electrum_url`], except that a direct
-    /// connection to [`STARTOS_HOST`] gets the address it leads to right now, checked to be
-    /// private ([`crate::startos_host`]). The client looks up whatever host it is given, again
+    /// connection to a name of [`crate::own_host`] gets the address it leads to right now, checked to be
+    /// private. The client looks up whatever host it is given, again
     /// on every reconnect, so it is never given the name.
     pub(crate) fn dial_url(&self) -> Result<String> {
         let url = self.electrum_url();
-        if self.is_tor() || electrum_url_host(url) != Some(STARTOS_HOST) {
-            return Ok(url.to_string());
+        if let ChainBackend::Local { place, .. } = self {
+            check_local_electrum_url(url, *place)?;
         }
-        let addrs = crate::startos_host::addrs(startos_electrum_port(url)?).map_err(Error::Electrum)?;
+        let name = electrum_url_host(url).filter(|_| !self.is_tor()).and_then(HostName::of);
+        let Some(name) = name else { return Ok(url.to_string()) };
+        let addrs = name.addrs(named_electrum_port(name, url)?).map_err(Error::Electrum)?;
         Ok(format!("tcp://{}", addrs[0]))
     }
 
@@ -470,7 +500,7 @@ mod tests {
     /// ack, uses no SOCKS proxy, and reads "local node" — never "tor".
     #[test]
     fn local_backend_is_direct_and_allowed_on_mainnet() {
-        let l = ChainBackend::local("tcp://10.0.3.1:50001").unwrap();
+        let l = ChainBackend::local("tcp://10.0.3.1:50001", Place::Elsewhere).unwrap();
         assert!(l.enforce_tor_for_mainnet(Network::Bitcoin).is_ok());
         assert!(l.enforce_tor_for_mainnet(Network::Signet).is_ok());
         assert!(l.socks5().is_none());
@@ -497,7 +527,7 @@ mod tests {
             "ssl://[fd12:3456::1]:50002",
             "tcp://[fe80::1]:50001",
         ] {
-            assert!(check_local_electrum_url(ok).is_ok(), "{ok} should be local");
+            assert!(check_local_electrum_url(ok, Place::Elsewhere).is_ok(), "{ok} should be local");
         }
         for bad in [
             "tcp://8.8.8.8:50001",
@@ -512,8 +542,62 @@ mod tests {
             "tcp://:50001",
             "10.0.3.1:50001",
         ] {
-            assert!(check_local_electrum_url(bad).is_err(), "{bad} must be refused");
-            assert!(ChainBackend::local(bad).is_err(), "{bad} must not build a Local backend");
+            assert!(check_local_electrum_url(bad, Place::Elsewhere).is_err(), "{bad} must be refused");
+            assert!(ChainBackend::local(bad, Place::Elsewhere).is_err(), "{bad} must not build a Local backend");
+        }
+    }
+
+    /// `host.docker.internal` is the user's computer in the Docker version only, and there in
+    /// this one spelling, as `tcp://` with a port.
+    #[test]
+    fn the_docker_name_is_an_own_node_in_the_docker_version_only() {
+        let good = "tcp://host.docker.internal:50001";
+        check_local_electrum_url(good, Place::DockerVersion).unwrap();
+        assert_eq!(ChainBackend::local(good, Place::DockerVersion).unwrap().transport_label(), "local node");
+        assert!(check_local_electrum_url(good, Place::Elsewhere).unwrap_err().to_string().contains("is a hostname"));
+        for bad in [
+            "tcp://HOST.DOCKER.INTERNAL:50001",
+            "tcp://host.docker.internal.:50001",
+            "tcp://node.host.docker.internal:50001",
+            "tcp://host.docker.internal.example.com:50001",
+            "tcp://docker.internal:50001",
+            "tcp://user@host.docker.internal:50001",
+            "tcp://host.docker.internal@example.com:50001",
+            "tcp://host.docker.internal:1@example.com:50001",
+            "tcp://host.docker.internal:50001/x",
+            "tcp://host.docker.internal:+50001",
+            "tcp://host.docker.internal:0",
+            "tcp://host.docker.internal",
+            "ssl://host.docker.internal:50001",
+        ] {
+            assert!(check_local_electrum_url(bad, Place::DockerVersion).is_err(), "{bad} must be refused");
+        }
+        for ok in ["tcp://192.168.1.9:50001", "ssl://10.0.3.1:50002", "tcp://startos.internal:50001"] {
+            check_local_electrum_url(ok, Place::DockerVersion).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+    }
+
+    /// Loopback in the Docker version is the container's own, however it is written.
+    #[test]
+    fn the_docker_version_refuses_loopback_and_names_what_to_type() {
+        for (url, said, instead) in [
+            ("tcp://127.0.0.1:50001", "127.0.0.1", "tcp://host.docker.internal:50001"),
+            ("tcp://127.8.9.1:60601", "127.8.9.1", "tcp://host.docker.internal:60601"),
+            ("tcp://localhost:50001", "localhost", "tcp://host.docker.internal:50001"),
+            ("tcp://LocalHost:50001/", "LocalHost", "tcp://host.docker.internal:50001"),
+            ("tcp://[::1]:50001", "::1", "tcp://host.docker.internal:50001"),
+            ("tcp://[::ffff:127.0.0.1]:50001", "::ffff:127.0.0.1", "tcp://host.docker.internal:50001"),
+            // Its port is the TLS one, and the name takes no ssl://.
+            ("ssl://127.0.0.1:50002", "127.0.0.1", "tcp://host.docker.internal:50001"),
+            ("tcp://127.0.0.1", "127.0.0.1", "tcp://host.docker.internal:50001"),
+        ] {
+            let words = format!("In the Docker version, {said} is not this computer. For a node on this computer, choose Own node and type {instead}");
+            assert_eq!(check_local_electrum_url(url, Place::DockerVersion).unwrap_err().to_string(), words);
+            assert_eq!(check_node_place(url, Place::DockerVersion).unwrap_err().to_string(), words);
+            check_node_place(url, Place::Elsewhere).unwrap();
+        }
+        for url in ["tcp://192.168.1.9:50001", "tcp://abc.onion:50001", "tcp://host.docker.internal:50001"] {
+            check_node_place(url, Place::DockerVersion).unwrap();
         }
     }
 
@@ -532,6 +616,7 @@ mod tests {
             "tcp://10.0.3.1:50001",
             "ssl://192.168.1.50:50002",
             "tcp://[fd00::1]:50001",
+            "tcp://host.docker.internal:50001",
             "http://example.org:50001",
             "tcp://:50001",
             "electrum.example.org:50001",
@@ -576,7 +661,7 @@ mod tests {
             "tcp://10.0.0.1#.evil.example:50001",
             "tcp://10.0.0.1@evil.example:50001",
         ] {
-            assert!(check_local_electrum_url(bad).is_err(), "{bad} must not count as local");
+            assert!(check_local_electrum_url(bad, Place::Elsewhere).is_err(), "{bad} must not count as local");
         }
         for bad in [
             "ssl://[abc.onion]evil.example:50002",
@@ -588,9 +673,9 @@ mod tests {
             assert!(!is_onion_url(bad), "{bad} must not count as an onion");
             assert!(check_broadcast_electrum_url_for(bad, Network::Bitcoin).is_err(), "{bad}");
         }
-        check_local_electrum_url("tcp://[fd00::1]:50001").unwrap();
-        check_local_electrum_url("tcp://[::1]").unwrap();
-        check_local_electrum_url("tcp://127.0.0.1:60401").unwrap();
+        check_local_electrum_url("tcp://[fd00::1]:50001", Place::Elsewhere).unwrap();
+        check_local_electrum_url("tcp://[::1]", Place::Elsewhere).unwrap();
+        check_local_electrum_url("tcp://127.0.0.1:60401", Place::Elsewhere).unwrap();
         assert!(is_onion_url("ssl://abc.onion:50002"));
         assert!(is_onion_url("tcp://abc.onion"));
     }

@@ -3,8 +3,9 @@
 #
 # The module is wizardsardine/bhwi's `bhwi-wasm` crate (sans-IO Rust HW-wallet core,
 # BSD/Apache) at a pinned upstream commit, plus scripts/bhwi/*.patch — Trezor over WebUSB
-# (0001), the Safe 7's THP (0002) and a Ledger under any product name (0003), kept as patches
-# until they are merged upstream. The built artifacts are
+# (0001), the Safe 7's THP (0002), a Ledger under any product name (0003) and a Trezor's master
+# fingerprint read from an account key, not the root key (0004) and a Trezor's account key
+# requests labelled by the path's purpose (0005), kept as patches until they are merged upstream. The built artifacts are
 # checked in so the ordinary `cargo build` / Docker image need no wasm toolchain; run this
 # script only to bump the pin or the patch, then commit the regenerated assets.
 #

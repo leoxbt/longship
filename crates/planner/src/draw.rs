@@ -16,8 +16,8 @@ use rand::rngs::{OsRng, StdRng};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 
-use crate::plan::{pace_slots, schedule_spread, send_spread};
-use crate::types::{Dial, ScheduleSpread, SendSpread};
+use crate::plan::{pace_slots, percentiles, schedule_spread, send_spread};
+use crate::types::{Dial, KeyExposure, ScheduleSpread, SendOrder, SendSpread};
 
 /// The fixed seed every usual range and every dry-run preview runs on: the numbers stay
 /// put while the user slides. Since D106 every dial runs on the same seed (the output
@@ -51,6 +51,36 @@ pub fn usual_send_range(n_waiting: usize, dial: Dial) -> SendSpread {
     send_spread(n_waiting, dial, simulated_draws(n_waiting), &mut preview_rng())
 }
 
+/// When the last Key visible coin of a plan of `sends` at `dial` usually leaves: the middle
+/// of when that send's window opens, in seconds from Start, over the same simulated schedules
+/// as [`usual_range`]. `None` without such a send: Not known is not Key visible, and a send
+/// with no record (a plan of an older version) says nothing.
+///
+/// The key-visible sends take random places among all of the plan's, or among its first part
+/// under [`SendOrder::KeyVisibleFirst`]. The places are drawn from a generator of their own,
+/// so that the schedules stay the usual range's. Two sends of one very large address are
+/// placed apart here, though a plan keeps them neighbours: a little late, never early.
+pub fn usual_last_key_visible(sends: &[Option<KeyExposure>], order: SendOrder, dial: Dial) -> Option<u64> {
+    let visible = sends.iter().filter(|e| **e == Some(KeyExposure::Visible)).count();
+    if visible == 0 {
+        return None;
+    }
+    let places = match order {
+        SendOrder::Shuffled => sends.len(),
+        SendOrder::KeyVisibleFirst => sends.iter().flatten().filter(|e| e.goes_first()).count(),
+    };
+    let mut schedules = preview_rng();
+    let mut order_rng = StdRng::seed_from_u64(USUAL_RANGE_SEED ^ 1);
+    let mut last: Vec<u64> = (0..simulated_draws(sends.len()))
+        .map(|_| {
+            let slots = pace_slots(sends.len(), dial, &mut schedules);
+            let taken = rand::seq::index::sample(&mut order_rng, places, visible);
+            slots[taken.iter().max().unwrap_or(0)].0
+        })
+        .collect();
+    Some(percentiles(&mut last)[1])
+}
+
 /// The geometry the re-schedule action asks for, in seconds: the first window opens
 /// `start_secs` from now, later ones follow at random gaps around `mean_gap_secs`, each
 /// window `window_secs` long.
@@ -68,11 +98,23 @@ fn exp_draw<R: Rng>(mean: f64, rng: &mut R) -> f64 {
     -u.ln() * mean
 }
 
+/// What an order must keep of one waiting send when a [`Draw`] is laid on it
+/// ([`Draw::in_order`]). The default keeps nothing: the send goes wherever it is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Place {
+    /// It leaves before every send that does not: the plan sends key-visible coins first and
+    /// this send holds such a coin ([`crate::KeyExposure::goes_first`]).
+    pub goes_first: bool,
+    /// Sends with the same number are the parts of one address group split for its size: they
+    /// leave next to each other.
+    pub part_of: Option<usize>,
+}
+
 /// One real random schedule: the exact absolute `(not_before, not_after)` send windows for
 /// a plan's waiting sends, in the order they are applied — window `i` goes to the `i`-th
 /// waiting send (earliest window first, the engine's waiting-send order). The order is
-/// shuffled, so the order the sends leave in is not the plan's order. A value: it can be
-/// shown, cached and applied unchanged.
+/// shuffled, so the order the sends leave in is not the plan's order; [`Draw::in_order`] then
+/// keeps what the plan asks of it. A value: it can be shown, cached and applied unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Draw {
     windows: Vec<(i64, i64)>,
@@ -125,6 +167,36 @@ impl Draw {
         let mut windows = vec![(0, 0); n];
         for (slot, &send) in order.iter().enumerate() {
             windows[send] = in_time_order[slot];
+        }
+        Draw { windows }
+    }
+
+    /// The same windows, handed out again so that the order keeps what `places` ask for
+    /// (`places[i]` is the `i`-th waiting send's, one for each window). Nothing more is drawn:
+    /// the sends that go first come in their drawn order, then the rest in theirs, and the
+    /// parts of a split group stand where the first of them in the list was drawn, so a group
+    /// takes one place in the shuffle, as in a new plan. When no place asks for anything this is
+    /// the drawn schedule, and always the same set of windows, so where it lands against the
+    /// usual range does not change either.
+    pub fn in_order(self, places: &[Place]) -> Draw {
+        assert_eq!(places.len(), self.windows.len(), "one place for each window");
+        let mut order: Vec<usize> = (0..places.len()).collect();
+        order.sort_by_key(|&i| self.windows[i]);
+        let in_time_order: Vec<(i64, i64)> = order.iter().map(|&i| self.windows[i]).collect();
+
+        let mut turn = vec![0; places.len()];
+        for (t, &i) in order.iter().enumerate() {
+            turn[i] = t;
+        }
+        let mut speaker = std::collections::HashMap::new();
+        let speaks_for: Vec<usize> =
+            places.iter().enumerate().map(|(i, p)| p.part_of.map_or(i, |g| *speaker.entry(g).or_insert(i))).collect();
+        // Stable: the parts of one group keep their drawn order.
+        order.sort_by_key(|&i| (!places[speaks_for[i]].goes_first, turn[speaks_for[i]]));
+
+        let mut windows = self.windows;
+        for (&i, w) in order.iter().zip(in_time_order) {
+            windows[i] = w;
         }
         Draw { windows }
     }

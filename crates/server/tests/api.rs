@@ -3,6 +3,8 @@
 //! Spins up the real router on an ephemeral port with a temp store, then exercises the auth
 //! guard and the wallet-import → plan-generate → txs flow over HTTP.
 
+mod common;
+
 use std::sync::Arc;
 
 use server::AppState;
@@ -25,7 +27,7 @@ async fn start() -> (String, String, tempfile::TempDir) {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state);
+    let app = common::router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -77,7 +79,7 @@ async fn serve_vault(dir: &std::path::Path, electrum_url: &str) -> (String, Stri
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -349,10 +351,12 @@ async fn submit_signed_verifies_against_plan() {
             [],
         ).unwrap();
         let utxos = vec![InputUtxo {
+            address: None,
             outpoint: "aa:0".into(),
             amount_sats: 100_000,
             script_type: PlanScriptType::Wpkh,
             confirmations: 10,
+            key_exposure: Default::default(),
         }];
         let mut addrs = VecAddressSource::new((0..8).map(|i| format!("bc1qdst{i}")).collect());
         let fee = FeeContext { market_sat_per_vb: 5.0, now_unix: 1_700_000_000 };
@@ -394,7 +398,7 @@ async fn submit_signed_verifies_against_plan() {
     };
 
     // Serve.
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -501,7 +505,7 @@ async fn plan_regeneration_never_reuses_addresses() {
     ));
 
     // Import old + new wallets over the API (valid regtest tpub descriptors), then seed UTXOs.
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -587,7 +591,7 @@ async fn plan_generate_records_only_consumed_addresses() {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -645,7 +649,7 @@ async fn reset_is_scoped_to_latest_plan() {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -773,8 +777,8 @@ async fn reschedule_shifts_signed_windows() {
             ).unwrap();
         }
         let utxos = vec![
-            InputUtxo { outpoint: "aa:0".into(), amount_sats: 100_000, script_type: PlanScriptType::Wpkh, confirmations: 10 },
-            InputUtxo { outpoint: "bb:1".into(), amount_sats: 200_000, script_type: PlanScriptType::Wpkh, confirmations: 10 },
+            InputUtxo { address: None, outpoint: "aa:0".into(), amount_sats: 100_000, script_type: PlanScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() },
+            InputUtxo { address: None, outpoint: "bb:1".into(), amount_sats: 200_000, script_type: PlanScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() },
         ];
         let mut addrs = VecAddressSource::new((0..16).map(|i| format!("bc1qdst{i}")).collect());
         let fee = FeeContext { market_sat_per_vb: 5.0, now_unix: 1_700_000_000 };
@@ -788,7 +792,7 @@ async fn reschedule_shifts_signed_windows() {
         s.conn().execute("UPDATE plans SET started_at = created_at", []).unwrap();
     }
 
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -850,7 +854,7 @@ async fn vault_erase_wipes_files_and_gates_on_typed_name() {
         server::ChainSettings::default(),
         vdir.clone(),
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -971,7 +975,7 @@ async fn import_warns_on_same_fingerprint_different_xpub() {
     assert_eq!(r.status(), 200, "same fingerprint + different xpub must remain allowed");
     let body: serde_json::Value = r.json().await.unwrap();
     assert!(
-        body["warning"].as_str().unwrap_or("").contains("master fingerprint"),
+        body["warning"].as_str().unwrap_or("").contains("another account of the same seed"),
         "warning present: {body}"
     );
     // The warning leaves an audit trail.
@@ -980,6 +984,58 @@ async fn import_warns_on_same_fingerprint_different_xpub() {
         .header("x-longship-token", &tok)
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(ev["events"].as_array().unwrap().len(), 1);
+}
+
+/// Key exposure, decision 20: another account of the source's seed is described as what it
+/// is (a way off visible keys, no way out of a compromised seed), whichever wallet is
+/// imported first. A Taproot destination gets nothing off visible keys, so that sentence is
+/// left out for it. The source's own xpub is refused in both orders.
+#[tokio::test]
+async fn another_account_of_one_seed_is_described_as_what_it_is_in_either_import_order() {
+    let said = "Saved. This wallet is another account of the same seed. It gets your coins off visible keys. \
+                It does not help if the seed itself was seen or stolen: use a new seed for that.";
+    let said_taproot = "Saved. This wallet is another account of the same seed. \
+                It does not help if the seed itself was seen or stolen: use a new seed for that.";
+    for (first, second) in [("old", "new"), ("new", "old")] {
+        for (destination_type, expected) in [("wpkh", said), ("tr", said_taproot)] {
+            let type_of = |role: &str| if role == "new" { destination_type } else { "wpkh" };
+            let (base, tok, _state, _dir) = start_offline().await;
+            let (s, v) = api_post(&base, &tok, &format!("wallets/{first}/import"), serde_json::json!({"xpub": TPUB_OLD, "script_type": type_of(first), "fingerprint": "976d1a60"})).await;
+            assert_eq!((s, &v["warning"]), (200, &serde_json::Value::Null), "{first} first: {v}");
+            let (s, v) = api_post(&base, &tok, &format!("wallets/{second}/import"), serde_json::json!({"xpub": TPUB_OLD, "script_type": type_of(second), "fingerprint": "976d1a60"})).await;
+            assert_eq!(s, 400, "the same xpub for both roles, {first} first: {v}");
+            let (s, v) = api_post(&base, &tok, &format!("wallets/{second}/import"), serde_json::json!({"xpub": TPUB_NEW, "script_type": type_of(second), "fingerprint": "976d1a60"})).await;
+            assert_eq!((s, v["warning"].as_str()), (200, Some(expected)), "{first} first, destination {destination_type}: {v}");
+        }
+    }
+}
+
+/// Key exposure, decision 19: the server accepts a Taproot destination, pasted or from a
+/// device, and says in its answer what Taproot shows; never for a source or another address
+/// type. The page asks with the same words before it sends the import.
+#[tokio::test]
+async fn a_taproot_destination_is_stored_and_its_answer_says_the_key_shows() {
+    let said = "Taproot shows the public key as soon as coins arrive. Native SegWit keeps it hidden until you spend.";
+    let (base, tok, _state, _dir) = start_offline().await;
+    let pasted = |xpub: &str, st: &str| serde_json::json!({"xpub": xpub, "script_type": st});
+    let device = |xpub: &str, st: &str| serde_json::json!({"fingerprint": "aabbccdd", "accounts": [{"script_type": st, "xpub": xpub}]});
+    for (path, body, expected) in [
+        ("wallets/old/import", pasted(TPUB_OLD, "tr"), None),
+        ("wallets/old/import", pasted(TPUB_OLD, "all"), None),
+        ("wallets/old/import-device", device(TPUB_OLD, "tr"), None),
+        ("wallets/new/import", pasted(TPUB_NEW, "wpkh"), None),
+        ("wallets/new/import-device", device(TPUB_NEW, "wpkh"), None),
+        ("wallets/new/import", pasted(TPUB_NEW, "tr"), Some(said)),
+        ("wallets/new/import-device", device(TPUB_NEW, "tr"), Some(said)),
+    ] {
+        let (s, v) = api_post(&base, &tok, path, body.clone()).await;
+        assert_eq!((s, v["taproot_warning"].as_str()), (200, expected), "{path} {body}: {v}");
+    }
+    let wallets = api_get(&base, &tok, "wallets").await;
+    let stored = wallets.as_array().unwrap().iter().find(|w| w["role"] == "new" && w["active"] == true).unwrap();
+    assert_eq!(stored["script_type"], "tr", "{stored}");
+    let page = client().get(&base).send().await.unwrap().text().await.unwrap();
+    assert_eq!(page.matches(said).count(), 1, "the page asks with the server's words");
 }
 
 /// POST /txs/:id/retry — wiring: a `failed` tx is re-queued and the retry logged; any
@@ -1016,8 +1072,8 @@ async fn retry_requeues_failed_tx_and_rejects_wrong_state() {
             ).unwrap();
         }
         let utxos = vec![
-            InputUtxo { outpoint: "aa:0".into(), amount_sats: 100_000, script_type: PlanScriptType::Wpkh, confirmations: 10 },
-            InputUtxo { outpoint: "bb:1".into(), amount_sats: 200_000, script_type: PlanScriptType::Wpkh, confirmations: 10 },
+            InputUtxo { address: None, outpoint: "aa:0".into(), amount_sats: 100_000, script_type: PlanScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() },
+            InputUtxo { address: None, outpoint: "bb:1".into(), amount_sats: 200_000, script_type: PlanScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() },
         ];
         let mut addrs = VecAddressSource::new((0..16).map(|i| format!("bc1qdst{i}")).collect());
         let fee = FeeContext { market_sat_per_vb: 5.0, now_unix: 1_700_000_000 };
@@ -1032,7 +1088,7 @@ async fn retry_requeues_failed_tx_and_rejects_wrong_state() {
         (ids[0], ids[1])
     };
 
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1166,8 +1222,8 @@ fn seed_two_tx_plan(state: &Arc<AppState>) -> (i64, i64) {
         ).unwrap();
     }
     let utxos = vec![
-        InputUtxo { outpoint: "aa:0".into(), amount_sats: 100_000, script_type: PlanScriptType::Wpkh, confirmations: 10 },
-        InputUtxo { outpoint: "bb:1".into(), amount_sats: 200_000, script_type: PlanScriptType::Wpkh, confirmations: 10 },
+        InputUtxo { address: None, outpoint: "aa:0".into(), amount_sats: 100_000, script_type: PlanScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() },
+        InputUtxo { address: None, outpoint: "bb:1".into(), amount_sats: 200_000, script_type: PlanScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() },
     ];
     let mut addrs = VecAddressSource::new((0..16).map(|i| format!("bc1qdst{i}")).collect());
     let fee = FeeContext { market_sat_per_vb: 5.0, now_unix: 1_700_000_000 };
@@ -1403,7 +1459,7 @@ async fn vault_open_recovers_stuck_building_rows() {
         server::ChainSettings::default(),
         vdir,
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1444,7 +1500,7 @@ async fn plan_reset_reclaims_destination_addresses() {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1513,7 +1569,7 @@ async fn generate_blocks_while_latest_plan_is_active() {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1547,12 +1603,57 @@ async fn generate_blocks_while_latest_plan_is_active() {
     assert_eq!(gen().await.status(), 200, "reset unblocks generation");
 }
 
+/// D153 wiring: `/setup/status` carries the gap limit the plan's destination wallet needs,
+/// as the engine answers it (the rule is tested there). 25 whole coins pay the destination
+/// addresses 0 to 24: the number is 25. Without a plan there is no plan object to carry one.
+#[tokio::test]
+async fn setup_status_gives_the_gap_limit_the_plan_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    let store = Store::open(&db, "pw").unwrap();
+    let tok = AppState::fresh_token();
+    let state = Arc::new(AppState::new(
+        store,
+        Network::Regtest,
+        tok.clone(),
+        server::ChainSettings {
+            electrum_url: Some("tcp://127.0.0.1:1".into()), // refused -> fee fallback
+            tor_enabled: Some(false),
+            ..Default::default()
+        },
+    ));
+    let app = common::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let base = format!("http://127.0.0.1:{port}");
+    import_both_wallets(&base, &tok).await;
+
+    let before = api_get(&base, &tok, "setup/status").await;
+    assert!(before["plan"].is_null(), "no plan, no number: {before}");
+
+    for i in 0..25 {
+        seed_utxo(&state, &format!("{i:02x}:0"), 700_000 + i * 1_000);
+    }
+    let r = client()
+        .post(format!("{base}/api/plan/generate"))
+        .header("x-longship-token", &tok)
+        .json(&serde_json::json!({"dial": 2, "fee_budget_sats": null, "whole_coins": true}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+
+    let after = api_get(&base, &tok, "setup/status").await;
+    assert_eq!(after["plan"]["tx_count"], 25, "{after}");
+    assert_eq!(after["plan"]["destination_gap_limit"], 25, "{after}");
+}
+
 /// Decision #13: `whole_coins: true` plans every coin as exactly ONE output at any dial —
 /// including a 0.8 BTC coin that the split default fans out at dial 10 — and the shape is
 /// persisted and reported: the generate response, `GET /plan`, `/plan/detail`, the notes,
 /// `plan.generated`'s `shape=` and a `plan.whole_coins` event. The preview reports the same
-/// shape with a `[1, 1]` range for every dial. Everything else is unchanged: one coin per tx,
-/// a fresh address per output, the coin claimed, and a positive fee. Default stays split.
+/// shape with a `[1, 1]` range for every dial. Everything else is unchanged: one coin per tx
+/// (each coin has its own address), a fresh address per output, the coin claimed, and a
+/// positive fee. Default stays split.
 #[tokio::test]
 async fn plan_whole_coins_moves_each_coin_to_one_address() {
     let dir = tempfile::tempdir().unwrap();
@@ -1569,7 +1670,7 @@ async fn plan_whole_coins_moves_each_coin_to_one_address() {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1675,7 +1776,7 @@ async fn plan_skips_unconfirmed_utxos() {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1692,7 +1793,7 @@ async fn plan_skips_unconfirmed_utxos() {
         let s = state.store_guard().unwrap();
         s.conn().execute(
             "INSERT INTO utxos (outpoint, wallet_id, address, script_type, amount_sats, confirmations)
-             VALUES (?1, 1, 'addr', 'wpkh', ?2, ?3)",
+             VALUES (?1, 1, 'addr-' || ?1, 'wpkh', ?2, ?3)",
             rusqlite::params![outpoint, sats, confs],
         ).unwrap();
     };
@@ -1750,7 +1851,7 @@ async fn plan_skips_dust_utxos() {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1817,7 +1918,7 @@ async fn vault_erase_reports_unoverwritten_files() {
         server::ChainSettings::default(),
         vdir.clone(),
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1874,7 +1975,7 @@ async fn start_vault_rig_with(name: &str, electrum_url: &str) -> (String, String
         },
         vdir.clone(),
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -2020,7 +2121,7 @@ async fn vault_open_without_salt_sidecar_names_it() {
         server::ChainSettings::default(),
         vdir.clone(),
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -2185,7 +2286,7 @@ async fn fresh_vault_create_is_unpaused_even_after_prior_pause() {
         server::ChainSettings::default(),
         vdir.clone(),
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -2299,7 +2400,7 @@ async fn utxo_listing_reports_enrichment_fields() {
             [],
         ).unwrap();
     }
-    let app = server::build_router(state);
+    let app = common::router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -2407,7 +2508,7 @@ async fn xpub_scan_requires_token_and_open_vault() {
         },
         dir.path().join("vaults"),
     ));
-    let app = server::build_router(state);
+    let app = common::router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -3899,6 +4000,12 @@ mod live_sign {
 
     /// Sign a PSBT with the seed's account key; returns the raw signed tx hex.
     pub fn sign(psbt_base64: &str, seed: [u8; 32]) -> String {
+        let psbt: bdk_wallet::bitcoin::psbt::Psbt = sign_psbt(psbt_base64, seed).parse().unwrap();
+        bdk_wallet::bitcoin::consensus::encode::serialize_hex(&psbt.extract_tx().unwrap())
+    }
+
+    /// The same as a finalized PSBT, the form a coordinator gives back.
+    pub fn sign_psbt(psbt_base64: &str, seed: [u8; 32]) -> String {
         use bdk_wallet::bitcoin::psbt::Psbt;
         let axprv = account(seed).to_string();
         let w = bdk_wallet::Wallet::create(format!("wpkh({axprv}/0/*)"), format!("wpkh({axprv}/1/*)"))
@@ -3908,7 +4015,7 @@ mod live_sign {
         let mut psbt: Psbt = psbt_base64.parse().unwrap();
         let finalized = w.sign(&mut psbt, bdk_wallet::SignOptions::default()).expect("sign");
         assert!(finalized, "psbt fully signed");
-        bdk_wallet::bitcoin::consensus::encode::serialize_hex(&psbt.extract_tx().unwrap())
+        psbt.to_string()
     }
 
     pub fn random_seed() -> [u8; 32] {
@@ -4098,6 +4205,25 @@ struct FakeChain {
     /// The same, per scripthash: how many times each script was asked about (D121 — one
     /// full scan asks each script of a descriptor once).
     history_by_sh: std::collections::HashMap<String, usize>,
+    /// Connections accepted so far; the first is number 1.
+    connections: usize,
+    /// Connections that began the way the app begins each connection it opens itself: with
+    /// a `server.ping`. The Electrum client's own reconnect inside one request sends none.
+    pinged_connections: usize,
+    /// Connections numbered up to this never answer a `get_history` (they stay open and
+    /// answer everything else): a server that is slow at first and answers later.
+    silent_history_connections: usize,
+    /// Connections numbered up to this are closed by the server at their first
+    /// `get_history`: a connection that drops mid-scan.
+    dropped_history_connections: usize,
+    /// `get_history` for these scripthashes is never answered, on any connection: one
+    /// descriptor whose scan gets no answer while the others are answered.
+    silent_scripthashes: std::collections::HashSet<String>,
+    /// When not 0: the server stops listening once it has accepted this many connections.
+    /// The ones it has stay open; a later connection is refused.
+    stop_listening_after: usize,
+    /// Every request received, in order: its method. What a scan asks the server for.
+    requests: Vec<String>,
 }
 
 impl FakeChain {
@@ -4114,6 +4240,13 @@ impl FakeChain {
             history_gate: None,
             history_calls: 0,
             history_by_sh: Default::default(),
+            connections: 0,
+            pinged_connections: 0,
+            silent_history_connections: 0,
+            dropped_history_connections: 0,
+            silent_scripthashes: Default::default(),
+            stop_listening_after: 0,
+            requests: Vec::new(),
         }
     }
     fn tip(&self) -> usize {
@@ -4209,10 +4342,12 @@ fn spawn_fake_chain(chain: SharedChain) -> u16 {
         for conn in listener.incoming() {
             let Ok(conn) = conn else { break };
             let chain = chain.clone();
+            let (number, last) = { let mut c = chain.lock().unwrap(); c.connections += 1; (c.connections, c.connections == c.stop_listening_after) };
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(conn.try_clone().unwrap());
                 let mut conn = conn;
                 let mut line = String::new();
+                let mut pinged = false;
                 loop {
                     line.clear();
                     match reader.read_line(&mut line) {
@@ -4221,6 +4356,24 @@ fn spawn_fake_chain(chain: SharedChain) -> u16 {
                     }
                     let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
                     let id = req["id"].clone();
+                    chain.lock().unwrap().requests.push(req["method"].as_str().unwrap_or("").to_string());
+                    if req["method"].as_str() == Some("server.ping") && !pinged {
+                        pinged = true;
+                        chain.lock().unwrap().pinged_connections += 1;
+                    }
+                    if req["method"].as_str() == Some("blockchain.scripthash.get_history") {
+                        let (silent, dropped) = {
+                            let c = chain.lock().unwrap();
+                            (number <= c.silent_history_connections || c.silent_scripthashes.contains(req["params"][0].as_str().unwrap_or("")),
+                                number <= c.dropped_history_connections)
+                        };
+                        if dropped {
+                            break;
+                        }
+                        if silent {
+                            continue;
+                        }
+                    }
                     // A gated history query waits OUTSIDE the chain lock (other requests keep flowing).
                     if req["method"].as_str() == Some("blockchain.scripthash.get_history") {
                         let gate = {
@@ -4309,6 +4462,9 @@ fn spawn_fake_chain(chain: SharedChain) -> u16 {
                     }
                 }
             });
+            if last {
+                break; // the listener closes here: the next connection is refused
+            }
         }
     });
     port
@@ -4543,6 +4699,25 @@ async fn two_account_plan(chain: &SharedChain, base: &str, tok: &str) -> [String
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["tx_count"], 5, "{v}");
     [wpkh[0].clone(), tr[0].clone(), addrs(wallet::ScriptType::Pkh)[0].clone(), addrs(wallet::ScriptType::ShWpkh)[0].clone()]
+}
+
+/// D173: the Sign step gives a Ledger the wallet policy of the coin it signs, so every
+/// prepared transaction names its own source wallet, not just "the source".
+#[tokio::test]
+async fn each_prepared_transaction_names_the_source_wallet_of_its_coin() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, _state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    let [wpkh, tr, ..] = two_account_plan(&chain, &base, &tok).await;
+    let (st, v) = api_post(&base, &tok, "txs/build-all", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+
+    let v = api_get(&base, &tok, "txs/awaiting").await;
+    assert_eq!(v["count"], 5, "{v}");
+    let source_of = |address: &str| v["items"].as_array().unwrap().iter()
+        .find(|i| i["details"]["inputs"][0]["address"] == address).unwrap()["source"].clone();
+    assert_eq!(source_of(&wpkh), serde_json::json!({"script_type": "wpkh", "descriptor": format!("wpkh({TPUB_OLD}/<0;1>/*)")}));
+    assert_eq!(source_of(&tr), serde_json::json!({"script_type": "tr", "descriptor": format!("tr({TPUB_OLD}/<0;1>/*)")}));
 }
 
 /// How many times the fake chain was asked about each address's script.
@@ -4799,6 +4974,114 @@ async fn build_progress_belongs_to_the_vault_session_that_started_it() {
     assert_eq!(events_of(&state, "tx.build_all"), 1);
 }
 
+/// The words Prepare transactions is refused with while a batch that is not this plan's is
+/// still ending.
+const BATCH_STILL_STOPPING: &str = "the preparation started for the vault or plan open before is still stopping \
+    (it ends after its current transaction) — press Prepare transactions again in a moment";
+
+/// Code review 2, finding 1: a plan is reset while Prepare transactions runs, and the next
+/// plan gets the same number (plan ids are reused). The old plan's batch is not the new
+/// plan's: its lines are not shown for it, while it runs or after it ended, and a press of
+/// Prepare transactions on the new plan does not join it. While the old batch is still
+/// ending the press is refused and starts nothing; once it has ended the press starts a
+/// batch of the new plan, which prepares all of it.
+#[tokio::test]
+async fn a_batch_running_when_its_plan_is_reset_is_never_the_next_plans() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    two_account_plan(&chain, &base, &tok).await;
+    let plan_number = || -> i64 { state.store_guard().unwrap().conn().query_row("SELECT id FROM plans", [], |r| r.get(0)).unwrap() };
+    assert_eq!(plan_number(), 1);
+    let old_txs = plan_ids(&state);
+    let gate = closed_gate();
+    { let mut c = chain.lock().unwrap(); c.history_gate = Some(gate.clone()); c.history_calls = 0; }
+    let (st, v) = api_post(&base, &tok, "txs/build-all", serde_json::json!({"wait": false})).await;
+    assert_eq!((st, v["started"].as_bool()), (200, Some(true)), "{v}");
+    let old_batch = v["batch"]["batch_id"].clone();
+    // Not the batch's phase: it says "scanning" before its request is at the gate, and with
+    // the gate lifted by then nothing holds the batch.
+    wait_until("the batch's scan at the gate", 15, || chain.lock().unwrap().history_calls > 0).await;
+    // Only the batch's scan stays held: every later request to the read server flows.
+    chain.lock().unwrap().history_gate = None;
+
+    // The plan is discarded while its batch runs, and the same coins are planned again.
+    let (st, v) = api_post(&base, &tok, "plan/reset", serde_json::json!({})).await;
+    assert_eq!(st, 200, "a reset is allowed while a transaction is being prepared: {v}");
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 2})).await;
+    assert_eq!((st, v["tx_count"].as_u64()), (200, Some(5)), "{v}");
+    assert_eq!(plan_number(), 1, "the new plan has the old plan's number");
+    let new_txs = plan_ids(&state);
+    assert!(new_txs.iter().all(|id| !old_txs.contains(id)), "{old_txs:?} {new_txs:?}");
+
+    // The old batch still runs. It is not shown as the new plan's, and a press does not join it.
+    let g = api_get(&base, &tok, "txs/build-all").await;
+    assert_eq!(g, serde_json::json!({"batch": null}), "the old plan's running batch is not the new plan's");
+    let (st, v) = api_post(&base, &tok, "txs/build-all", serde_json::json!({"wait": false})).await;
+    assert_eq!((st, v["error"].as_str()), (409, Some(BATCH_STILL_STOPPING)), "{v}");
+    assert_eq!(plan_states(&state), vec!["queued"; 5], "the refused press prepared nothing");
+
+    open_gate(&gate);
+    // A 409 starts nothing, so the press is repeated until the old batch has ended.
+    let mut answer = (0, serde_json::Value::Null);
+    for _ in 0..100 {
+        // The old batch's record is never the new plan's, running or ended.
+        let g = api_get(&base, &tok, "txs/build-all").await;
+        assert_eq!(g, serde_json::json!({"batch": null}), "before the new plan's own batch");
+        answer = api_post(&base, &tok, "txs/build-all", serde_json::json!({})).await;
+        if answer.0 != 409 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let (st, v) = answer;
+    assert_eq!((st, v["count"].as_u64(), v["joined"].as_bool()), (200, Some(5), Some(false)), "{v}");
+    assert_ne!(v["batch"]["batch_id"], old_batch, "{v}");
+    let built: Vec<i64> = v["built"].as_array().unwrap().iter().map(|b| b["id"].as_i64().unwrap()).collect();
+    assert_eq!(built, new_txs, "the new plan's transactions, in its order: {v}");
+    assert!(v["built"].as_array().unwrap().iter().all(|b| b["psbt"].is_string()), "{v}");
+    assert_eq!(plan_states(&state), vec!["awaiting_signature"; 5]);
+    let g = api_get(&base, &tok, "txs/build-all").await;
+    assert_eq!((&g["batch"]["batch_id"], g["batch"]["built"].as_u64()), (&v["batch"]["batch_id"], Some(5)), "{g}");
+    // Nothing of the old plan was prepared: each transaction was built once, in the new batch.
+    assert_eq!(events_of(&state, "tx.built"), 5);
+    // The old batch ended by itself: the transaction it held and the four after it were
+    // gone, so each was skipped, with no further scan. Its summary row is still written.
+    let summaries: Vec<String> = event_details(&state, "tx.build_all").iter()
+        .map(|d| d.split(" ms=").next().unwrap().to_string()).collect();
+    assert_eq!(summaries, vec!["built=0 skipped=5 failed=0 scans=1", "built=5 skipped=0 failed=0 scans=2"]);
+}
+
+/// The redraw discards a plan too (D157): the batch that prepared the old plan, ended and
+/// still on the page, is not shown for the plan drawn in its place.
+#[tokio::test]
+async fn a_redraw_leaves_no_batch_of_the_plan_it_replaced() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    two_account_plan(&chain, &base, &tok).await;
+    let (st, v) = api_post(&base, &tok, "txs/build-all", serde_json::json!({})).await;
+    assert_eq!((st, v["count"].as_u64()), (200, Some(5)), "{v}");
+    let g = api_get(&base, &tok, "txs/build-all").await;
+    assert_eq!((g["batch"]["running"].as_bool(), g["batch"]["built"].as_u64()), (Some(false), Some(5)), "{g}");
+
+    let (st, v) = api_post(&base, &tok, "plan/regenerate", serde_json::json!({})).await;
+    assert_eq!((st, v["tx_count"].as_u64()), (200, Some(5)), "{v}");
+    let g = api_get(&base, &tok, "txs/build-all").await;
+    assert_eq!(g, serde_json::json!({"batch": null}), "the replaced plan's batch is not the new plan's");
+    assert_eq!(plan_states(&state), vec!["queued"; 5]);
+    let (st, v) = api_post(&base, &tok, "txs/build-all", serde_json::json!({})).await;
+    assert_eq!((st, v["count"].as_u64(), v["joined"].as_bool()), (200, Some(5), Some(false)), "{v}");
+}
+
+/// The states of the current plan's transactions, in the plan's order.
+fn plan_states(state: &Arc<AppState>) -> Vec<String> {
+    let s = state.store_guard().unwrap();
+    let mut stmt = s.conn().prepare("SELECT state FROM planned_txs ORDER BY seq").unwrap();
+    let rows: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect();
+    rows
+}
+
 /// Wait until the fake chain has had no history request for `quiet_ms`.
 async fn chain_quiet(chain: &SharedChain, quiet_ms: u64) {
     let mut last = chain.lock().unwrap().history_calls;
@@ -4834,13 +5117,19 @@ async fn sync_fails_closed_when_any_descriptor_scan_fails() {
     assert_eq!(st, 502, "{v}");
     let err = v["error"].as_str().unwrap();
     assert!(err.contains("INCOMPLETE") && err.contains("pkh") && err.contains("nothing"), "{err}");
+    // A protocol error inside a descriptor's scan is not a scan that was interrupted: it
+    // gets no second try.
+    assert!(!err.contains("tried twice"), "{err}");
+    assert_eq!(events_of(&state, "wallet.sync_second_try"), 0);
     let utxos = api_get(&base, &tok, "wallets/old/utxos").await;
     assert!(utxos.as_array().unwrap().is_empty(), "nothing recorded: {utxos}");
     assert_eq!(events_of(&state, "wallet.sync_failed"), 1);
     assert_eq!(events_of(&state, "wallet.synced"), 0);
-    // A failed scan is over: the progress route is back to idle.
-    assert_eq!(api_get(&base, &tok, "wallets/old/sync/progress").await,
-        serde_json::json!({"running": false, "checked": 0, "started_at": null}));
+    // A failed scan is over: the progress route says none runs (and keeps how it ended:
+    // `sync_progress_gives_the_last_scans_outcome_when_no_scan_runs`).
+    let over = api_get(&base, &tok, "wallets/old/sync/progress").await;
+    assert_eq!((over["running"].as_bool(), over["checked"].as_u64(), over["started_at"].is_null(), over["second_try"].as_bool()),
+        (Some(false), Some(0), true, Some(false)), "{over}");
 
     // Server fixed → the same sync records the coin.
     chain.lock().unwrap().poison_scripthashes.clear();
@@ -4852,6 +5141,270 @@ async fn sync_fails_closed_when_any_descriptor_scan_fails() {
     assert_eq!(v["checked"], 410, "{v}");
     assert_eq!(v["pruned"], 0, "{v}");
     assert_eq!(v["suspicious"], false, "{v}");
+}
+
+/// The read server is slow at first (ticket 06): the scan's first try gets no answer on its
+/// connection, nor on the one the Electrum client opens by itself inside that try. The
+/// second try, on a connection the app opens anew, answers: the sync is a normal success,
+/// the coin is recorded, and the address count is that of one scan, not of both tries.
+#[tokio::test]
+async fn a_scan_whose_first_try_times_out_is_tried_once_more_on_a_new_connection() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    assert_eq!(import(&base, &tok, "old", serde_json::json!({"xpub": TPUB_OLD, "script_type": "wpkh"})).await.status(), 200);
+    let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 3);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid)); c.silent_history_connections = 2; }
+    state.set_scan_request_timeout_secs(1);
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v, serde_json::json!({"utxos": 1, "total_sats": 500_000, "pruned": 0, "suspicious": false, "checked": 110}));
+    let utxos = api_get(&base, &tok, "wallets/old/utxos").await;
+    assert_eq!(utxos.as_array().unwrap().len(), 1, "the coin is recorded: {utxos}");
+    // Both tries are in the vault's log: the first failure with its reason and that a
+    // second try follows, then the success.
+    assert_eq!(event_details(&state, "wallet.sync_second_try"), vec![
+        "wpkh: electrum backend error: the read server did not answer within 1 s (busy, still indexing, or unreachable) — trying once more on a new connection".to_string()]);
+    assert_eq!(events_of(&state, "wallet.synced"), 1);
+    assert_eq!(events_of(&state, "wallet.sync_failed"), 0);
+    // The diagnostic log, the one made to be shared, keeps that line (a scan that worked
+    // is left out of it, so a server that needs two tries every time shows as these).
+    let diagnostic: serde_json::Value = client().get(format!("{base}/api/events/export/diagnostic"))
+        .header("x-longship-token", &tok).send().await.unwrap().json().await.unwrap();
+    let second_tries: Vec<&str> = diagnostic["events"].as_array().unwrap().iter()
+        .filter(|e| e["kind"] == "wallet.sync_second_try").map(|e| e["detail"].as_str().unwrap()).collect();
+    assert_eq!(second_tries, vec![
+        "wpkh: electrum backend error: the read server did not answer within 1 s (busy, still indexing, or unreachable) — trying once more on a new connection"]);
+    // Four connections: the first try's, the client's own reconnect inside it, the second
+    // try's, and the address-history lookup's after the scan. The app opened three of them
+    // itself; with the second try on the first try's connection it would be two.
+    let (connections, pinged) = { let c = chain.lock().unwrap(); (c.connections, c.pinged_connections) };
+    assert_eq!((connections, pinged), (4, 3));
+}
+
+/// The same when the connection drops mid-scan instead of going silent.
+#[tokio::test]
+async fn a_scan_whose_connection_drops_is_tried_once_more_on_a_new_connection() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    assert_eq!(import(&base, &tok, "old", serde_json::json!({"xpub": TPUB_OLD, "script_type": "wpkh"})).await.status(), 200);
+    let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 3);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid)); c.dropped_history_connections = 2; }
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v, serde_json::json!({"utxos": 1, "total_sats": 500_000, "pruned": 0, "suspicious": false, "checked": 110}));
+    assert_eq!(events_of(&state, "wallet.sync_second_try"), 1);
+    assert_eq!(events_of(&state, "wallet.synced"), 1);
+    let (connections, pinged) = { let c = chain.lock().unwrap(); (c.connections, c.pinged_connections) };
+    assert_eq!((connections, pinged), (4, 3));
+}
+
+/// A refused connection does not pass by itself: the sync fails at once, as before, with
+/// no second try. (The scan here is refused at its first connect; that a refusal inside a
+/// descriptor's scan is not tried again either is the rule tested in `chain`.)
+#[tokio::test]
+async fn a_refused_connection_fails_the_scan_after_one_try() {
+    let (base, tok, state, _dir) = start_with_electrum("tcp://127.0.0.1:1").await; // nothing listens
+    assert_eq!(import(&base, &tok, "old", serde_json::json!({"xpub": TPUB_OLD, "script_type": "wpkh"})).await.status(), 200);
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_ne!(st, 200, "{v}");
+    let err = v["error"].as_str().unwrap();
+    assert!(err.contains("Connection refused"), "{err}");
+    assert!(!err.contains("tried twice"), "{err}");
+    assert_eq!(events_of(&state, "wallet.sync_second_try"), 0);
+    assert_eq!(events_of(&state, "wallet.synced"), 0);
+}
+
+/// A read server that accepts the connection, answers the connect ping and then never
+/// answers the scan (busy, still indexing, stuck): the scan is tried twice, each try on its
+/// own connection, and then the sync fails with the route's sentence, the reason in words
+/// that name the timeout (not the OS text for a socket read that timed out, "Resource
+/// temporarily unavailable (os error 11)") and the fact that it was tried twice. Nothing is
+/// recorded. While the second try runs the progress route says so, and its count never
+/// goes down. The timeout is 1 s here instead of 60; the client's two attempts inside each
+/// try, its 2 s pause between them and the pause before the second try are real.
+#[tokio::test]
+async fn sync_against_a_server_that_never_answers_the_scan_is_tried_twice_then_fails_and_records_nothing() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    assert_eq!(import(&base, &tok, "old", serde_json::json!({"xpub": TPUB_OLD, "script_type": "wpkh"})).await.status(), 200);
+    let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 3);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid)); c.silent_history_connections = usize::MAX; }
+    state.set_scan_request_timeout_secs(1);
+
+    let sync = { let (base, tok) = (base.clone(), tok.clone());
+        tokio::spawn(async move { api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await }) };
+    // Watch the progress route until the scan is over.
+    let mut seen: Vec<(u64, bool)> = Vec::new(); // (checked, second_try) of every running answer
+    while !sync.is_finished() {
+        let p = api_get(&base, &tok, "wallets/old/sync/progress").await;
+        if p["running"] == true {
+            seen.push((p["checked"].as_u64().unwrap(), p["second_try"].as_bool().unwrap()));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (st, v) = sync.await.unwrap();
+    assert_eq!(st, 502, "{v}");
+    assert_eq!(v["error"], "source scan INCOMPLETE: 1 of 1 descriptor scan(s) failed (wpkh: electrum backend error: \
+        the read server did not answer within 1 s (busy, still indexing, or unreachable), tried twice) — nothing \
+        was recorded, because a partial coin list presented as complete is how a migration \
+        silently leaves funds behind. Fix the node connection and sync again");
+    let utxos = api_get(&base, &tok, "wallets/old/utxos").await;
+    assert!(utxos.as_array().unwrap().is_empty(), "nothing recorded: {utxos}");
+    assert_eq!(events_of(&state, "wallet.sync_second_try"), 1);
+    assert_eq!(event_details(&state, "wallet.sync_failed"), vec![
+        "1 of 1 descriptor scan(s) failed — nothing recorded: wpkh: electrum backend error: the read server did not answer within 1 s (busy, still indexing, or unreachable), tried twice".to_string()]);
+    assert_eq!(events_of(&state, "wallet.synced"), 0);
+    // The first try asked about its first ten addresses and got no answer; the second try
+    // asks about the same ten, so the count stays at ten throughout.
+    assert!(seen.iter().any(|(_, second)| !second) && seen.iter().any(|(_, second)| *second), "both tries were seen running: {seen:?}");
+    let first_second = seen.iter().position(|(_, second)| *second).unwrap();
+    assert!(seen[first_second..].iter().all(|(_, second)| *second), "the second try runs to the end: {seen:?}");
+    assert!(seen[first_second..].iter().all(|(checked, _)| *checked == 10), "{seen:?}");
+    assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "the count never goes down: {seen:?}");
+    // No scan runs any more, and that answer says no second try.
+    let over = api_get(&base, &tok, "wallets/old/sync/progress").await;
+    assert_eq!((over["running"].as_bool(), over["checked"].as_u64(), over["started_at"].is_null(), over["second_try"].as_bool()),
+        (Some(false), Some(0), true, Some(false)), "{over}");
+}
+
+/// The scripthashes of the first ten receive addresses of one address type of the source.
+fn first_scripthashes(script_type: wallet::ScriptType) -> std::collections::HashSet<String> {
+    wallet::derive_addresses(script_type, TPUB_OLD, Network::Regtest, &[0], 0, 10).unwrap()
+        .iter().map(|a| electrum_scripthash(a)).collect()
+}
+
+/// A source with all four address types, the coin on the wpkh one. Answers the app's
+/// address, its token, its state and the temp dir that holds it.
+async fn four_type_source_with_one_coin(chain: &SharedChain) -> (String, String, Arc<AppState>, tempfile::TempDir) {
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    assert_eq!(import(&base, &tok, "old", serde_json::json!({"xpub": TPUB_OLD, "script_type": "all"})).await.status(), 200);
+    let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 3);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid)); }
+    state.set_scan_request_timeout_secs(1);
+    (base, tok, state, dir)
+}
+
+/// More than one descriptor, the read server slow at first: the first address type's scan
+/// gets no answer and is tried once more on a new connection; the three after it are
+/// scanned on that connection. A normal success, with the address count of one scan of
+/// each type.
+#[tokio::test]
+async fn a_second_try_on_the_first_of_four_address_types_leaves_the_rest_scanned_once() {
+    let chain = shared(FakeChain::new());
+    let (base, tok, state, _dir) = four_type_source_with_one_coin(&chain).await;
+    chain.lock().unwrap().silent_history_connections = 2;
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v, serde_json::json!({"utxos": 1, "total_sats": 500_000, "pruned": 0, "suspicious": false, "checked": 410}));
+    assert_eq!(event_details(&state, "wallet.sync_second_try"), vec![
+        "pkh: electrum backend error: the read server did not answer within 1 s (busy, still indexing, or unreachable) — trying once more on a new connection".to_string()]);
+    assert_eq!(events_of(&state, "wallet.synced"), 1);
+    // The same four connections as with one address type: the three types after the second
+    // try opened none of their own.
+    let (connections, pinged) = { let c = chain.lock().unwrap(); (c.connections, c.pinged_connections) };
+    assert_eq!((connections, pinged), (4, 3));
+}
+
+/// One address type of four gets no answer on either try; the other three are answered,
+/// one of them with the coin. The sync fails and records nothing, the coin included.
+#[tokio::test]
+async fn one_address_type_failing_twice_beside_three_that_succeed_records_nothing() {
+    let chain = shared(FakeChain::new());
+    let (base, tok, state, _dir) = four_type_source_with_one_coin(&chain).await;
+    chain.lock().unwrap().silent_scripthashes = first_scripthashes(wallet::ScriptType::ShWpkh);
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 502, "{v}");
+    assert_eq!(v["error"], "source scan INCOMPLETE: 1 of 4 descriptor scan(s) failed (sh-wpkh: electrum backend error: \
+        the read server did not answer within 1 s (busy, still indexing, or unreachable), tried twice) — nothing \
+        was recorded, because a partial coin list presented as complete is how a migration \
+        silently leaves funds behind. Fix the node connection and sync again");
+    let utxos = api_get(&base, &tok, "wallets/old/utxos").await;
+    assert!(utxos.as_array().unwrap().is_empty(), "nothing recorded: {utxos}");
+    assert_eq!(events_of(&state, "wallet.sync_second_try"), 1);
+    assert_eq!(events_of(&state, "wallet.synced"), 0);
+}
+
+/// Once one address type has failed twice the sync can only fail, so the types after it are
+/// scanned once and get no second try. Every one of them is still scanned, and the failure
+/// counts them all. Here the server answers no scan at all: four types, one second try.
+#[tokio::test]
+async fn after_one_address_type_has_failed_twice_the_later_ones_get_no_second_try() {
+    let chain = shared(FakeChain::new());
+    let (base, tok, state, _dir) = four_type_source_with_one_coin(&chain).await;
+    chain.lock().unwrap().silent_history_connections = usize::MAX;
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 502, "{v}");
+    assert_eq!(v["error"], "source scan INCOMPLETE: 4 of 4 descriptor scan(s) failed (\
+        pkh: electrum backend error: the read server did not answer within 1 s (busy, still indexing, or unreachable), tried twice; \
+        sh-wpkh: electrum backend error: the read server did not answer within 1 s (busy, still indexing, or unreachable); \
+        wpkh: electrum backend error: the read server did not answer within 1 s (busy, still indexing, or unreachable); \
+        tr: electrum backend error: the read server did not answer within 1 s (busy, still indexing, or unreachable)) — nothing \
+        was recorded, because a partial coin list presented as complete is how a migration \
+        silently leaves funds behind. Fix the node connection and sync again");
+    assert_eq!(event_details(&state, "wallet.sync_second_try"), vec![
+        "pkh: electrum backend error: the read server did not answer within 1 s (busy, still indexing, or unreachable) — trying once more on a new connection".to_string()]);
+    let utxos = api_get(&base, &tok, "wallets/old/utxos").await;
+    assert!(utxos.as_array().unwrap().is_empty(), "nothing recorded: {utxos}");
+    assert_eq!(events_of(&state, "wallet.synced"), 0);
+}
+
+/// The same after a failure that gets no second try of its own: the first address type
+/// fails on a protocol error, a later one gets no answer. Neither is tried again.
+#[tokio::test]
+async fn after_an_address_type_failed_on_an_error_that_is_not_retried_a_later_timeout_gets_no_second_try() {
+    let chain = shared(FakeChain::new());
+    let (base, tok, state, _dir) = four_type_source_with_one_coin(&chain).await;
+    { let mut c = chain.lock().unwrap();
+      c.poison_scripthashes = first_scripthashes(wallet::ScriptType::Pkh);
+      c.silent_scripthashes = first_scripthashes(wallet::ScriptType::Tr); }
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 502, "{v}");
+    let err = v["error"].as_str().unwrap();
+    assert!(err.starts_with("source scan INCOMPLETE: 2 of 4 descriptor scan(s) failed (pkh: "), "{err}");
+    assert!(err.contains("; tr: electrum backend error: the read server did not answer within 1 s (busy, still indexing, or unreachable)) — nothing"), "{err}");
+    assert!(!err.contains("tried twice"), "{err}");
+    assert_eq!(events_of(&state, "wallet.sync_second_try"), 0);
+    let utxos = api_get(&base, &tok, "wallets/old/utxos").await;
+    assert!(utxos.as_array().unwrap().is_empty(), "nothing recorded: {utxos}");
+}
+
+/// The second try's new connection cannot be made: the server went away after the first
+/// try. The address type fails with the reason the connection gave, and nothing is recorded.
+#[tokio::test]
+async fn a_second_try_that_cannot_connect_fails_the_scan_and_records_nothing() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    assert_eq!(import(&base, &tok, "old", serde_json::json!({"xpub": TPUB_OLD, "script_type": "wpkh"})).await.status(), 200);
+    let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 3);
+    // Two connections belong to the first try (its own, and the Electrum client's reconnect
+    // inside it); the third would be the second try's.
+    { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid));
+      c.silent_history_connections = usize::MAX; c.stop_listening_after = 2; }
+    state.set_scan_request_timeout_secs(1);
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 502, "{v}");
+    let err = v["error"].as_str().unwrap();
+    assert!(err.starts_with("source scan INCOMPLETE: 1 of 1 descriptor scan(s) failed (wpkh: "), "{err}");
+    assert!(err.contains("Connection refused"), "{err}");
+    assert_eq!(events_of(&state, "wallet.sync_second_try"), 1, "the second try was started");
+    assert_eq!(events_of(&state, "wallet.sync_failed"), 1);
+    assert_eq!(events_of(&state, "wallet.synced"), 0);
+    let utxos = api_get(&base, &tok, "wallets/old/utxos").await;
+    assert!(utxos.as_array().unwrap().is_empty(), "nothing recorded: {utxos}");
+    assert_eq!(chain.lock().unwrap().connections, 2, "no third connection was accepted");
 }
 
 /// §7 notes 12/30/57 on the manual sync: a claimed coin is never deleted by a scan; a
@@ -5022,8 +5575,7 @@ async fn sync_progress_reports_a_growing_count_while_a_scan_runs() {
     import_both_wallets(&base, &tok).await;
     let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 41);
     { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid)); }
-    let idle = serde_json::json!({"running": false, "checked": 0, "started_at": null});
-    assert_eq!(api_get(&base, &tok, "wallets/old/sync/progress").await, idle);
+    assert_eq!(api_get(&base, &tok, "wallets/old/sync/progress").await, scan_idle());
 
     let gate = closed_gate();
     { let mut c = chain.lock().unwrap(); c.history_gate = Some(gate.clone()); c.history_calls = 0; }
@@ -5037,7 +5589,9 @@ async fn sync_progress_reports_a_growing_count_while_a_scan_runs() {
     assert_eq!(held["checked"], 10, "{held}");
     let started_at = held["started_at"].as_u64().unwrap();
     assert!(started_at > 1_700_000_000, "a unix time: {held}");
-    assert_eq!(held.as_object().unwrap().len(), 3, "the count only, nothing about which addresses: {held}");
+    assert_eq!(held["second_try"], false, "{held}");
+    assert_eq!(held["last"], serde_json::Value::Null, "{held}");
+    assert_eq!(held.as_object().unwrap().len(), 5, "the count, the second-try flag and the outcome before it; nothing about which addresses: {held}");
 
     // Answer the first batch one request at a time: each request waits at the gate that
     // was in place when it arrived. The eleventh request is the first of the second batch,
@@ -5054,14 +5608,16 @@ async fn sync_progress_reports_a_growing_count_while_a_scan_runs() {
         assert!(p["checked"].as_u64().unwrap() >= 10, "never below the first batch: {p}");
     }
     let held = api_get(&base, &tok, "wallets/old/sync/progress").await;
-    assert_eq!(held, serde_json::json!({"running": true, "checked": 20, "started_at": started_at}));
+    assert_eq!(held, serde_json::json!({"running": true, "checked": 20, "started_at": started_at, "second_try": false, "last": null}));
 
     chain.lock().unwrap().history_gate = None;
     open_gate(&gate);
     let (st, v) = sync.await.unwrap();
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["checked"], 110, "{v}");
-    assert_eq!(api_get(&base, &tok, "wallets/old/sync/progress").await, idle);
+    let over = api_get(&base, &tok, "wallets/old/sync/progress").await;
+    assert_eq!((over["running"].as_bool(), over["checked"].as_u64(), over["started_at"].is_null()), (Some(false), Some(0), true), "{over}");
+    assert_eq!(last_scan(&over).as_object().unwrap().len(), 3, "ok, the coin count and no failure words; nothing about which addresses: {over}");
 }
 
 /// first-box-run 04: a scan the browser stopped waiting for is still running, and the
@@ -5072,9 +5628,10 @@ async fn sync_progress_reports_a_growing_count_while_a_scan_runs() {
 async fn sync_progress_keeps_reporting_a_scan_whose_request_was_dropped() {
     let chain = shared(FakeChain::new());
     let port = spawn_fake_chain(chain.clone());
-    let (base, tok, _state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
     import_both_wallets(&base, &tok).await;
-    let idle = serde_json::json!({"running": false, "checked": 0, "started_at": null});
+    let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 41);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid)); }
 
     let gate = closed_gate();
     { let mut c = chain.lock().unwrap(); c.history_gate = Some(gate.clone()); c.history_calls = 0; }
@@ -5090,16 +5647,20 @@ async fn sync_progress_keeps_reporting_a_scan_whose_request_was_dropped() {
     let held = api_get(&base, &tok, "wallets/old/sync/progress").await;
     assert_eq!((held["running"].as_bool(), held["checked"].as_u64()), (Some(true), Some(10)), "{held}");
 
-    // The scan ends by itself once the server answers; then nothing is running.
+    // The scan ends by itself once the server answers; then nothing is running, and what
+    // it found is recorded and kept as the last outcome although nobody waited for it
+    // (vault-and-scan-follow-ups 02: a page loaded meanwhile is told how it ended).
     chain.lock().unwrap().history_gate = None;
     open_gate(&gate);
     let mut last = held;
     for _ in 0..300 {
         last = api_get(&base, &tok, "wallets/old/sync/progress").await;
-        if last == idle { break; }
+        if last["running"] == false { break; }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(last, idle);
+    assert_eq!((last["running"].as_bool(), last["checked"].as_u64()), (Some(false), Some(0)), "{last}");
+    assert_eq!(last_scan(&last), serde_json::json!({"ok": true, "utxos": 1, "error": null}));
+    assert_eq!(coin_rows(&state), vec![(format!("{funding_txid}:0"), 500_000)]);
 }
 
 /// first-box-run 04: the progress route is refused exactly as the sync route is: 401
@@ -5124,45 +5685,720 @@ async fn sync_progress_requires_auth_and_an_unlocked_vault() {
     assert_eq!(st, 423);
 }
 
-/// first-box-run 04: a second sync while one runs behaves as before: nothing refuses it,
-/// both scans run and both answer in full. The progress route shows one of them (the one
-/// started last) and goes idle when both are done.
+/// The progress answer when no scan runs and none has ended in this session.
+fn scan_idle() -> serde_json::Value {
+    serde_json::json!({"running": false, "checked": 0, "started_at": null, "second_try": false, "last": null})
+}
+
+/// The progress answer's kept outcome with its time taken out (checked to be a unix time).
+fn last_scan(progress: &serde_json::Value) -> serde_json::Value {
+    let mut last = progress["last"].clone();
+    let ended = last.as_object_mut().unwrap_or_else(|| panic!("no kept outcome: {progress}")).remove("ended_at");
+    assert!(ended.and_then(|t| t.as_u64()).is_some_and(|t| t > 1_700_000_000), "ended_at is a unix time: {progress}");
+    last
+}
+
+/// Start a sync request in the background.
+fn spawn_sync(base: &str, tok: &str) -> tokio::task::JoinHandle<(u16, serde_json::Value)> {
+    let (b, t) = (base.to_string(), tok.to_string());
+    tokio::spawn(async move { api_post(&b, &t, "wallets/old/sync", serde_json::json!({})).await })
+}
+
+/// vault-and-scan-follow-ups 02: one source scan at a time per vault. A second sync while
+/// one runs starts no scan: it waits for the running one and gets the same answer. The
+/// read server sees one scan's requests (each script asked about once), the coins are
+/// recorded once. (Before: `a_second_sync_while_one_runs_still_runs_and_answers`, which
+/// pinned that both scans ran. What two scans side by side recorded was shown by two tests
+/// that passed on that server and cannot be driven through the route any more: commit
+/// `739c207`, and the ticket's Comments.)
 #[tokio::test]
-async fn a_second_sync_while_one_runs_still_runs_and_answers() {
+async fn a_second_sync_while_one_runs_starts_no_scan_and_gets_the_same_answer() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    import_both_wallets(&base, &tok).await;
+    let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 41);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid)); }
+
+    let gate = closed_gate();
+    { let mut c = chain.lock().unwrap(); c.history_gate = Some(gate.clone()); c.history_calls = 0; c.history_by_sh.clear(); }
+    let first = spawn_sync(&base, &tok);
+    wait_until("first scan in flight", 15, || chain.lock().unwrap().history_calls >= 1).await;
+    let second = spawn_sync(&base, &tok);
+    wait_until("the second request waits for the running scan", 15, || state.scan_requests_waiting() == 1).await;
+    assert_eq!(chain.lock().unwrap().history_calls, 1, "the second request started no scan");
+    let held = api_get(&base, &tok, "wallets/old/sync/progress").await;
+    assert_eq!((held["running"].as_bool(), held["checked"].as_u64()), (Some(true), Some(10)), "{held}");
+
+    chain.lock().unwrap().history_gate = None;
+    open_gate(&gate);
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    assert_eq!(first, (200, serde_json::json!({"utxos": 1, "total_sats": 500_000, "pruned": 0, "suspicious": false, "checked": 110})));
+    assert_eq!(second, first, "the waiting request gets the running scan's answer");
+    {
+        let c = chain.lock().unwrap();
+        // 110 for the scan, and one more for the coin's address (how often it was used).
+        assert_eq!(c.history_calls, 111, "one scan's requests, not two");
+        assert_eq!(c.history_by_sh.values().filter(|asked| **asked > 1).count(), 1, "only the coin's address was asked about again");
+        assert_eq!(c.history_by_sh.values().copied().max(), Some(2));
+    }
+    assert_eq!(events_of(&state, "wallet.synced"), 1, "recorded once");
+    assert_eq!(coin_rows(&state), vec![(format!("{funding_txid}:0"), 500_000)]);
+}
+
+/// vault-and-scan-follow-ups 02: the same when the one scan fails. Both requests get the
+/// failure, in the same words; the fail-closed rule stands and nothing is recorded.
+#[tokio::test]
+async fn a_second_sync_while_one_runs_gets_the_same_failure_and_nothing_is_recorded() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    import_both_wallets(&base, &tok).await;
+    let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 41);
+    let wpkh = wallet::derive_addresses(wallet::ScriptType::Wpkh, TPUB_OLD, Network::Regtest, &[0], 0, 10).unwrap();
+    let gate = closed_gate();
+    { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid));
+      c.poison_scripthashes = wpkh.iter().map(|a| electrum_scripthash(a)).collect();
+      c.history_gate = Some(gate.clone()); c.history_calls = 0; }
+
+    let first = spawn_sync(&base, &tok);
+    wait_until("first scan in flight", 15, || chain.lock().unwrap().history_calls >= 1).await;
+    let second = spawn_sync(&base, &tok);
+    wait_until("the second request waits for the running scan", 15, || state.scan_requests_waiting() == 1).await;
+    assert_eq!(chain.lock().unwrap().history_calls, 1, "the second request started no scan");
+
+    chain.lock().unwrap().history_gate = None;
+    open_gate(&gate);
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    assert_eq!(first.0, 502, "{first:?}");
+    let words = first.1["error"].as_str().unwrap().to_string();
+    assert!(words.starts_with("source scan INCOMPLETE: 1 of 1 descriptor scan(s) failed (wpkh: ") && words.contains("poisoned script (test)"), "{words}");
+    assert_eq!(second, first, "the waiting request gets the same failure");
+    assert_eq!(events_of(&state, "wallet.sync_failed"), 1, "one scan failed, not two");
+    assert_eq!(events_of(&state, "wallet.synced"), 0);
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "nothing recorded");
+}
+
+/// vault-and-scan-follow-ups 02: the server keeps the last scan's outcome for the open
+/// vault and the progress route gives it when no scan runs: failed, with the words the
+/// starting request got; or ok, with the coin count. While a scan runs it gives none.
+#[tokio::test]
+async fn sync_progress_gives_the_last_scans_outcome_when_no_scan_runs() {
     let chain = shared(FakeChain::new());
     let port = spawn_fake_chain(chain.clone());
     let (base, tok, _state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    import_both_wallets(&base, &tok).await;
+    let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 41);
+    let wpkh = wallet::derive_addresses(wallet::ScriptType::Wpkh, TPUB_OLD, Network::Regtest, &[0], 0, 10).unwrap();
+    { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid));
+      c.poison_scripthashes = wpkh.iter().map(|a| electrum_scripthash(a)).collect(); }
+    assert_eq!(api_get(&base, &tok, "wallets/old/sync/progress").await, scan_idle(), "no scan yet");
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 502, "{v}");
+    let after = api_get(&base, &tok, "wallets/old/sync/progress").await;
+    assert_eq!((after["running"].as_bool(), after["checked"].as_u64()), (Some(false), Some(0)), "{after}");
+    assert_eq!(last_scan(&after), serde_json::json!({"ok": false, "utxos": null, "error": v["error"]}),
+        "the failure, in the words the request got");
+    assert!(v["error"].as_str().unwrap().starts_with("source scan INCOMPLETE: 1 of 1 descriptor scan(s) failed (wpkh: "), "{v}");
+
+    // The next scan, held: while it runs, the outcome before it is not given.
+    let gate = closed_gate();
+    { let mut c = chain.lock().unwrap(); c.poison_scripthashes.clear(); c.history_gate = Some(gate.clone()); c.history_calls = 0; }
+    let sync = spawn_sync(&base, &tok);
+    wait_until("scan in flight", 15, || chain.lock().unwrap().history_calls >= 1).await;
+    let held = api_get(&base, &tok, "wallets/old/sync/progress").await;
+    assert_eq!((held["running"].as_bool(), held["last"].is_null()), (Some(true), true), "{held}");
+    chain.lock().unwrap().history_gate = None;
+    open_gate(&gate);
+    let (st, v) = sync.await.unwrap();
+    assert_eq!(st, 200, "{v}");
+    let after = api_get(&base, &tok, "wallets/old/sync/progress").await;
+    assert_eq!(after["running"], false, "{after}");
+    assert_eq!(last_scan(&after), serde_json::json!({"ok": true, "utxos": 1, "error": null}));
+}
+
+/// vault-and-scan-follow-ups 02: the kept outcome belongs to the open vault's session.
+/// Closing the vault forgets it: another vault never sees it, and the same vault opened
+/// again does not either.
+#[tokio::test]
+async fn closing_the_vault_forgets_the_scan_outcome_and_another_vault_never_sees_it() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, _state, _vdir, _dir) = start_vault_rig_with("one", &format!("tcp://127.0.0.1:{port}")).await;
+    import_both_wallets(&base, &tok).await;
+    let wpkh = wallet::derive_addresses(wallet::ScriptType::Wpkh, TPUB_OLD, Network::Regtest, &[0], 0, 10).unwrap();
+    chain.lock().unwrap().poison_scripthashes = wpkh.iter().map(|a| electrum_scripthash(a)).collect();
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 502, "{v}");
+    let kept = api_get(&base, &tok, "wallets/old/sync/progress").await;
+    assert_eq!(last_scan(&kept), serde_json::json!({"ok": false, "utxos": null, "error": v["error"]}));
+
+    let (st, v) = api_post(&base, &tok, "vault/lock", serde_json::json!({})).await;
+    assert_eq!((st, v["screen_locked"].as_bool()), (200, Some(false)), "the vault closed: {v}");
+    let (st, v) = api_post(&base, &tok, "vault/create", serde_json::json!({"name": "two", "password": BG_PW})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(api_get(&base, &tok, "wallets/old/sync/progress").await, scan_idle(), "another vault");
+
+    let (st, v) = api_post(&base, &tok, "vault/lock", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = api_post(&base, &tok, "vault/open", serde_json::json!({"name": "one", "password": BG_PW})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(api_get(&base, &tok, "wallets/old/sync/progress").await, scan_idle(), "the same vault, opened again");
+}
+
+/// vault-and-scan-follow-ups 02: a scan still running when its vault is closed and opened
+/// again is that vault's one scan. The progress route shows it, a sync asked for now waits
+/// for it and starts none, and what it found is recorded once. It began before the close,
+/// so it leaves no outcome behind.
+#[tokio::test]
+async fn a_sync_after_the_vault_was_closed_and_opened_again_waits_for_the_scan_still_running() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _vdir, _dir) = start_vault_rig_with("one", &format!("tcp://127.0.0.1:{port}")).await;
     import_both_wallets(&base, &tok).await;
     let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 41);
     { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid)); }
 
     let gate = closed_gate();
     { let mut c = chain.lock().unwrap(); c.history_gate = Some(gate.clone()); c.history_calls = 0; }
-    let start_sync = || {
-        let (b, t) = (base.clone(), tok.clone());
-        tokio::spawn(async move { api_post(&b, &t, "wallets/old/sync", serde_json::json!({})).await })
-    };
-    let first = start_sync();
-    wait_until("first scan in flight", 15, || chain.lock().unwrap().history_calls >= 1).await;
-    let second = start_sync();
-    wait_until("second scan in flight", 15, || chain.lock().unwrap().history_calls >= 2).await;
-    let held = api_get(&base, &tok, "wallets/old/sync/progress").await;
-    assert_eq!(held["running"], true, "{held}");
-    assert_eq!(held["checked"], 10, "one scan's count, not the two added up: {held}");
+    let first = spawn_sync(&base, &tok);
+    wait_until("scan in flight", 15, || chain.lock().unwrap().history_calls >= 1).await;
+    let (st, v) = api_post(&base, &tok, "vault/lock", serde_json::json!({})).await;
+    assert_eq!((st, v["screen_locked"].as_bool()), (200, Some(false)), "the vault closed: {v}");
+    let (st, v) = api_post(&base, &tok, "vault/open", serde_json::json!({"name": "one", "password": BG_PW})).await;
+    assert_eq!(st, 200, "{v}");
 
+    let held = api_get(&base, &tok, "wallets/old/sync/progress").await;
+    assert_eq!((held["running"].as_bool(), held["checked"].as_u64()), (Some(true), Some(10)), "{held}");
+    let second = spawn_sync(&base, &tok);
+    wait_until("the second request waits for the running scan", 15, || state.scan_requests_waiting() == 1).await;
+    assert_eq!(chain.lock().unwrap().history_calls, 1, "the second request started no scan");
+
+    chain.lock().unwrap().history_gate = None;
     open_gate(&gate);
-    for sync in [first, second] {
-        let (st, v) = sync.await.unwrap();
-        assert_eq!(st, 200, "{v}");
-        assert_eq!(v["utxos"], 1, "{v}");
-        assert_eq!(v["total_sats"], 500_000, "{v}");
-        assert_eq!(v["checked"], 110, "each answer carries its own scan's count: {v}");
-    }
-    assert_eq!(api_get(&base, &tok, "wallets/old/sync/progress").await,
-        serde_json::json!({"running": false, "checked": 0, "started_at": null}));
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    assert_eq!(first, (200, serde_json::json!({"utxos": 1, "total_sats": 500_000, "pruned": 0, "suspicious": false, "checked": 110})));
+    assert_eq!(second, first);
+    assert_eq!(chain.lock().unwrap().history_calls, 111, "one scan's requests");
+    assert_eq!(coin_rows(&state), vec![(format!("{funding_txid}:0"), 500_000)]);
+    assert_eq!(api_get(&base, &tok, "wallets/old/sync/progress").await, scan_idle(), "no outcome of a scan from before the close");
 }
 
-/// D50, the scheduler's own sync (`scheduler::upsert_utxos` guard): a heartbeat scan held
+/// vault-and-scan-follow-ups 02: a sync asked for after the source was replaced does not
+/// wait for the scan of the key it replaced (that scan can only be refused): it scans the
+/// new key itself. The refused scan, ending later, does not take the kept outcome.
+#[tokio::test]
+async fn a_sync_of_a_replaced_source_does_not_wait_for_the_scan_of_the_old_key() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    import_both_wallets(&base, &tok).await;
+    let (funding_txid, funding_hex) = coinbase_to(&old_address(0), 500_000, 41);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&funding_hex); c.mine(Some(&funding_txid)); }
+
+    let gate = closed_gate();
+    { let mut c = chain.lock().unwrap(); c.history_gate = Some(gate.clone()); c.history_calls = 0; }
+    let old_scan = spawn_sync(&base, &tok);
+    wait_until("scan in flight", 15, || chain.lock().unwrap().history_calls > 0).await;
+    let r = import(&base, &tok, "old", serde_json::json!({"xpub": TPUB_THIRD, "script_type": "wpkh"})).await;
+    assert_eq!(r.status(), 200);
+    chain.lock().unwrap().history_gate = None; // the old key's scan still waits at its own gate
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64(), v["checked"].as_u64()), (200, Some(0), Some(100)), "the new key's own scan: {v}");
+
+    open_gate(&gate);
+    let (st, v) = old_scan.await.unwrap();
+    assert_eq!(st, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("source wallet changed"), "{v}");
+    let after = api_get(&base, &tok, "wallets/old/sync/progress").await;
+    assert_eq!(after["running"], false, "{after}");
+    assert_eq!(last_scan(&after), serde_json::json!({"ok": true, "utxos": 0, "error": null}), "the new key's scan is the last one");
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new());
+}
+
+/// The source's coin rows as recorded, in outpoint order.
+fn coin_rows(state: &Arc<AppState>) -> Vec<(String, i64)> {
+    let s = state.store_guard().unwrap();
+    let mut stmt = s.conn().prepare("SELECT outpoint, amount_sats FROM utxos ORDER BY outpoint").unwrap();
+    let rows: Vec<(String, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(|r| r.ok()).collect();
+    rows
+}
+
+/// Start a scan with `start` and hold it once the read server has answered its first two
+/// history requests (addresses 0 and 1 of the first descriptor): it has read those and
+/// waits at the gate returned. Requests of other scans flow freely meanwhile.
+async fn held_after_two_addresses<T>(
+    chain: &SharedChain, start: impl FnOnce() -> T,
+) -> (T, std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>) {
+    let mut gate = closed_gate();
+    { let mut c = chain.lock().unwrap(); c.history_gate = Some(gate.clone()); c.history_calls = 0; }
+    let scan = start();
+    wait_until("the scan in flight", 15, || chain.lock().unwrap().history_calls >= 1).await;
+    for answered in 1..=2 {
+        let next = closed_gate();
+        chain.lock().unwrap().history_gate = Some(next.clone());
+        open_gate(&gate);
+        gate = next;
+        wait_until("the scan's next request", 15, || chain.lock().unwrap().history_calls > answered).await;
+    }
+    chain.lock().unwrap().history_gate = None;
+    (scan, gate)
+}
+
+/// The words a scan answers when its list was not recorded (D155).
+const SCAN_NOT_RECORDED: &str = "This scan was not recorded: the coin list changed while it read the chain, and neither the scan nor the list is known to be the newer. Scan again for a list that is up to date. While a transaction is being watched, the migration refreshes the list itself about every minute.";
+
+/// A source of one coin X at address 0, a plan of one transaction spending it, signed.
+/// Returns X's txid, the planned transaction's id and its txid.
+async fn one_coin_plan_signed(chain: &SharedChain, base: &str, tok: &str, state: &Arc<AppState>, tag: u8) -> (String, i64, String) {
+    import_both_wallets(base, tok).await;
+    let (x, x_hex) = coinbase_to(&old_address(0), 500_000, tag);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&x_hex); c.mine(Some(&x)); }
+    let (st, v) = api_post(base, tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = api_post(base, tok, "plan/generate", serde_json::json!({"dial": 2})).await;
+    assert_eq!(st, 200, "{v}");
+    let id: i64 = {
+        let s = state.store_guard().unwrap();
+        s.conn().query_row("SELECT id FROM planned_txs ORDER BY seq LIMIT 1", [], |r| r.get(0)).unwrap()
+    };
+    let (txid, _hex) = seed_signed_with_real_tx(state, id, &x);
+    (x, id, txid)
+}
+
+/// vault-and-scan-follow-ups 07: a scan the user started reads the address of coin X and is
+/// held. The plan's transaction spending X is sent and mined, and a beat confirms it: X's
+/// row is gone. The held scan ends after that with X still in its list. Its list is older
+/// than what is recorded, so it is not written: X does not come back as a coin to plan
+/// with, and the scan's answer says so in plain words, with the recorded list's numbers.
+#[tokio::test]
+async fn a_user_scan_that_read_a_coin_before_the_beat_confirmed_its_spend_does_not_put_it_back() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    let (_x, id, txid) = one_coin_plan_signed(&chain, &base, &tok, &state, 81).await;
+
+    let (held_scan, gate) = held_after_two_addresses(&chain, || spawn_sync(&base, &tok)).await;
+
+    // The transaction is sent, mined, and confirmed by the next beat (regtest: one block).
+    let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["broadcasted"], serde_json::json!([txid]), "{v}");
+    chain.lock().unwrap().mine(Some(&txid));
+    let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(tx_watch(&state, id).0, "confirmed", "{v}");
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "the spent coin's row is gone");
+
+    open_gate(&gate);
+    let (st, v) = held_scan.await.unwrap();
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "the spent coin is not back");
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["not_recorded"], SCAN_NOT_RECORDED, "{v}");
+    assert_eq!((v["utxos"].as_u64(), v["total_sats"].as_u64(), v["pruned"].as_u64(), v["suspicious"].as_bool()),
+        (Some(0), Some(0), Some(0), Some(false)), "the recorded list's numbers, not this scan's: {v}");
+    assert_eq!(api_get(&base, &tok, "wallets/old/utxos").await, serde_json::json!([]), "nor in the list the page reads");
+    assert_eq!(events_of(&state, "chain.scan_suspicious"), 0);
+    assert_eq!(event_details(&state, "wallet.scan_not_recorded"),
+        vec!["a scan the user started ended after the coin list had changed — its list was not recorded".to_string()]);
+}
+
+/// vault-and-scan-follow-ups 07, the mirror: the beat's own scan reads addresses 0 and 1
+/// and is held. Coin Y then arrives at address 1 and a scan the user started records it.
+/// The beat's scan ends after that without Y in its list. Its list is not written, so Y
+/// (which it never saw, and for which it has no spender) is not called suspicious. The
+/// beat itself is not stopped: it confirms the transaction it was watching.
+#[tokio::test]
+async fn a_beat_scan_that_ends_after_a_user_scan_recorded_writes_nothing_and_still_confirms() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    let (_x, id, txid) = one_coin_plan_signed(&chain, &base, &tok, &state, 82).await;
+    let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["broadcasted"], serde_json::json!([txid]), "{v}");
+    chain.lock().unwrap().mine(Some(&txid));
+
+    let (held_beat, gate) = held_after_two_addresses(&chain, || {
+        let (b, t) = (base.clone(), tok.clone());
+        tokio::spawn(async move { api_post(&b, &t, "engine/tick", serde_json::json!({})).await })
+    }).await;
+
+    let (y, y_hex) = coinbase_to(&old_address(1), 400_000, 83);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&y_hex); c.mine(Some(&y)); }
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["utxos"].as_u64(), v["suspicious"].as_bool(), v.get("not_recorded")), (Some(1), Some(false), None), "the user's scan: {v}");
+
+    open_gate(&gate);
+    let (st, v) = held_beat.await.unwrap();
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(events_of(&state, "chain.scan_suspicious"), 0, "no false alarm about the coin the beat never saw");
+    assert_eq!(event_details(&state, "wallet.scan_not_recorded"),
+        vec!["the beat's scan ended after the coin list had changed — its list was not recorded; the beat went on with what it read".to_string()]);
+    assert_eq!(tx_watch(&state, id).0, "confirmed", "the beat still confirmed its transaction: {v}");
+    assert_eq!(coin_rows(&state), vec![(format!("{y}:0"), 400_000)], "the user's newer list, less the confirmed input");
+}
+
+/// A source of one coin F at address 0 and a plan of one transaction spending it, which
+/// has lost to a competing transaction X: a scan the user started read address 0 while F
+/// was unspent and is held (the first two values returned); then X, which spends F
+/// elsewhere, was mined, and the plan's own transaction is marked conflicted, as a beat
+/// that saw X would mark it. Returns the held scan, its gate, and F's outpoint.
+async fn held_scan_over_a_coin_lost_to_a_competitor(
+    chain: &SharedChain, base: &str, tok: &str, state: &Arc<AppState>, tag: u8,
+) -> (tokio::task::JoinHandle<(u16, serde_json::Value)>, std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>, String) {
+    import_both_wallets(base, tok).await;
+    let (f, f_hex) = coinbase_to(&old_address(0), 500_000, tag);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&f_hex); c.mine(Some(&f)); }
+    let (st, v) = api_post(base, tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64()), (200, Some(1)), "{v}");
+    let (st, v) = api_post(base, tok, "plan/generate", serde_json::json!({"dial": 2})).await;
+    assert_eq!((st, v["tx_count"].as_u64()), (200, Some(1)), "{v}");
+    let id = plan_ids(state)[0];
+    assert_eq!(coin_rows(state), vec![(format!("{f}:0"), 500_000)]);
+
+    let (held_scan, gate) = held_after_two_addresses(chain, || spawn_sync(base, tok)).await;
+
+    // The plan's transaction A (never mined) and the competitor X, which is.
+    let (ours, ours_hex) = seed_signed_with_real_tx(state, id, &f);
+    let (x, x_hex) = make_raw_tx(&[(&f, 0)], &[("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(), 499_000)]);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&ours_hex); c.add_tx(&x_hex); c.mine(Some(&x)); }
+    state.store_guard().unwrap().conn().execute(
+        "UPDATE planned_txs SET state = 'conflicted', txid = ?1 WHERE id = ?2", rusqlite::params![ours, id]).unwrap();
+    (held_scan, gate, format!("{f}:0"))
+}
+
+/// Code review 2, finding 3: a coin's row is removed because a competing transaction that
+/// spends it is proven confirmed (the reset with the acknowledgement). A scan the user
+/// started read the coin as unspent before that and ends after it. Its list is older than
+/// the removal, so it is not written: the dead coin does not come back as a coin to plan
+/// with. The next scan is recorded.
+#[tokio::test]
+async fn a_scan_that_read_a_coin_before_its_plan_was_reset_over_a_dead_conflict_does_not_put_it_back() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    let (held_scan, gate, _coin) = held_scan_over_a_coin_lost_to_a_competitor(&chain, &base, &tok, &state, 86).await;
+
+    let (st, v) = api_post(&base, &tok, "plan/reset", serde_json::json!({"acknowledge_dead_conflicts": true})).await;
+    assert_eq!((st, v["released"].as_array().map(Vec::len)), (200, Some(1)), "{v}");
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "the dead coin's row is gone");
+
+    open_gate(&gate);
+    let (st, v) = held_scan.await.unwrap();
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "the dead coin is not back");
+    assert_eq!((st, v["not_recorded"].as_str(), v["utxos"].as_u64()), (200, Some(SCAN_NOT_RECORDED), Some(0)), "{v}");
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64(), v.get("not_recorded")), (200, Some(0), None), "the next scan is recorded: {v}");
+}
+
+/// The same for the other route that removes such a coin: `/plan/complete` with the
+/// acknowledgement. No beat scans after a completed plan, so a coin written back here
+/// would have stayed until the user scanned again.
+#[tokio::test]
+async fn a_scan_that_read_a_coin_before_its_plan_was_completed_over_a_dead_conflict_does_not_put_it_back() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    let (held_scan, gate, _coin) = held_scan_over_a_coin_lost_to_a_competitor(&chain, &base, &tok, &state, 87).await;
+
+    let (st, v) = api_post(&base, &tok, "plan/complete", serde_json::json!({"acknowledge_dead_conflicts": true})).await;
+    assert_eq!((st, v["completed"].as_bool(), v["released"].as_array().map(Vec::len)), (200, Some(true), Some(1)), "{v}");
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "the dead coin's row is gone");
+
+    open_gate(&gate);
+    let (st, v) = held_scan.await.unwrap();
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "the dead coin is not back");
+    assert_eq!((st, v["not_recorded"].as_str(), v["utxos"].as_u64()), (200, Some(SCAN_NOT_RECORDED), Some(0)), "{v}");
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64(), v.get("not_recorded")), (200, Some(0), None), "the next scan is recorded: {v}");
+}
+
+/// Code review 2, finding 4 (D155): the removal of a confirmed transaction's inputs counts
+/// as a change of the list by itself, also on a beat whose own scan recorded no complete
+/// list. A source of four address types; the coin X is on the first one scanned. A scan
+/// the user started reads X's address and is held. One address type then fails for the
+/// beat, so its scans are partial: they prune nothing and do not move the count. The beat
+/// still confirms the transaction that spends X and removes X's row. The held scan ends
+/// after that: X is not written back.
+#[tokio::test]
+async fn a_beat_whose_scan_was_partial_still_stops_an_older_user_scan_when_it_removes_confirmed_inputs() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    assert_eq!(import(&base, &tok, "old", serde_json::json!({"xpub": TPUB_OLD, "script_type": "all"})).await.status(), 200);
+    assert_eq!(import(&base, &tok, "new", serde_json::json!({"xpub": TPUB_NEW, "script_type": "wpkh"})).await.status(), 200);
+    // Legacy is the first address type a scan reads.
+    let legacy = wallet::derive_addresses(wallet::ScriptType::Pkh, TPUB_OLD, Network::Regtest, &[0], 0, 1).unwrap();
+    let (x, x_hex) = coinbase_to(&legacy[0], 500_000, 88);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&x_hex); c.mine(Some(&x)); }
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64()), (200, Some(1)), "{v}");
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 2})).await;
+    assert_eq!((st, v["tx_count"].as_u64()), (200, Some(1)), "{v}");
+    let id = plan_ids(&state)[0];
+    let (txid, _hex) = seed_signed_with_real_tx(&state, id, &x);
+
+    let (held_scan, gate) = held_after_two_addresses(&chain, || spawn_sync(&base, &tok)).await;
+
+    // From here on the read server fails on one address type: every beat's scan is partial.
+    chain.lock().unwrap().poison_scripthashes = first_scripthashes(wallet::ScriptType::ShWpkh);
+    let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["broadcasted"], serde_json::json!([txid]), "{v}");
+    chain.lock().unwrap().mine(Some(&txid));
+    let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(tx_watch(&state, id).0, "confirmed", "{v}");
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "the spent coin's row is gone");
+    assert_eq!(events_of(&state, "wallet.synced"), 1, "no complete scan was recorded since the user's first");
+
+    // The read server is well again, so the held scan itself is complete.
+    chain.lock().unwrap().poison_scripthashes.clear();
+    open_gate(&gate);
+    let (st, v) = held_scan.await.unwrap();
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "the spent coin is not back");
+    assert_eq!((st, v["not_recorded"].as_str(), v["utxos"].as_u64()), (200, Some(SCAN_NOT_RECORDED), Some(0)), "{v}");
+}
+
+/// Code review 2, finding 4 (D155): the same removal when it is made as the vault opens. A
+/// scan the user started reads coin X's address and is held. The transaction that spends X
+/// is sent and mined; the vault is closed before a beat has removed X's row, and its file
+/// then holds what a beat interrupted right after it confirmed leaves: the transaction
+/// confirmed, X's row still claimed. The vault is opened again, which removes the row.
+/// The held scan, from before the close, ends after that: X is not written back.
+#[tokio::test]
+async fn a_scan_from_before_the_vault_closed_does_not_put_back_a_coin_removed_as_it_opened_again() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, vdir, _dir) = start_vault_rig_with("held", &format!("tcp://127.0.0.1:{port}")).await;
+    let (x, id, txid) = one_coin_plan_signed(&chain, &base, &tok, &state, 89).await;
+
+    let (held_scan, gate) = held_after_two_addresses(&chain, || spawn_sync(&base, &tok)).await;
+
+    let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["broadcasted"], serde_json::json!([txid]), "{v}");
+    chain.lock().unwrap().mine(Some(&txid));
+    let (st, v) = api_post(&base, &tok, "vault/lock", serde_json::json!({})).await;
+    assert_eq!((st, v["screen_locked"].as_bool()), (200, Some(false)), "the vault is closed: {v}");
+    {
+        // No interface marks a transaction confirmed in a closed vault.
+        let closed = Store::open_existing(&vdir.join("held.db"), PW).unwrap();
+        closed.conn().execute("UPDATE planned_txs SET state = 'confirmed' WHERE id = ?1", [id]).unwrap();
+        let claimed: i64 = closed.conn().query_row("SELECT spent_in_plan FROM utxos WHERE outpoint = ?1", [format!("{x}:0")], |r| r.get(0)).unwrap();
+        assert_eq!(claimed, 1, "the coin's row is still there, claimed");
+    }
+    let (st, v) = api_post(&base, &tok, "vault/open", serde_json::json!({"name": "held", "password": PW})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "opening removed the confirmed transaction's input");
+
+    open_gate(&gate);
+    let (st, v) = held_scan.await.unwrap();
+    assert_eq!(coin_rows(&state), Vec::<(String, i64)>::new(), "the spent coin is not back");
+    assert_eq!((st, v["not_recorded"].as_str(), v["utxos"].as_u64()), (200, Some(SCAN_NOT_RECORDED), Some(0)), "{v}");
+}
+
+/// Code review 2, finding 4 (D155): a scan whose first try of the first address type is
+/// interrupted throws away what it read and begins to read again, so it notes the list's
+/// count again. Here the list changes during the first try (a beat removes a confirmed
+/// transaction's input, with no scan of its own). Everything the second try reads is read
+/// after that change, so the scan is recorded.
+#[tokio::test]
+async fn a_scan_that_starts_over_after_the_list_changed_is_recorded() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    import_both_wallets(&base, &tok).await;
+    let (x, x_hex) = coinbase_to(&old_address(0), 500_000, 90);
+    let (w, w_hex) = coinbase_to(&old_address(3), 400_000, 91);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&x_hex); c.mine(Some(&x)); c.add_tx(&w_hex); c.mine(Some(&w)); }
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64()), (200, Some(2)), "{v}");
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 2})).await;
+    assert_eq!((st, v["tx_count"].as_u64()), (200, Some(2)), "{v}");
+    let spends_x: i64 = state.store_guard().unwrap().conn()
+        .query_row("SELECT id FROM planned_txs WHERE spec LIKE ?1", [format!("%{x}:0%")], |r| r.get(0)).unwrap();
+
+    // The scan's first try gets no answer: its connection and the client's own reconnect.
+    state.set_scan_request_timeout_secs(1);
+    let connections_before = {
+        let mut c = chain.lock().unwrap();
+        c.silent_history_connections = c.connections + 2;
+        c.connections
+    };
+    let scan = spawn_sync(&base, &tok);
+    wait_until("the scan's first try has connected", 15, || chain.lock().unwrap().connections > connections_before).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(events_of(&state, "wallet.sync_second_try"), 0, "the first try is still waiting");
+
+    // Meanwhile the list changes: a beat finds a confirmed transaction whose input is still
+    // recorded and removes it. (No interface confirms a transaction without the chain.)
+    state.store_guard().unwrap().conn().execute(
+        "UPDATE planned_txs SET state = 'confirmed', txid = 'c0' WHERE id = ?1", [spends_x]).unwrap();
+    let connections_at_the_beat = chain.lock().unwrap().connections;
+    let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(coin_rows(&state), vec![(format!("{w}:0"), 400_000)], "the beat removed the confirmed input");
+    assert_eq!(chain.lock().unwrap().connections, connections_at_the_beat, "that beat asked the read server nothing");
+    assert_eq!(events_of(&state, "wallet.sync_second_try"), 0, "the list changed during the first try");
+
+    let (st, v) = scan.await.unwrap();
+    assert_eq!(events_of(&state, "wallet.sync_second_try"), 1, "the scan was tried a second time");
+    assert_eq!((st, v.get("not_recorded")), (200, None), "the second try read everything after the change: {v}");
+    assert_eq!(events_of(&state, "wallet.synced"), 2, "{v}");
+    assert_eq!(events_of(&state, "wallet.scan_not_recorded"), 0);
+}
+
+/// vault-and-scan-follow-ups 07, the question it asks first: what happens to a plan made
+/// over a coin that is recorded but already spent (a phantom). Coin X is spent elsewhere
+/// after the last scan; coin W is fine. The plan is made over both. X's transaction cannot
+/// be built, so it cannot be signed, so the plan cannot be started: nothing of it is sent.
+/// A scan does not remove X while the plan claims it. The way out is to reset the plan and
+/// scan: X is then removed and a new plan holds W only.
+#[tokio::test]
+async fn a_plan_over_a_coin_that_is_already_spent_cannot_be_built_or_started_until_it_is_reset() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    import_both_wallets(&base, &tok).await;
+    let (x, x_hex) = coinbase_to(&old_address(0), 500_000, 84);
+    let (w, w_hex) = coinbase_to(&old_address(3), 400_000, 85);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&x_hex); c.mine(Some(&x)); c.add_tx(&w_hex); c.mine(Some(&w)); }
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    let (spend, spend_hex) = make_raw_tx(&[(&x, 0)], &[("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(), 499_000)]);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&spend_hex); c.mine(Some(&spend)); }
+
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 2})).await;
+    assert_eq!(st, 200, "the plan is made: nothing checks a recorded coin against the chain here: {v}");
+    assert_eq!(v["tx_count"], 2, "{v}");
+    let tx_spending = |coin: &str| -> i64 {
+        let s = state.store_guard().unwrap();
+        s.conn().query_row("SELECT id FROM planned_txs WHERE spec LIKE ?1", [format!("%{coin}:0%")], |r| r.get(0)).unwrap()
+    };
+    let (phantom_tx, good_tx) = (tx_spending(&x), tx_spending(&w));
+
+    let (st, v) = api_post(&base, &tok, &format!("txs/{phantom_tx}/build"), serde_json::json!({})).await;
+    // D157: the answer says what happened and what to do, and names the coin.
+    let spent_words = format!("This coin was spent outside this migration after the last scan: reset the plan \
+        (Edit plan…), scan the source, plan again. Coin {x}:0");
+    assert_eq!((st, v["error"].as_str()), (400, Some(spent_words.as_str())), "{v}");
+    assert_eq!(tx_watch(&state, phantom_tx).0, "queued", "back in the queue, not failed");
+    // The log entry says the same; the library's own words are kept beside them, not in them.
+    assert_eq!(event_details(&state, "tx.build_failed"), vec![format!(
+        "id={phantom_tx} cause=coin_spent lib=bdk wallet error: add_utxo {x}:0: UTXO not found in the internal database \
+         for txid: {x} with vout: 0 err={spent_words}")]);
+    // What the page shows as the transaction's last answer is the plain words alone.
+    let journey = api_get(&base, &tok, "plan/journey").await;
+    let last_errors: Vec<&str> = journey["txs"].as_array().unwrap().iter().filter_map(|t| t["last_error"].as_str()).collect();
+    assert_eq!(last_errors, vec![spent_words.as_str()], "{journey}");
+    // The diagnostic log, the one made to be shared, keeps the library's words and not the coin.
+    let r = client().get(format!("{base}/api/events/export/diagnostic")).header("x-longship-token", &tok).send().await.unwrap();
+    assert_eq!(r.status(), 200, "the file's last check finds nothing of the migration in it");
+    let diagnostic: serde_json::Value = r.json().await.unwrap();
+    let shared: Vec<&str> = diagnostic["events"].as_array().unwrap().iter()
+        .filter(|e| e["kind"] == "tx.build_failed").filter_map(|e| e["detail"].as_str()).collect();
+    assert_eq!(shared.len(), 1, "{diagnostic}");
+    assert!(shared[0].contains("UTXO not found in the internal database") && shared[0].contains("spent outside this migration")
+        && !shared[0].contains(x.as_str()), "{}", shared[0]);
+    // The plan cannot be started while a transaction is unsigned: nothing of it is sent.
+    let (st, v) = api_post(&base, &tok, "plan/start", serde_json::json!({})).await;
+    assert_eq!((st, v["error"].as_str()), (409, Some(
+        "plan 1 cannot be started: 2 transaction(s) still need a signature (2 queued) — sign every transaction, then start")), "{v}");
+    // The other transaction builds: the failure is that one transaction's.
+    let (st, v) = api_post(&base, &tok, &format!("txs/{good_tx}/build"), serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(tx_watch(&state, good_tx).0, "awaiting_signature");
+
+    // A scan does not remove the coin now: it is claimed by the plan.
+    let both = { let mut r = vec![(format!("{x}:0"), 500_000), (format!("{w}:0"), 400_000)]; r.sort(); r };
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64(), v["pruned"].as_u64()), (200, Some(1), Some(0)), "{v}");
+    assert_eq!(coin_rows(&state), both);
+    let (st, v) = api_post(&base, &tok, &format!("txs/{phantom_tx}/build"), serde_json::json!({})).await;
+    assert_eq!((st, v["error"].as_str()), (400, Some(spent_words.as_str())), "and its transaction still cannot be built: {v}");
+    // Prepare transactions (the batch) gives the same words, and the cause as a field of its own.
+    let (st, v) = api_post(&base, &tok, "txs/build-all", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["failed"], serde_json::json!([{"id": phantom_tx, "error": spent_words, "cause": "coin_spent"}]), "{v}");
+    let line: Vec<_> = v["batch"]["items"].as_array().unwrap().iter()
+        .map(|i| (i["id"].as_i64(), i["status"].as_str(), i["cause"].as_str(), i["reason"].as_str())).collect();
+    assert_eq!(line, vec![(Some(phantom_tx), Some("failed"), Some("coin_spent"), Some(spent_words.as_str()))], "{v}");
+
+    // The way out: reset the plan (nothing of it was sent), scan, plan again.
+    let (st, v) = api_post(&base, &tok, "plan/reset", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64(), v["pruned"].as_u64(), v["suspicious"].as_bool()), (200, Some(1), Some(1), Some(false)), "{v}");
+    assert_eq!(coin_rows(&state), vec![(format!("{w}:0"), 400_000)], "the spent coin is removed once no plan claims it");
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 2})).await;
+    assert_eq!((st, v["tx_count"].as_u64()), (200, Some(1)), "{v}");
+    // The old plan's batch, with its failed line, is not the new plan's.
+    let g = api_get(&base, &tok, "txs/build-all").await;
+    assert_eq!(g["batch"], serde_json::Value::Null, "{g}");
+    // The new plan builds.
+    let (st, v) = api_post(&base, &tok, "txs/build-all", serde_json::json!({})).await;
+    assert_eq!((st, v["count"].as_u64(), v["failed"].as_array().map(Vec::len)), (200, Some(1), Some(0)), "{v}");
+    assert_eq!(v["batch"]["items"][0]["cause"], serde_json::Value::Null, "{v}");
+}
+
+/// D157: only a spend the build's own scan saw is called a spend. A coin the read server
+/// does not show, with no transaction spending it, keeps the wallet library's words (a
+/// server that hides history is not a spend), and a scan that fails keeps the scan's words
+/// ("could not check" is never "spent").
+#[tokio::test]
+async fn a_build_that_fails_for_another_reason_keeps_its_own_words() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    import_both_wallets(&base, &tok).await;
+    let (x, x_hex) = coinbase_to(&old_address(0), 500_000, 84);
+    { let mut c = chain.lock().unwrap(); c.add_tx(&x_hex); c.mine(Some(&x)); }
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 2})).await;
+    assert_eq!((st, v["tx_count"].as_u64()), (200, Some(1)), "{v}");
+    let id = plan_ids(&state)[0];
+
+    // The read server shows nothing at all: the coin is not there, and neither is a spender.
+    chain.lock().unwrap().hide_history = true;
+    let library_words = format!("bdk wallet error: add_utxo {x}:0: UTXO not found in the internal database for txid: {x} with vout: 0");
+    let (st, v) = api_post(&base, &tok, &format!("txs/{id}/build"), serde_json::json!({})).await;
+    assert_eq!((st, v["error"].as_str()), (400, Some(library_words.as_str())), "{v}");
+    assert_eq!(event_details(&state, "tx.build_failed"), vec![format!("id={id} err={library_words}")]);
+    let (st, v) = api_post(&base, &tok, "txs/build-all", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["failed"], serde_json::json!([{"id": id, "error": library_words}]), "no cause is named: {v}");
+    assert_eq!(v["batch"]["items"][0]["cause"], serde_json::Value::Null, "{v}");
+
+    // The read server fails on the coin's address: the build could not check anything.
+    { let mut c = chain.lock().unwrap(); c.hide_history = false; c.poison_scripthashes = [electrum_scripthash(&old_address(0))].into_iter().collect(); }
+    let (st, v) = api_post(&base, &tok, &format!("txs/{id}/build"), serde_json::json!({})).await;
+    let words = v["error"].as_str().unwrap().to_string();
+    assert!(st == 500 && !words.contains("spent") && !words.contains("Edit plan"), "the scan's own failure, as before: {st} {v}");
+    assert_eq!(tx_watch(&state, id).0, "queued");
+
+    // The coin is spent, by a transaction this vault itself sent (recorded as a planned
+    // transaction's txid): not "outside this migration", so that is not said.
+    let (spend, spend_hex) = make_raw_tx(&[(&x, 0)], &[("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(), 499_000)]);
+    // The spend is not in a block yet: a spender in the mempool counts, as it does for a scan.
+    { let mut c = chain.lock().unwrap(); c.poison_scripthashes.clear(); c.add_tx(&spend_hex); }
+    { state.store_guard().unwrap().conn().execute("UPDATE planned_txs SET txid = ?1 WHERE id = ?2", rusqlite::params![spend, id]).unwrap(); }
+    let (st, v) = api_post(&base, &tok, &format!("txs/{id}/build"), serde_json::json!({})).await;
+    assert_eq!((st, v["error"].as_str()), (400, Some(library_words.as_str())), "{v}");
+    assert_eq!(event_details(&state, "tx.build_failed").last().map(String::as_str), Some(format!("id={id} err={library_words}").as_str()));
+    // The same spend, once it is nobody's here: now it is a coin spent outside the migration.
+    { state.store_guard().unwrap().conn().execute("UPDATE planned_txs SET txid = NULL WHERE id = ?1", [id]).unwrap(); }
+    let (st, v) = api_post(&base, &tok, &format!("txs/{id}/build"), serde_json::json!({})).await;
+    assert_eq!((st, v["error"].as_str()), (400, Some(format!("This coin was spent outside this migration after the last scan: \
+        reset the plan (Edit plan…), scan the source, plan again. Coin {x}:0").as_str())), "{v}");
+}
+
+/// D50, the scheduler's own sync (the active-wallet guard of the coin list's write): a heartbeat scan held
 /// in flight across a SAME-KEY source re-import (allowed mid-plan — it only adds a
 /// fingerprint) carries rows tagged with the retired wallet id; writing them would
 /// re-anchor the plan's claimed coin back onto the inactive row, where the planner and the
@@ -5238,7 +6474,7 @@ async fn manual_confirm_is_regtest_only_and_refused_while_paused() {
     let state = Arc::new(AppState::new(store, Network::Signet, tok.clone(), server::ChainSettings {
         electrum_url: Some("tcp://127.0.0.1:1".into()), tor_enabled: Some(false), ..Default::default()
     }));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -5378,7 +6614,7 @@ async fn chain_status_without_probe_reports_unverified_transport_and_rotation_st
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -5428,7 +6664,7 @@ async fn local_node_status_label_and_node_route_locality() {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -5520,7 +6756,7 @@ async fn node_private_broadcast_is_kept_only_for_sends_through_the_own_node() {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -6166,6 +7402,346 @@ async fn plan_start_is_wired_to_the_plan_gate_and_the_status_payload_follows() {
     assert_eq!(v["shifted"], 3);
 }
 
+// ---------- vault-and-scan-follow-ups 06: a page acts only on the vault it opened ----------
+
+/// The header a request names its vault session with (the generation `/vault/status` gives).
+const VAULT_HEADER: &str = "x-longship-vault";
+const PW: &str = "correct horse battery staple fjord 9!";
+
+/// A request with the token and, when given, the vault generation it was made under.
+/// Sent by a plain client to a server with no helper in front of it ([`start_two_vaults`]).
+async fn send_as(method: &str, base: &str, tok: &str, path: &str, generation: Option<&str>, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+    let mut r = reqwest::Client::new().request(method.parse().unwrap(), format!("{base}/api/{path}")).header("x-longship-token", tok);
+    if let Some(g) = generation { r = r.header(VAULT_HEADER, g); }
+    if let Some(b) = body { r = r.json(&b); }
+    let r = r.send().await.unwrap();
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(serde_json::json!(null)))
+}
+
+/// Vault "a" opened, locked, then vault "b" opened in the same server, as two tabs do it.
+/// The server is the router as shipped: nothing adds a generation to a request here.
+/// Returns (base, tok, state, a's generation, b's generation, TempDir).
+async fn start_two_vaults() -> (String, String, Arc<AppState>, String, String, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let tok = AppState::fresh_token();
+    let state = Arc::new(AppState::locked(
+        Network::Regtest, tok.clone(),
+        server::ChainSettings { electrum_url: Some("tcp://127.0.0.1:1".into()), tor_enabled: Some(false), ..Default::default() },
+        dir.path().join("vaults"),
+    ));
+    let app = server::build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let generation = |v: &serde_json::Value| v["generation"].as_u64().unwrap().to_string();
+    let (s, v) = send_as("POST", &base, &tok, "vault/create", None, Some(serde_json::json!({"name": "a", "password": PW}))).await;
+    assert_eq!(s, 200, "{v}");
+    let a = generation(&v);
+    let (s, v) = send_as("POST", &base, &tok, "vault/lock", Some(&a), Some(serde_json::json!({}))).await;
+    assert_eq!((s, v["unlocked"].as_bool()), (200, Some(false)), "{v}");
+    let (s, v) = send_as("POST", &base, &tok, "vault/create", None, Some(serde_json::json!({"name": "b", "password": PW}))).await;
+    assert_eq!(s, 200, "{v}");
+    let b = generation(&v);
+    assert_ne!(a, b, "each open is a session of its own");
+    (base, tok, state, a, b, dir)
+}
+
+/// Every row of the open vault's log: a refused request must add none.
+fn event_rows(state: &Arc<AppState>) -> i64 {
+    state.store_guard().unwrap().conn().query_row("SELECT count(*) FROM events", [], |r| r.get(0)).unwrap()
+}
+
+/// The words a request made under another vault session is refused with, and the words for
+/// one that names none.
+const REFUSED_OTHER_VAULT: &str = "this page was opened under a vault that is no longer the open one — nothing was done; open your vault again from the vault list";
+const REFUSED_NO_VAULT_NAMED: &str = "this request does not say which open vault it is for (the X-Longship-Vault header, the generation /api/vault/status gives) — nothing was done";
+
+/// The review's case (finding 1): a page that opened vault A presses Start after another tab
+/// locked A and opened B. The request carries the token, which is the same for both. It is
+/// refused with its own status, B's plan is not started and B's log gains no row. A request
+/// that names no vault is refused the same way. B's own page starts B's plan.
+#[tokio::test]
+async fn a_start_pressed_on_a_page_of_another_vault_is_refused_and_starts_nothing() {
+    let (base, tok, state, a, b, _dir) = start_two_vaults().await;
+    for (role, tpub) in [("old", TPUB_OLD), ("new", TPUB_NEW)] {
+        let (s, v) = send_as("POST", &base, &tok, &format!("wallets/{role}/import"), Some(&b),
+            Some(serde_json::json!({"xpub": tpub, "script_type": "wpkh", "label": null}))).await;
+        assert_eq!(s, 200, "{v}");
+    }
+    seed_utxo(&state, "aa:0", 500_000);
+    let (s, v) = send_as("POST", &base, &tok, "plan/generate", Some(&b), Some(serde_json::json!({"dial":2,"fee_budget_sats":null}))).await;
+    assert_eq!(s, 200, "{v}");
+    for id in plan_ids(&state) { seed_signed_unstarted(&state, id, &"aa".repeat(32)); }
+    let (s, st) = send_as("GET", &base, &tok, "setup/status", Some(&b), None).await;
+    assert_eq!((s, st["can_start"].as_bool()), (200, Some(true)), "b's plan is signed and can start: {st}");
+    let rows = event_rows(&state);
+
+    let (s, v) = send_as("POST", &base, &tok, "plan/start", Some(&a), Some(serde_json::json!({}))).await;
+    assert_eq!(s, 412, "a's page pressed Start: {v}");
+    assert_eq!(v["error"], REFUSED_OTHER_VAULT);
+    assert_eq!(v["vault_changed"], true, "{v}");
+    let (s, v) = send_as("POST", &base, &tok, "plan/start", None, Some(serde_json::json!({}))).await;
+    assert_eq!(s, 412, "a request that names no vault: {v}");
+    assert_eq!(v["error"], REFUSED_NO_VAULT_NAMED);
+    let (s, v) = send_as("POST", &base, &tok, "plan/start", Some("not a number"), Some(serde_json::json!({}))).await;
+    assert_eq!((s, v["error"].as_str()), (412, Some(REFUSED_NO_VAULT_NAMED)), "a generation that is no number: {v}");
+
+    assert_eq!(events_of(&state, "plan.started"), 0, "b's plan was not started");
+    let (_, st) = send_as("GET", &base, &tok, "setup/status", Some(&b), None).await;
+    assert!(st["plan"]["started_at"].is_null(), "{st}");
+    assert_eq!(event_rows(&state), rows, "a refused request leaves nothing in b's log");
+
+    let (s, v) = send_as("POST", &base, &tok, "plan/start", Some(&b), Some(serde_json::json!({}))).await;
+    assert_eq!(s, 200, "b's own page starts b's plan: {v}");
+    assert_eq!(events_of(&state, "plan.started"), 1);
+}
+
+/// The other presses the review names as bound to no vault: an import, Discard, Prepare,
+/// pause, a settings write and Lock, each sent by vault A's page after B was opened. Every
+/// one is refused, and B is as it was: no wallet, not paused, no explorer saved, still
+/// open, no new row in its log. Then B's own page pauses B.
+#[tokio::test]
+async fn every_press_of_another_vaults_page_is_refused_and_changes_nothing() {
+    let (base, tok, state, a, b, _dir) = start_two_vaults().await;
+    let rows = event_rows(&state);
+    let presses = [
+        ("an import", "wallets/old/import", serde_json::json!({"xpub": TPUB_OLD, "script_type": "wpkh", "label": null})),
+        ("Discard", "plan/reset", serde_json::json!({})),
+        ("Prepare", "txs/build-all", serde_json::json!({})),
+        ("pause", "engine/pause", serde_json::json!({})),
+        ("a settings write", "settings/explorer", serde_json::json!({"explorer_base": "https://mempool.space"})),
+        ("Lock", "vault/lock", serde_json::json!({})),
+    ];
+    for (what, path, body) in &presses {
+        for (named, generation, words) in [("a's generation", Some(a.as_str()), REFUSED_OTHER_VAULT), ("no generation", None, REFUSED_NO_VAULT_NAMED)] {
+            let (s, v) = send_as("POST", &base, &tok, path, generation, Some(body.clone())).await;
+            assert_eq!((s, v["error"].as_str()), (412, Some(words)), "{what} with {named}: {v}");
+        }
+    }
+    let (_, st) = send_as("GET", &base, &tok, "vault/status", None, None).await;
+    assert_eq!((st["unlocked"].as_bool(), st["generation"].as_u64().map(|g| g.to_string())), (Some(true), Some(b.clone())), "b is still the open vault: {st}");
+    let (_, w) = send_as("GET", &base, &tok, "wallets", Some(&b), None).await;
+    assert_eq!(w.as_array().map(Vec::len), Some(0), "no wallet was imported into b: {w}");
+    let (_, es) = send_as("GET", &base, &tok, "engine/status", Some(&b), None).await;
+    assert_eq!(es["paused"], false, "{es}");
+    let (_, ex) = send_as("GET", &base, &tok, "settings/explorer", Some(&b), None).await;
+    assert!(ex["explorer_base"].is_null(), "{ex}");
+    assert_eq!(event_rows(&state), rows, "nothing was written into b's log");
+
+    let (s, v) = send_as("POST", &base, &tok, "engine/pause", Some(&b), Some(serde_json::json!({}))).await;
+    assert_eq!(s, 200, "b's own page pauses b: {v}");
+    let (_, es) = send_as("GET", &base, &tok, "engine/status", Some(&b), None).await;
+    assert_eq!(es["paused"], true, "{es}");
+}
+
+/// The routes that belong to no open vault. A literal, not read from the server: a route
+/// added to this list in `lib.rs` (`belongs_to_no_vault`) fails the walk below until it is
+/// added here too, with a reason there.
+const UNBOUND_API_ROUTES: [(&str, &str); 7] = [
+    ("GET", "/vault/status"),
+    ("GET", "/vault/list"),
+    ("POST", "/vault/open"),
+    ("POST", "/vault/create"),
+    ("POST", "/vault/erase"),
+    ("POST", "/vault/pause-close"),
+    ("GET", "/chain/status"),
+];
+
+/// Every `.route("…", get(…).post(…))` between two marks of the server's route table
+/// (`crates/server/src/lib.rs`), as (method, path). Axum does not list a router's routes, so
+/// the table is read as written.
+fn routes_between(from: &str, to: &str) -> Vec<(&'static str, String)> {
+    let src = include_str!("../src/lib.rs");
+    let start = src.find(from).unwrap_or_else(|| panic!("lib.rs no longer has the line `{from}`"));
+    let table = &src[start..start + src[start..].find(to).unwrap_or_else(|| panic!("lib.rs no longer has `{to}` after `{from}`"))];
+    let mut found = Vec::new();
+    // A comment can hold the word; only code lines are read.
+    let code: String = table.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    let mut rest = code.as_str();
+    while let Some(at) = rest.find(".route(") {
+        rest = &rest[at + ".route(".len()..];
+        let next = rest.find(".route(").or_else(|| rest.find(".route_layer(")).or_else(|| rest.find(".nest(")).unwrap_or(rest.len());
+        let one = &rest[..next];
+        let path = one.split('"').nth(1).expect("a route's path is a string").to_string();
+        let handlers = one.split('"').nth(2).unwrap();
+        let mut methods = 0;
+        for (word, method) in [("get(", "GET"), ("post(", "POST")] {
+            if handlers.contains(word) { found.push((method, path.clone())); methods += 1; }
+        }
+        assert!(methods > 0, "the route {path} has a method this walk does not know ({handlers}): teach it");
+        for other in ["put(", "delete(", "patch(", "any(", "on(", "head(", "options("] {
+            assert!(!handlers.contains(other), "the route {path} has a method this walk does not know ({other}): teach it");
+        }
+    }
+    found
+}
+
+/// The whole route table, walked: under `/api`, every route but the seven of
+/// [`UNBOUND_API_ROUTES`] refuses a request made under another vault session, and one that
+/// names none, before its handler runs. A route added to the table is bound with no line
+/// written for it; this walk fails when one is not. The seven answer as they did. What a
+/// browser asks for with no script (the page, its code, its fonts) needs neither the token
+/// nor a generation.
+#[tokio::test]
+async fn every_route_but_the_ones_of_no_vault_refuses_another_vaults_page() {
+    let (base, tok, _state, a, _b, _dir) = start_two_vaults().await;
+    let api = routes_between("let api = Router::new()", ".route_layer(");
+    // The walk reads the table up to its first layer. A route added after the layers would
+    // be outside the walk, and outside the session gate and the token check as well.
+    let table = include_str!("../src/lib.rs");
+    let layers_on = &table[table.find(".route_layer(").expect("the /api table has its layers")..];
+    let after_layers = &layers_on[..layers_on.find("Router::new()\n        .route(\"/health\"").expect("the page's own table follows the /api table")];
+    // A comment can hold the word; only code lines are read.
+    let late: Vec<&str> = after_layers.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(".route(")).collect();
+    assert_eq!(late, Vec::<&str>::new(), "a route is added to the /api table after its layers: move it above the first .route_layer(");
+    // 79 when this was written (71 paths, 8 of them with two methods), counted by hand.
+    assert!(api.len() >= 79, "the walk found {} routes under /api: it no longer reads the table", api.len());
+    for known in [("POST", "/plan/start"), ("POST", "/wallets/{role}/import"), ("GET", "/txs/{id}/psbt"), ("POST", "/vault/lock"), ("GET", "/price")] {
+        assert!(api.iter().any(|(m, p)| (*m, p.as_str()) == known), "the walk did not find {known:?}");
+    }
+    for unbound in UNBOUND_API_ROUTES {
+        assert!(api.iter().any(|(m, p)| (*m, p.as_str()) == unbound), "{unbound:?} is no longer a route: take it off the list");
+    }
+    for (method, path) in &api {
+        let url = path.replace("{role}", "old").replace("{id}", "1");
+        assert!(!url.contains('{'), "the route {path} has a part this walk does not fill in");
+        let unbound = UNBOUND_API_ROUTES.iter().any(|(m, p)| m == method && p == path);
+        for generation in [Some(a.as_str()), None] {
+            let (s, v) = send_as(method, &base, &tok, &url[1..], generation, (*method == "POST").then(|| serde_json::json!({}))).await;
+            if unbound {
+                assert_ne!(s, 412, "{method} {path} belongs to no vault and must answer (generation {generation:?}): {v}");
+            } else {
+                assert_eq!((s, v["vault_changed"].as_bool()), (412, Some(true)), "{method} {path} must refuse a request of another vault session (generation {generation:?}): {v}");
+            }
+        }
+    }
+    // Outside /api: no token, no generation, no script.
+    let page = routes_between("Router::new()\n        .route(\"/health\"", ".nest(\"/api\", api)");
+    assert!(page.len() >= 8, "the walk found {} routes outside /api", page.len());
+    for (method, path) in &page {
+        let r = reqwest::Client::new().request(method.parse().unwrap(), format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{method} {path} is served to a browser as it is");
+    }
+}
+
+/// Code review 2, finding 4 (ticket 06): a full close alone ends the vault session, with
+/// no other vault opened after it. A page of the closed vault is told its vault changed
+/// (412, so it shows the vault list), not "no vault open" (409, which leaves it on the
+/// closed vault's screens).
+#[tokio::test]
+async fn a_page_of_a_vault_that_was_closed_is_refused_as_another_session_with_nothing_opened_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok = AppState::fresh_token();
+    let state = Arc::new(AppState::locked(
+        Network::Regtest, tok.clone(),
+        server::ChainSettings { electrum_url: Some("tcp://127.0.0.1:1".into()), tor_enabled: Some(false), ..Default::default() },
+        dir.path().join("vaults"),
+    ));
+    let app = server::build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let (s, v) = send_as("POST", &base, &tok, "vault/create", None, Some(serde_json::json!({"name": "only", "password": PW}))).await;
+    assert_eq!(s, 200, "{v}");
+    let session = v["generation"].as_u64().unwrap().to_string();
+    let (s, v) = send_as("GET", &base, &tok, "wallets", Some(&session), None).await;
+    assert_eq!(s, 200, "the page of the open vault: {v}");
+
+    let (s, v) = send_as("POST", &base, &tok, "vault/lock", Some(&session), Some(serde_json::json!({}))).await;
+    assert_eq!((s, v["unlocked"].as_bool(), v["screen_locked"].as_bool()), (200, Some(false), Some(false)), "{v}");
+    for (method, path) in [("GET", "wallets"), ("GET", "plan"), ("POST", "plan/start")] {
+        let (s, v) = send_as(method, &base, &tok, path, Some(&session), (method == "POST").then(|| serde_json::json!({}))).await;
+        assert_eq!((s, v["vault_changed"].as_bool(), v["error"].as_str()), (412, Some(true), Some(REFUSED_OTHER_VAULT)), "{method} {path}: {v}");
+    }
+}
+
+/// With no vault open: the vault list's own requests and the box's two health checks
+/// answer a request that carries the token alone, and a vault is created and opened that
+/// way. A vault route asked the same way is refused: the price is one (it reads the open
+/// vault's price setting), so is the page's own error report.
+#[tokio::test]
+async fn with_no_vault_open_the_vault_list_and_the_health_checks_answer_without_a_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok = AppState::fresh_token();
+    let state = Arc::new(AppState::locked(
+        Network::Regtest, tok.clone(),
+        server::ChainSettings { electrum_url: Some("tcp://127.0.0.1:1".into()), tor_enabled: Some(false), ..Default::default() },
+        dir.path().join("vaults"),
+    ));
+    let app = server::build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    let (s, st) = send_as("GET", &base, &tok, "vault/status", None, None).await;
+    assert_eq!((s, st["unlocked"].as_bool(), st["migration"].as_str()), (200, Some(false), Some("nothing")), "{st}");
+    let (s, v) = send_as("GET", &base, &tok, "vault/list", None, None).await;
+    assert_eq!((s, v["vaults"].as_array().map(Vec::len)), (200, Some(0)), "{v}");
+    let (s, v) = send_as("GET", &base, &tok, "chain/status?probe=false", None, None).await;
+    assert_eq!(s, 200, "the box's node health check: {v}");
+    let (s, v) = send_as("POST", &base, &tok, "vault/pause-close", None, Some(serde_json::json!({}))).await;
+    assert_eq!((s, v["error"].as_str().map(|e| e.starts_with("no vault is sending in the background"))), (409, Some(true)), "{v}");
+    let (s, v) = send_as("POST", &base, &tok, "vault/erase", None, Some(serde_json::json!({"name": "gone", "confirm_name": "gone"}))).await;
+    assert_eq!((s, v["error"].as_str()), (404, Some("no vault named 'gone'")), "{v}");
+
+    for path in ["price", "engine/status", "wallets"] {
+        let (s, v) = send_as("GET", &base, &tok, path, None, None).await;
+        assert_eq!((s, v["error"].as_str()), (412, Some(REFUSED_NO_VAULT_NAMED)), "{path}: {v}");
+    }
+    let (s, v) = send_as("POST", &base, &tok, "events/client", None, Some(serde_json::json!({"kind": "error", "text": "x"}))).await;
+    assert_eq!(s, 412, "{v}");
+
+    let (s, v) = send_as("POST", &base, &tok, "vault/create", None, Some(serde_json::json!({"name": "first", "password": PW}))).await;
+    assert_eq!(s, 200, "{v}");
+    let first = v["generation"].as_u64().unwrap().to_string();
+    let (s, v) = send_as("GET", &base, &tok, "price", Some(&first), None).await;
+    assert_eq!((s, v["mode"].as_str()), (200, Some("off")), "the price, asked by the page of the open vault: {v}");
+    // A wrong token is still the token's refusal, whatever the request names.
+    let (s, _) = send_as("GET", &base, "deadbeef", "price", Some(&first), None).await;
+    assert_eq!(s, 401);
+}
+
+/// A page is not refused in its own vault. Closed and opened again from the vault list,
+/// the open's answer gives the new session and the old one is refused. Locked while its
+/// plan sends (D122: the screen locks, the vault stays open) and opened again with its
+/// password, it is the same session: the page that never left is still that vault's page,
+/// and while the screen is locked it is told so (423), not that the vault changed.
+#[tokio::test]
+async fn a_page_that_opened_its_vault_again_is_not_refused() {
+    let (base, tok, state, _a, b, _dir) = start_two_vaults().await;
+    let (s, v) = send_as("POST", &base, &tok, "vault/lock", Some(&b), Some(serde_json::json!({}))).await;
+    assert_eq!((s, v["screen_locked"].as_bool()), (200, Some(false)), "nothing sends: the vault closes: {v}");
+    let (s, v) = send_as("POST", &base, &tok, "vault/open", None, Some(serde_json::json!({"name": "b", "password": PW}))).await;
+    assert_eq!(s, 200, "{v}");
+    let again = v["generation"].as_u64().unwrap().to_string();
+    assert_ne!(again, b, "closed and opened again is a new session");
+    let (_, st) = send_as("GET", &base, &tok, "vault/status", None, None).await;
+    assert_eq!(st["generation"].as_u64().map(|g| g.to_string()), Some(again.clone()), "the status gives the session the open gave: {st}");
+    assert_eq!(send_as("GET", &base, &tok, "setup/status", Some(&again), None).await.0, 200);
+    assert_eq!(send_as("GET", &base, &tok, "setup/status", Some(&b), None).await.0, 412, "the page from before the close");
+
+    // A plan that sends: Lock locks the screen only.
+    state.set_scheduler_interval(std::time::Duration::from_secs(60));
+    for (role, tpub) in [("old", TPUB_OLD), ("new", TPUB_NEW)] {
+        let (s, v) = send_as("POST", &base, &tok, &format!("wallets/{role}/import"), Some(&again),
+            Some(serde_json::json!({"xpub": tpub, "script_type": "wpkh", "label": null}))).await;
+        assert_eq!(s, 200, "{v}");
+    }
+    seed_utxo(&state, "aa:0", 500_000);
+    let (s, v) = send_as("POST", &base, &tok, "plan/generate", Some(&again), Some(serde_json::json!({"dial":2,"fee_budget_sats":null}))).await;
+    assert_eq!(s, 200, "{v}");
+    seed_signed_with_real_tx(&state, plan_ids(&state)[0], &"22".repeat(32));
+    state.store_guard().unwrap().conn().execute("UPDATE plans SET started_at = strftime('%s','now')", []).unwrap();
+    let (s, v) = send_as("POST", &base, &tok, "vault/lock", Some(&again), Some(serde_json::json!({}))).await;
+    assert_eq!((s, v["screen_locked"].as_bool()), (200, Some(true)), "{v}");
+    let (s, v) = send_as("GET", &base, &tok, "setup/status", Some(&again), None).await;
+    assert_eq!((s, v["screen_locked"].as_bool()), (423, Some(true)), "locked, not changed: {v}");
+    let (s, v) = send_as("POST", &base, &tok, "vault/open", None, Some(serde_json::json!({"name": "b", "password": PW}))).await;
+    assert_eq!((s, v["generation"].as_u64().map(|g| g.to_string())), (200, Some(again.clone())), "the same session: {v}");
+    assert_eq!(send_as("GET", &base, &tok, "setup/status", Some(&again), None).await.0, 200, "the page that never left");
+}
+
 /// D55/#2 through the beat: an un-started plan whose (placeholder) windows have all
 /// lapsed is NEVER broadcast by the beat (three manual ticks = three beats send nothing,
 /// name "not started"), never re-anchored by the catch-up (windows untouched, no
@@ -6535,12 +8111,7 @@ async fn amounts_survive_confirmation_and_the_pruning_of_the_spent_utxo_rows() {
     let (st, v) = api_post(&base, &tok, &format!("txs/{id}/submit-signed"), serde_json::json!({"psbt": signed_hex})).await;
     assert_eq!(st, 200, "{v}");
     let txid = tx_row_txid(&state.store_guard().unwrap(), id);
-    {
-        let s = state.store_guard().unwrap();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        s.conn().execute("UPDATE planned_txs SET not_before=?1, not_after=?2 WHERE id=?3", rusqlite::params![now - 10, now + 3600, id]).unwrap();
-        s.conn().execute("UPDATE plans SET started_at = created_at", []).unwrap();
-    }
+    started_and_due(&state, Some(id));
     let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["broadcasted"], serde_json::json!([txid]), "{v}");
@@ -7108,6 +8679,78 @@ fn regtest_seed_accounts(seed_byte: u8) -> (String, Vec<String>) {
     (fp, accounts)
 }
 
+/// The active source rows as `GET /wallets` shows them: `(account, path)`, in row order.
+async fn active_source_accounts(base: &str, tok: &str) -> Vec<(u64, String)> {
+    api_get(base, tok, "wallets").await.as_array().unwrap().iter()
+        .filter(|w| w["role"] == "old" && w["active"] == true)
+        .map(|w| (w["account"].as_u64().unwrap(), w["path"].as_str().unwrap().to_string()))
+        .collect()
+}
+
+/// A pasted key names its own account: the import answer carries the key's `account` and
+/// `path` (the page prints them; it has no account field for a pasted key), and the stored
+/// row says the same. A stated `account` that matches answers the same two fields.
+#[tokio::test]
+async fn paste_import_answer_names_the_keys_account() {
+    let (base, tok, _state, _dir) = start_offline().await;
+    let (_fp, acct) = regtest_seed_accounts(0x35);
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/import", serde_json::json!({"xpub": acct[1], "script_type": "wpkh"})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["account"], 1, "{v}");
+    assert_eq!(v["path"], "m/84'/1'/1'", "{v}");
+    assert_eq!(active_source_accounts(&base, &tok).await, vec![(1, "m/84'/1'/1'".to_string())]);
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/import", serde_json::json!({"xpub": acct[0], "script_type": "wpkh"})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["account"], 0, "{v}");
+    assert_eq!(v["path"], "m/84'/1'/0'", "{v}");
+    assert_eq!(active_source_accounts(&base, &tok).await, vec![(0, "m/84'/1'/0'".to_string())]);
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/import", serde_json::json!({"xpub": acct[2], "script_type": "wpkh", "account": 2})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["account"], 2, "{v}");
+    assert_eq!(v["path"], "m/84'/1'/2'", "{v}");
+
+    // The destination side answers the same way.
+    let (st, v) = api_post(&base, &tok, "wallets/new/import", serde_json::json!({"xpub": acct[0], "script_type": "wpkh"})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["account"], 0, "{v}");
+    assert_eq!(v["path"], "m/84'/1'/0'", "{v}");
+
+    // Every address type: one row per type, all at the key's account. The answer's path is
+    // the first type's; each row keeps its own.
+    let (st, v) = api_post(&base, &tok, "wallets/old/import", serde_json::json!({"xpub": acct[1], "script_type": "all"})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["account"], 1, "{v}");
+    assert_eq!(v["path"], "m/44'/1'/1'", "{v}");
+    assert_eq!(active_source_accounts(&base, &tok).await, vec![
+        (1, "m/44'/1'/1'".to_string()),
+        (1, "m/49'/1'/1'".to_string()),
+        (1, "m/84'/1'/1'".to_string()),
+        (1, "m/86'/1'/1'".to_string()),
+    ]);
+}
+
+/// The account in the import answer is the paste answer's alone: a device import names its
+/// accounts per captured key, and a multisig has no single account.
+#[tokio::test]
+async fn device_and_multisig_import_answers_carry_no_account() {
+    let (base, tok, _state, _dir) = start_offline().await;
+    let (fp, acct) = regtest_seed_accounts(0x36);
+
+    let (st, v) = import_device(&base, &tok, "old", serde_json::json!({
+        "fingerprint": fp, "accounts": [{"script_type": "wpkh", "account": 1, "xpub": acct[1]}],
+    })).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v.get("account").is_none() && v.get("path").is_none(), "{v}");
+
+    let (desc, _policy) = multisig_fixture();
+    let (st, v) = api_post(&base, &tok, "wallets/new/import-multisig", serde_json::json!({"descriptor": desc})).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v.get("account").is_none() && v.get("path").is_none(), "{v}");
+}
+
 /// R9 finding: a specific-mode import after a whole-wallet import keeps the documented
 /// one-active-set rule (the other accounts' rows go inactive) but must SAY so — the
 /// response warning names the dropped accounts and the `wallet.replaced` event records
@@ -7401,7 +9044,7 @@ async fn submit_signed_finalizes_device_partial_sigs() {
         s.conn().execute(
             "INSERT INTO utxos (outpoint, wallet_id, address, script_type, amount_sats, confirmations)
              VALUES ('aa:0', 1, 'addr', 'wpkh', 100000, 10)", []).unwrap();
-        let utxos = vec![InputUtxo { outpoint: "aa:0".into(), amount_sats: 100_000, script_type: PlanScriptType::Wpkh, confirmations: 10 }];
+        let utxos = vec![InputUtxo { address: None, outpoint: "aa:0".into(), amount_sats: 100_000, script_type: PlanScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() }];
         let mut addrs = VecAddressSource::new((0..8).map(|i| format!("bc1qdst{i}")).collect());
         let fee = FeeContext { market_sat_per_vb: 5.0, now_unix: 1_700_000_000 };
         let eng = Engine::new(&s);
@@ -7827,7 +9470,7 @@ async fn diagnostic_export_keeps_the_errors_and_leaves_the_migration_out() {
     assert!(contacts.iter().any(|c| c["server"] == "onion-01" && c["connections_failed"] == 1), "same pseudonym in every section: {contacts:?}");
     assert!(contacts.iter().any(|c| c["server"] == "node" && c["role"] == "reads"), "{contacts:?}");
     let whys: Vec<&str> = doc["attention"]["items"].as_array().unwrap().iter().map(|i| i["why"].as_str().unwrap()).collect();
-    assert!(whys.contains(&"a send attempt failed") && whys.contains(&"the server balances are read from stopped answering"), "{whys:?}");
+    assert!(whys.contains(&"a send attempt failed") && whys.contains(&"the server balances are read from stopped answering and has not answered a test since"), "{whys:?}");
 
     // The full log is unchanged: it still has everything, and records the diagnostic copy.
     let full = client().get(format!("{base}/api/events/export")).header("x-longship-token", &tok).send().await.unwrap().text().await.unwrap();
@@ -8468,7 +10111,7 @@ async fn pool_directory_is_read_only_network_scoped_and_probes_only_through_tor(
     }, dir.path().join("vaults")));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     let endpoint = format!("{base}/api/chain/pool-defaults");
     assert_eq!(client().get(&endpoint).send().await.unwrap().status(), 401);
@@ -8562,7 +10205,7 @@ async fn pool_directory_names_a_dead_proxy_instead_of_blaming_every_server() {
     }, dir.path().join("vaults")));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     let checked = directory_check(|| {
         client()
@@ -8643,7 +10286,7 @@ async fn server_discovery_runs_in_the_background_and_records_itself() {
             ..Default::default()
         },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -8750,7 +10393,7 @@ async fn server_discovery_refuses_to_start_without_tor() {
         store, Network::Bitcoin, tok.clone(),
         server::ChainSettings { electrum_url: Some("tcp://127.0.0.1:1".into()), tor_enabled: Some(false), electrum_local: true, tor_socks5: Some(socks.clone()), ..Default::default() },
     ));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -8775,7 +10418,7 @@ async fn server_discovery_refuses_to_start_without_tor() {
 async fn start_locked(boot: Network, vdir: &std::path::Path) -> (String, String, Arc<AppState>) {
     let tok = AppState::fresh_token();
     let state = Arc::new(AppState::locked(boot, tok.clone(), Default::default(), vdir.into()));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -9037,7 +10680,7 @@ async fn concurrent_creates_of_one_name_leave_exactly_one_openable_vault() {
     let dir = tempfile::tempdir().unwrap();
     let tok = AppState::fresh_token();
     let state = Arc::new(AppState::locked(Network::Regtest, tok.clone(), Default::default(), dir.path().into()));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -9810,12 +11453,7 @@ async fn a_mixed_plan_signs_multisig_through_the_coordinator_and_single_sig_as_b
     }
 
     // Broadcast, confirm, verify — the heartbeat over both source rows.
-    {
-        let s = state.store_guard().unwrap();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        s.conn().execute("UPDATE planned_txs SET not_before=?1, not_after=?2", rusqlite::params![now - 10, now + 3600]).unwrap();
-        s.conn().execute("UPDATE plans SET started_at = created_at", []).unwrap();
-    }
+    started_and_due(&state, None);
     // One send per beat (the pace floor), each beat re-scanning both source rows: about a
     // minute for four txs in a debug build; the budget is generous for a loaded machine.
     server::scheduler::spawn(state.clone(), std::time::Duration::from_secs(1));
@@ -9865,6 +11503,1121 @@ async fn a_mixed_plan_signs_multisig_through_the_coordinator_and_single_sig_as_b
             assert!(label.starts_with("Vault · "), "{label}");
         }
     }
+}
+
+// ---------- key-exposure 05 (ADR 0001): coins on one address move together ----------
+
+/// A confirmed coin of source wallet 1 on `address`.
+fn seed_coin_on(state: &Arc<AppState>, outpoint: &str, address: &str, sats: i64) {
+    seed_utxo(state, outpoint, sats);
+    state.store_guard().unwrap().conn()
+        .execute("UPDATE utxos SET address = ?2 WHERE outpoint = ?1", [outpoint, address]).unwrap();
+}
+
+/// The coins of each send of the current plan, sorted, as `/plan/detail` lists them.
+async fn planned_sends(base: &str, tok: &str) -> Vec<Vec<String>> {
+    let d = api_get(base, tok, "plan/detail").await;
+    let mut sends: Vec<Vec<String>> = d["txs"].as_array().unwrap().iter().map(|t| {
+        let mut ops: Vec<String> = t["inputs"].as_array().unwrap().iter().map(|i| i["outpoint"].as_str().unwrap().to_string()).collect();
+        ops.sort();
+        ops
+    }).collect();
+    sends.sort();
+    sends
+}
+
+/// Three coins on one address and one on another are two sends: in the estimate at every
+/// pace, in the plan it leads to, and after a Redraw.
+#[tokio::test]
+async fn the_estimate_and_the_plan_count_address_groups_not_coins() {
+    let (base, tok, state, _dir) = start_offline().await;
+    import_both_wallets(&base, &tok).await;
+    for (op, address, sats) in [("aa:0", "bcrt1qshared", 40_000), ("bb:0", "bcrt1qshared", 40_000), ("cc:0", "bcrt1qshared", 40_000), ("dd:0", "bcrt1qother", 30_000)] {
+        seed_coin_on(&state, op, address, sats);
+    }
+    let preview = |body: serde_json::Value| { let (base, tok) = (base.clone(), tok.clone()); async move {
+        let (st, v) = api_post(&base, &tok, "plan/preview", body).await;
+        assert_eq!(st, 200, "{v}");
+        v
+    }};
+    let all = preview(serde_json::json!({"dials": "all"})).await;
+    // One coin of each address: two sends without any sharing, so the same usual length.
+    let two = preview(serde_json::json!({"dials": "all", "selected_outpoints": ["aa:0", "dd:0"]})).await;
+    assert_eq!((all["utxo_count"].as_u64(), all["total_input_sats"].as_u64()), (Some(4), Some(150_000)), "{all}");
+    for (d, t) in all["dials"].as_array().unwrap().iter().zip(two["dials"].as_array().unwrap()) {
+        assert_eq!(d["tx_count"], 2, "{d}");
+        assert_eq!((d["total_input_sats"].as_u64(), d["smallest_send_sats"].as_u64()), (Some(150_000), Some(30_000)), "{d}");
+        assert_eq!(d["completion_range_secs"], t["completion_range_secs"], "{d}");
+        // 40 000 sats cannot give two outputs of 50 000; the 120 000 on the shared address can.
+        assert_eq!((&d["outputs_per_tx_range"], &t["outputs_per_tx_range"]), (&serde_json::json!([1, 2]), &serde_json::json!([1, 1])), "{d}");
+        // Four inputs and two or three outputs at 5 sat/vB, and up to a quarter more or less.
+        let fee = d["total_fee_sats"].as_u64().unwrap();
+        assert!((1_300..=4_500).contains(&fee), "{d}");
+    }
+
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 4})).await;
+    assert_eq!((st, v["tx_count"].as_u64(), v["total_input_sats"].as_u64()), (200, Some(2), Some(150_000)), "{v}");
+    let want = vec![vec!["aa:0".to_string(), "bb:0".into(), "cc:0".into()], vec!["dd:0".into()]];
+    assert_eq!(planned_sends(&base, &tok).await, want);
+    assert_eq!(count_rows(&state, "utxos WHERE spent_in_plan = 1"), 4, "every coin of a group is claimed");
+    assert!(v["skipped_coins"]["not_selected"].is_null(), "nothing was left on a planned address: {v}");
+
+    let (st, v) = api_post(&base, &tok, "plan/regenerate", serde_json::json!({})).await;
+    assert_eq!((st, v["tx_count"].as_u64()), (200, Some(2)), "{v}");
+    assert_eq!(planned_sends(&base, &tok).await, want);
+}
+
+/// Coins left behind are named, and those that sit on an address the plan spends from are
+/// named again as such: their address will show its key. At 5 sat/vB an input costs 340
+/// sats, more than a fifth of 1 600. The estimate says the same, and so does the plan after
+/// a restart.
+#[tokio::test]
+async fn the_plan_notes_say_which_coins_left_behind_share_an_address_with_the_plan() {
+    let electrum = format!("tcp://127.0.0.1:{}", spawn_fake_electrum(Default::default()));
+    let (base, tok, state, dir) = start_with_electrum(&electrum).await;
+    import_both_wallets(&base, &tok).await;
+    seed_coin_on(&state, "aa:0", "bcrt1qshared", 500_000);
+    seed_coin_on(&state, "ab:0", "bcrt1qshared", 1_600);
+    seed_coin_on(&state, "ac:0", "bcrt1qshared", 300_000);
+    seed_coin_on(&state, "ba:0", "bcrt1qdusty", 1_600);
+    seed_coin_on(&state, "ca:0", "bcrt1qpending", 200_000);
+    state.store_guard().unwrap().conn().execute("UPDATE utxos SET confirmations = 0 WHERE outpoint IN ('ac:0', 'ca:0')", []).unwrap();
+    let want = serde_json::json!({
+        "count": 4, "sats": 503_200,
+        "uneconomical": {"count": 2, "sats": 3_200, "outpoints": ["ab:0", "ba:0"], "on_planned_address": ["ab:0"]},
+        "unconfirmed": {"count": 2, "sats": 500_000, "outpoints": ["ac:0", "ca:0"], "on_planned_address": ["ac:0"]},
+    });
+    let (st, pv) = api_post(&base, &tok, "plan/preview", serde_json::json!({"dial": 2})).await;
+    assert_eq!((st, &pv["dials"][0]["skipped_coins"]), (200, &want), "{pv}");
+    let v: serde_json::Value = generate(&base, &tok).await.json().await.unwrap();
+    assert_eq!(v["skipped_coins"], want, "{v}");
+    assert_eq!(planned_sends(&base, &tok).await, vec![vec!["aa:0".to_string()]]);
+
+    state.lock();
+    let (base, tok, _state) = serve_vault(dir.path(), &electrum).await;
+    assert_eq!(api_get(&base, &tok, "plan").await["skipped_coins"], want);
+}
+
+/// A selection that splits an address is planned as given: no coin is added, and the notes
+/// name the coins that stay on an address this plan spends from.
+#[tokio::test]
+async fn a_partial_selection_of_one_address_is_planned_as_given_with_a_note() {
+    let (base, tok, state, _dir) = start_offline().await;
+    import_both_wallets(&base, &tok).await;
+    for (op, address, sats) in [("aa:0", "bcrt1qshared", 500_000), ("bb:0", "bcrt1qshared", 400_000), ("cc:0", "bcrt1qshared", 300_000), ("dd:0", "bcrt1qother", 200_000)] {
+        seed_coin_on(&state, op, address, sats);
+    }
+    let body = serde_json::json!({"dial": 3, "selected_outpoints": ["aa:0", "bb:0"]});
+    let stays = serde_json::json!({
+        "count": 0, "sats": 0,
+        "uneconomical": {"count": 0, "sats": 0, "outpoints": []},
+        "unconfirmed": {"count": 0, "sats": 0, "outpoints": []},
+        "not_selected": {"count": 1, "sats": 300_000, "outpoints": ["cc:0"]},
+    });
+    let (st, pv) = api_post(&base, &tok, "plan/preview", body.clone()).await;
+    assert_eq!((st, &pv["dials"][0]["skipped_coins"], pv["dials"][0]["tx_count"].as_u64()), (200, &stays, Some(1)), "{pv}");
+    let (st, v) = api_post(&base, &tok, "plan/generate", body).await;
+    assert_eq!((st, &v["skipped_coins"]), (200, &stays), "{v}");
+    let want = vec![vec!["aa:0".to_string(), "bb:0".into()]];
+    assert_eq!(planned_sends(&base, &tok).await, want);
+    assert_eq!(count_rows(&state, "utxos WHERE spent_in_plan = 1"), 2, "no coin was added");
+    assert_eq!(count_rows(&state, "events WHERE kind = 'plan.address_split' AND detail LIKE '%cc:0%'"), 1);
+
+    // A Redraw moves the same coins and says the same.
+    let (st, v) = api_post(&base, &tok, "plan/regenerate", serde_json::json!({})).await;
+    assert_eq!((st, &v["skipped_coins"]), (200, &stays), "{v}");
+    assert_eq!(planned_sends(&base, &tok).await, want);
+    assert_eq!(api_get(&base, &tok, "plan").await["skipped_coins"], stays);
+}
+
+/// A plan stored by an older version, with one address's coins in separate sends: opening
+/// the vault again leaves it exactly as it was, started or not. Before Start the plan's
+/// details say so, for the page to suggest a Redraw, and a Redraw then groups the coins.
+#[tokio::test]
+async fn a_stored_plan_that_sends_one_addresss_coins_apart_is_left_as_it_is() {
+    for started in [false, true] {
+        let (base, tok, state, dir) = start_offline().await;
+        import_both_wallets(&base, &tok).await;
+        seed_utxo(&state, "aa:0", 500_000);
+        seed_utxo(&state, "bb:0", 400_000);
+        assert_eq!(generate(&base, &tok).await.status(), 200);
+        {
+            // By SQL: no code plans one address's coins apart any more.
+            let s = state.store_guard().unwrap();
+            s.conn().execute("UPDATE utxos SET address = 'bcrt1qshared'", []).unwrap();
+            if started {
+                s.conn().execute("UPDATE plans SET started_at = created_at", []).unwrap();
+            }
+        }
+        let stored = |state: &Arc<AppState>| -> Vec<(i64, String, i64, i64)> {
+            let s = state.store_guard().unwrap();
+            let mut q = s.conn().prepare("SELECT id, spec, not_before, not_after FROM planned_txs ORDER BY id").unwrap();
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().collect::<Result<_, _>>().unwrap();
+            rows
+        };
+        let before = stored(&state);
+        assert_eq!(before.len(), 2);
+        state.lock();
+        let (base, tok, state) = serve_vault(dir.path(), "tcp://127.0.0.1:1").await;
+        assert_eq!(planned_sends(&base, &tok).await, vec![vec!["aa:0".to_string()], vec!["bb:0".into()]], "started: {started}");
+        assert_eq!(stored(&state), before, "started: {started}");
+        assert_eq!(api_get(&base, &tok, "plan/detail").await["address_apart"], !started, "started: {started}");
+        let (st, v) = api_post(&base, &tok, "plan/regenerate", serde_json::json!({})).await;
+        if started {
+            assert_eq!(st, 409, "{v}");
+            assert_eq!(stored(&state), before);
+        } else {
+            assert_eq!((st, v["tx_count"].as_u64()), (200, Some(1)), "{v}");
+            assert_eq!(planned_sends(&base, &tok).await, vec![vec!["aa:0".to_string(), "bb:0".into()]]);
+            assert_eq!(api_get(&base, &tok, "plan/detail").await["address_apart"], false);
+        }
+    }
+}
+
+// ---------- key-exposure 07: send key-visible coins first ----------
+
+/// What the last scan found of a coin's key: `Some(true)` Key visible, `None` Not known.
+fn seed_coin_exposed(state: &Arc<AppState>, outpoint: &str, key_visible: Option<bool>) {
+    seed_coin_on(state, outpoint, &format!("bcrt1q{}", outpoint.replace(':', "x")), 1_000_000 + i64::from(outpoint.as_bytes()[0]) * 7_919);
+    state.store_guard().unwrap().conn()
+        .execute("UPDATE utxos SET key_visible = ?2 WHERE outpoint = ?1", rusqlite::params![outpoint, key_visible]).unwrap();
+}
+
+/// Two coins with a visible key, one not known, four hidden.
+fn seed_seven_coins(state: &Arc<AppState>) {
+    for (op, key) in [("aa:0", Some(true)), ("bb:0", Some(true)), ("cc:0", None),
+        ("dd:0", Some(false)), ("ee:0", Some(false)), ("ff:0", Some(false)), ("gg:0", Some(false))] {
+        seed_coin_exposed(state, op, key);
+    }
+}
+
+/// `(coin, key exposure)` of every send of the current plan, in the order they leave.
+async fn exposure_in_time_order(base: &str, tok: &str) -> Vec<(String, Option<String>)> {
+    let d = api_get(base, tok, "plan/detail").await;
+    let mut txs = d["txs"].as_array().unwrap().clone();
+    txs.sort_by_key(|t| t["not_before"].as_i64().unwrap());
+    txs.iter().map(|t| {
+        assert!(t.get("key_exposure").is_some(), "every send answers it, null for an older plan: {t}");
+        (t["inputs"][0]["outpoint"].as_str().unwrap().to_string(), t["key_exposure"].as_str().map(str::to_string))
+    }).collect()
+}
+
+/// Stories 23, 28 and 31: the estimate, the plan, a restart and a Redraw agree on the switch,
+/// and with it on the visible and not known coins leave first.
+#[tokio::test]
+async fn the_switch_sends_key_visible_coins_first_and_stays_with_the_plan() {
+    let (base, tok, state, dir) = start_offline().await;
+    import_both_wallets(&base, &tok).await;
+    seed_seven_coins(&state);
+    let (st, pv) = api_post(&base, &tok, "plan/preview", serde_json::json!({"dial": 3, "key_visible_first": true})).await;
+    assert_eq!((st, &pv["key_visible_first"], pv["dials"][0]["tx_count"].as_u64()), (200, &serde_json::json!(true), Some(7)), "{pv}");
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 3, "key_visible_first": true})).await;
+    assert_eq!((st, &v["key_visible_first"]), (200, &serde_json::json!(true)), "{v}");
+
+    let first = [("aa:0", "visible"), ("bb:0", "visible"), ("cc:0", "not_known")].map(|(c, e)| (c.to_string(), Some(e.to_string())));
+    let check = |mut sends: Vec<(String, Option<String>)>, when: &str| {
+        assert_eq!(sends.len(), 7, "{when}");
+        sends[..3].sort();
+        assert_eq!(sends[..3], first, "{when}");
+        assert!(sends[3..].iter().all(|s| s.1.as_deref() == Some("hidden")), "{when}: {sends:?}");
+    };
+    check(exposure_in_time_order(&base, &tok).await, "made");
+    assert_eq!(count_rows(&state, "events WHERE kind = 'plan.generated' AND detail LIKE '% key_visible_first=true %'"), 1);
+
+    state.lock();
+    let (base, tok, state) = serve_vault(dir.path(), "tcp://127.0.0.1:1").await;
+    for path in ["plan", "plan/detail"] {
+        assert_eq!(api_get(&base, &tok, path).await["key_visible_first"], true, "{path} after a restart");
+    }
+    check(exposure_in_time_order(&base, &tok).await, "after a restart");
+
+    // Seven sends come out in this order by chance once in 35: five Redraws do not.
+    for n in 0..5 {
+        let (st, v) = api_post(&base, &tok, "plan/regenerate", serde_json::json!({})).await;
+        assert_eq!((st, &v["key_visible_first"]), (200, &serde_json::json!(true)), "{v}");
+        assert_eq!(api_get(&base, &tok, "plan").await["key_visible_first"], true);
+        check(exposure_in_time_order(&base, &tok).await, &format!("redraw {n}"));
+    }
+    drop(state);
+}
+
+/// Story 24: off unless asked for. The sends say what they hold all the same, and over 40
+/// plans the hidden coins are not always last.
+#[tokio::test]
+async fn without_the_switch_the_order_is_a_full_shuffle_and_every_send_still_says_what_it_held() {
+    let (base, tok, state, _dir) = start_offline().await;
+    import_both_wallets(&base, &tok).await;
+    seed_seven_coins(&state);
+    let (st, pv) = api_post(&base, &tok, "plan/preview", serde_json::json!({"dial": 3})).await;
+    assert_eq!((st, &pv["key_visible_first"]), (200, &serde_json::json!(false)), "{pv}");
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 3})).await;
+    assert_eq!((st, &v["key_visible_first"]), (200, &serde_json::json!(false)), "{v}");
+    let mut leaders = std::collections::HashSet::new();
+    for _ in 0..40 {
+        let mut sends = exposure_in_time_order(&base, &tok).await;
+        leaders.insert(sends[0].1.clone().unwrap());
+        sends.sort();
+        assert_eq!(sends.iter().map(|s| s.1.as_deref().unwrap()).collect::<Vec<_>>(),
+            ["visible", "visible", "not_known", "hidden", "hidden", "hidden", "hidden"]);
+        assert_eq!(api_post(&base, &tok, "plan/regenerate", serde_json::json!({})).await.1["key_visible_first"], false);
+    }
+    assert!(leaders.contains("hidden"), "{leaders:?}");
+}
+
+/// Make the current plan one from before a send recorded what it holds. By SQL: no code
+/// writes such a plan any more.
+fn forget_key_exposure(state: &Arc<AppState>) {
+    state.store_guard().unwrap().conn().execute("UPDATE planned_txs SET key_exposure = NULL", []).unwrap();
+}
+
+/// A plan from before the switch opens, reads as switched off, and says of no send what it
+/// held.
+#[tokio::test]
+async fn a_plan_from_before_the_switch_has_no_record() {
+    let (base, tok, state, dir) = start_offline().await;
+    import_both_wallets(&base, &tok).await;
+    seed_coin_exposed(&state, "aa:0", Some(true));
+    assert_eq!(generate(&base, &tok).await.status(), 200);
+    forget_key_exposure(&state);
+    state.lock();
+    let (base, tok, _state) = serve_vault(dir.path(), "tcp://127.0.0.1:1").await;
+    assert_eq!(exposure_in_time_order(&base, &tok).await, [("aa:0".to_string(), None)]);
+    assert_eq!(api_get(&base, &tok, "plan").await["key_visible_first"], false);
+}
+
+/// Story 29 and 30 (key-exposure 08): after Change pace and after the older reschedule the
+/// visible and not known coins still leave first, and each send gets the window the card showed
+/// for it. With the switch off both are a full shuffle and say so.
+#[tokio::test]
+async fn a_new_schedule_keeps_key_visible_coins_first_when_the_switch_is_on() {
+    for on in [true, false] {
+        let (base, tok, state, _dir) = start_offline().await;
+        import_both_wallets(&base, &tok).await;
+        seed_seven_coins(&state);
+        let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 9, "key_visible_first": on})).await;
+        assert_eq!(st, 200, "{v}");
+        {
+            // Signed and started through the engine: no device in this test.
+            let s = state.store_guard().unwrap();
+            let eng = engine::Engine::new(&s);
+            let plan_id: i64 = s.conn().query_row("SELECT id FROM plans", [], |r| r.get(0)).unwrap();
+            for id in eng.txs_in_state(plan_id, engine::TxState::Queued).unwrap() {
+                eng.begin_build(id).unwrap();
+                eng.record_psbt_built(id, "cHNidP8unsigned").unwrap();
+                let ident = eng.tx_identity(id).unwrap();
+                eng.record_signed(id, "0200beef", &format!("{id:064x}"), &ident, 1_700_000_000).unwrap();
+            }
+            let now = server::scheduler::now_unix_for_tests();
+            eng.start_plan_anchored(plan_id, now, now).unwrap();
+        }
+        let want = if on { "key_visible_first" } else { "shuffled" };
+        let mut hidden_led = false;
+        // By chance the first three come out right once in 35.
+        for dial in [6u8, 7, 6, 7, 6, 7, 6, 7] {
+            let p = api_get(&base, &tok, &format!("plan/pace?dial={dial}")).await;
+            assert_eq!(p["order"], want, "{p}");
+            let (st, v) = api_post(&base, &tok, "plan/pace", serde_json::json!({"dial": dial, "card": p["card"], "draw_id": p["draw"]["id"]})).await;
+            assert_eq!(st, 200, "{v}");
+            let txs = api_get(&base, &tok, "plan/detail").await["txs"].as_array().unwrap().clone();
+            let shown = p["draw"]["sends"].as_array().unwrap();
+            assert_eq!(shown.len(), 7);
+            for w in shown {
+                let t = txs.iter().find(|t| t["id"] == w["id"]).unwrap_or_else(|| panic!("no send named: {w}"));
+                assert_eq!((&t["not_before"], &t["not_after"]), (&w["opens_at"], &w["closes_at"]), "the send got the window shown for it");
+            }
+            for action in ["pace", "reschedule"] {
+                if action == "reschedule" {
+                    let (st, v) = api_post(&base, &tok, "plan/reschedule", serde_json::json!({"start_offset_secs": 9000})).await;
+                    assert_eq!((st, &v["order"]), (200, &serde_json::json!(want)), "{v}");
+                }
+                let sends = exposure_in_time_order(&base, &tok).await;
+                let hidden_early = sends[..3].iter().any(|s| s.1.as_deref() == Some("hidden"));
+                assert!(!(on && hidden_early), "{action} at pace {dial}: {sends:?}");
+                hidden_led |= hidden_early;
+            }
+        }
+        assert_eq!(hidden_led, !on, "off is a full shuffle");
+        let s = state.store_guard().unwrap();
+        let mut q = s.conn().prepare("SELECT kind || ': ' || detail FROM events WHERE kind IN ('plan.repaced', 'plan.rescheduled')").unwrap();
+        let lines: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(lines.len(), 16);
+        for line in lines {
+            assert!(line.contains(&format!(" order={want} ")), "{line}");
+        }
+    }
+}
+
+// ---------- key-exposure 09: when key-visible coins leave, and what moved ----------
+
+/// Story 26: the estimate at every pace and the saved plan say when the last Key visible coin
+/// usually leaves: the same number for the same coins, pace and switch, sooner with the switch
+/// on, and none without such a coin or in a plan from before the record.
+#[tokio::test]
+async fn the_estimate_and_the_saved_plan_say_when_the_last_key_visible_coin_leaves() {
+    let (base, tok, state, _dir) = start_offline().await;
+    import_both_wallets(&base, &tok).await;
+    seed_seven_coins(&state);
+    let last = |body: serde_json::Value| { let (base, tok) = (base.clone(), tok.clone()); async move {
+        let (st, v) = api_post(&base, &tok, "plan/preview", body).await;
+        assert_eq!(st, 200, "{v}");
+        v["dials"].as_array().unwrap().iter().map(|d| {
+            assert!(d.get("last_key_visible_secs").is_some(), "answered at every pace, null when there is none: {d}");
+            d["last_key_visible_secs"].as_u64()
+        }).collect::<Vec<_>>()
+    }};
+    let off = last(serde_json::json!({"dials": "all"})).await;
+    assert_eq!(off, last(serde_json::json!({"dials": "all"})).await, "it stays put");
+    assert!(off.len() == 10 && off.windows(2).all(|p| p[0].unwrap() < p[1].unwrap()), "it moves with the pace: {off:?}");
+    let on = last(serde_json::json!({"dials": "all", "key_visible_first": true})).await;
+    assert!(on.iter().zip(&off).all(|(on, off)| on.unwrap() < off.unwrap()), "{on:?} {off:?}");
+    // One key-visible coin instead of two: another selection, another answer.
+    let one = last(serde_json::json!({"dial": 3, "selected_outpoints": ["aa:0", "dd:0", "ee:0"]})).await;
+    assert!(one[0].unwrap() < off[2].unwrap(), "{one:?} {off:?}");
+    for none in [serde_json::json!(["dd:0", "ee:0"]), serde_json::json!(["cc:0", "dd:0"])] {
+        assert_eq!(last(serde_json::json!({"dial": 3, "selected_outpoints": none})).await, [None], "hidden or not known only");
+    }
+
+    for (switch, want) in [(false, off[2]), (true, on[2])] {
+        let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 3, "key_visible_first": switch})).await;
+        assert_eq!(st, 200, "{v}");
+        let saved = || async { api_get(&base, &tok, "plan/detail").await["pace_spread"]["last_key_visible_secs"].as_u64() };
+        assert_eq!(saved().await, want, "switch {switch}");
+        assert_eq!(api_post(&base, &tok, "plan/regenerate", serde_json::json!({})).await.0, 200);
+        assert_eq!(saved().await, want, "switch {switch}, after a Redraw");
+        forget_key_exposure(&state);
+        assert_eq!(saved().await, None, "a plan from before the record");
+        assert_eq!(api_post(&base, &tok, "plan/reset", serde_json::json!({})).await.0, 200);
+    }
+}
+
+/// 675 P2PKH coins (148 vB each) on one address are too big for one transaction the network relays: two
+/// sends next to each other, which is no reason to suggest a Redraw.
+#[tokio::test]
+async fn an_address_with_very_many_coins_is_planned_as_neighbouring_sends() {
+    let (base, tok, state, _dir) = start_offline().await;
+    import_both_wallets(&base, &tok).await;
+    // By SQL, in one statement: one write per coin takes seconds.
+    state.store_guard().unwrap().conn().execute(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 674)
+         INSERT INTO utxos (outpoint, wallet_id, address, script_type, amount_sats, confirmations)
+         SELECT printf('%064x:0', i), 1, 'mshared', 'pkh', 100000, 10 FROM n", []).unwrap();
+    for i in 0..4 {
+        seed_utxo(&state, &format!("a{i}:0"), 1_000_000);
+    }
+    let (st, v) = api_post(&base, &tok, "plan/preview", serde_json::json!({"dial": 4})).await;
+    assert_eq!((st, v["dials"][0]["tx_count"].as_u64()), (200, Some(6)), "{v}");
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 4})).await;
+    assert_eq!((st, v["tx_count"].as_u64(), v["skipped_coins"]["count"].as_u64()), (200, Some(6), Some(0)), "{v}");
+    let d = api_get(&base, &tok, "plan/detail").await;
+    assert_eq!(d["address_apart"], false);
+    let held: Vec<usize> = d["txs"].as_array().unwrap().iter().map(|t| t["inputs"].as_array().unwrap().len()).collect();
+    let first = held.iter().position(|&n| n > 1).unwrap();
+    assert_eq!(held[first..first + 2], [338, 337], "{held:?}");
+}
+
+// ---------- key-exposure 04 (ADR 0001): a send that holds several coins of one address ----------
+
+/// Which source an address group's three coins belong to.
+#[derive(Clone, Copy, PartialEq)]
+enum GroupSource {
+    SingleSig,
+    Multisig,
+}
+
+/// A vault whose one planned send holds three coins of ONE address (500 000, 300 000 and
+/// 200 000 sats), built and waiting for a signature.
+struct GroupSend {
+    base: String,
+    tok: String,
+    state: Arc<AppState>,
+    chain: SharedChain,
+    /// The planned transaction.
+    id: i64,
+    /// Its three coins, in the plan's order.
+    coins: Vec<String>,
+    /// The PSBT the server built.
+    unsigned: String,
+    seed: [u8; 32],
+    electrum_url: String,
+    dir: tempfile::TempDir,
+}
+
+/// The plan is started and the window of send `id`, or of every send, is open: the clock is the
+/// only thing faked. By SQL: through the interface a window opens only when its time comes.
+fn started_and_due(state: &Arc<AppState>, id: Option<i64>) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let s = state.store_guard().unwrap();
+    s.conn().execute("UPDATE plans SET started_at = created_at", []).unwrap();
+    s.conn().execute("UPDATE planned_txs SET not_before = ?1, not_after = ?2 WHERE id = COALESCE(?3, id)",
+        rusqlite::params![now - 10, now + 3600, id]).unwrap();
+}
+
+/// The source wallet an address group belongs to, imported; its first address.
+async fn import_group_source(base: &str, tok: &str, source: GroupSource, seed: [u8; 32]) -> String {
+    match source {
+        GroupSource::SingleSig => {
+            let tpub = live_sign::account_tpub(seed);
+            assert_eq!(import(base, tok, "old", serde_json::json!({"xpub": tpub, "script_type": "wpkh", "label": "Old"})).await.status(), 200);
+            wallet::derive_addresses(wallet::ScriptType::Wpkh, &tpub, Network::Regtest, &[0], 0, 1).unwrap()[0].clone()
+        }
+        GroupSource::Multisig => {
+            let text = ms_source_text(&[1, 2, 3], 0, "/<0;1>/*");
+            let (st, v) = api_post(base, tok, "wallets/old/import-multisig", serde_json::json!({"descriptor": text, "label": "Old"})).await;
+            assert_eq!(st, 200, "{v}");
+            wallet::MultisigPolicy::parse_source_descriptor(&text, Network::Regtest).unwrap().derive_address(0).unwrap().to_string()
+        }
+    }
+}
+
+/// The planner puts the three coins in one send by itself. Only the amounts and the fee are
+/// stored by the test, so that the expected values below can be literals.
+async fn group_send(source: GroupSource) -> GroupSend {
+    let chain = shared(FakeChain::new());
+    let electrum_url = format!("tcp://127.0.0.1:{}", spawn_fake_chain(chain.clone()));
+    let (base, tok, state, dir) = start_with_electrum(&electrum_url).await;
+    let seed = [0x51; 32];
+    let address = import_group_source(&base, &tok, source, seed).await;
+    let dst = live_sign::account_tpub([0x52; 32]);
+    assert_eq!(import(&base, &tok, "new", serde_json::json!({"xpub": dst, "script_type": "wpkh"})).await.status(), 200);
+    let mut coins = Vec::new();
+    for (sats, tag) in [(500_000u64, 61u8), (300_000, 62), (200_000, 63)] {
+        let (txid, hex) = coinbase_to(&address, sats, tag);
+        let mut c = chain.lock().unwrap();
+        c.add_tx(&hex);
+        c.mine(Some(&txid));
+        coins.push(format!("{txid}:0"));
+    }
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64()), (200, Some(3)), "{v}");
+    // Drawn again until the plan splits the coins over two new addresses or more.
+    let (id, mut spec) = {
+        let mut drawn = None;
+        for _ in 0..60 {
+            let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 2})).await;
+            assert_eq!((st, v["tx_count"].as_u64()), (200, Some(1)), "{v}");
+            let id = plan_ids(&state)[0];
+            let s = state.store_guard().unwrap();
+            let spec: String = s.conn().query_row("SELECT spec FROM planned_txs WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+            let spec: serde_json::Value = serde_json::from_str(&spec).unwrap();
+            assert_eq!(spec["inputs"], serde_json::json!(coins));
+            if spec["outputs"].as_array().unwrap().len() >= 2 {
+                drawn = Some((id, spec));
+                break;
+            }
+            drop(s);
+            let (st, v) = api_post(&base, &tok, "plan/reset", serde_json::json!({})).await;
+            assert_eq!(st, 200, "{v}");
+        }
+        drawn.expect("60 draws gave no send with two outputs")
+    };
+    {
+        // 1 000 000 sats in, 3 000 of them the fee, over two addresses the plan drew.
+        let to = |i: usize| spec["outputs"][i]["to_address"].clone();
+        spec["outputs"] = serde_json::json!([
+            {"amount_sats": 600_000, "to_address": to(0)},
+            {"amount_sats": 397_000, "to_address": to(1)},
+        ]);
+        let s = state.store_guard().unwrap();
+        s.conn().execute("UPDATE planned_txs SET spec = ?1 WHERE id = ?2", rusqlite::params![spec.to_string(), id]).unwrap();
+    }
+    let (st, v) = api_post(&base, &tok, &format!("txs/{id}/build"), serde_json::json!({})).await;
+    assert_eq!((st, v["state"].as_str()), (200, Some("awaiting_signature")), "{v}");
+    let unsigned = api_get(&base, &tok, &format!("txs/{id}/psbt")).await["psbt"].as_str().unwrap().to_string();
+    GroupSend { base, tok, state, chain, id, coins, unsigned, seed, electrum_url, dir }
+}
+
+impl GroupSend {
+    async fn post(&self, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        api_post(&self.base, &self.tok, path, body).await
+    }
+    async fn submit(&self, result: &str) -> (u16, serde_json::Value) {
+        self.post(&format!("txs/{}/submit-signed", self.id), serde_json::json!({"psbt": result})).await
+    }
+    /// The one line of `POST /txs/submit-batch` for `result`.
+    async fn submit_in_batch(&self, result: &str) -> serde_json::Value {
+        let (st, v) = self.post("txs/submit-batch", serde_json::json!({"items": [{"result": result}]})).await;
+        assert_eq!(st, 200, "{v}");
+        v["results"][0].clone()
+    }
+    /// The send as `/plan/detail` reports it.
+    async fn detail(&self) -> serde_json::Value {
+        api_get(&self.base, &self.tok, "plan/detail").await["txs"][0].clone()
+    }
+    /// The completion proof the page shows.
+    async fn proof(&self) -> serde_json::Value {
+        api_get(&self.base, &self.tok, "setup/status").await["plan"]["verification"].clone()
+    }
+    async fn tick(&self) -> serde_json::Value {
+        let (st, v) = self.post("engine/tick", serde_json::json!({})).await;
+        assert_eq!(st, 200, "{v}");
+        v
+    }
+    /// The complete signed transaction.
+    fn signed(&self, source: GroupSource) -> bdk_wallet::bitcoin::Transaction {
+        let hex = match source {
+            GroupSource::SingleSig => live_sign::sign(&self.unsigned, self.seed),
+            GroupSource::Multisig => ms_sign::extract_hex(&ms_sign::finalize(&ms_sign::sign(&ms_sign::sign(&self.unsigned, 1), 3))),
+        };
+        bdk_wallet::bitcoin::consensus::encode::deserialize_hex(&hex).unwrap()
+    }
+    /// Signed, due and sent by one beat. Returns its txid.
+    async fn sent(&self, source: GroupSource) -> String {
+        let tx = self.signed(source);
+        let (st, v) = self.submit(&tx_hex(&tx)).await;
+        assert_eq!((st, v["state"].as_str()), (200, Some("signed")), "{v}");
+        started_and_due(&self.state, None);
+        let v = self.tick().await;
+        let txid = tx.compute_txid().to_string();
+        assert_eq!(v["broadcasted"], serde_json::json!([txid]), "{v}");
+        txid
+    }
+    fn state_of(&self) -> String {
+        tx_row(&self.state, self.id).0
+    }
+    fn coins_listed(&self) -> Vec<String> {
+        coin_rows(&self.state).into_iter().map(|(o, _)| o).collect()
+    }
+}
+
+fn tx_hex(tx: &bdk_wallet::bitcoin::Transaction) -> String {
+    bdk_wallet::bitcoin::consensus::encode::serialize_hex(tx)
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+/// A transaction that is not the plan's, spending `coin` to an address outside both wallets.
+fn spent_elsewhere(coin: &str) -> (String, String) {
+    make_raw_tx(&[(coin.split(':').next().unwrap(), 0)],
+        &[("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(), 150_000)])
+}
+
+/// The whole life of a send that holds three coins: built, signed, recorded, sent once,
+/// confirmed, every coin gone from the list, the completion proven, and its new coins named
+/// after all three old ones.
+async fn a_group_send_goes_from_build_to_completion(source: GroupSource) {
+    let g = group_send(source).await;
+    let psbt: bdk_wallet::bitcoin::psbt::Psbt = g.unsigned.parse().unwrap();
+    assert_eq!(sorted(psbt.unsigned_tx.input.iter().map(|i| i.previous_output.to_string()).collect()), sorted(g.coins.clone()));
+    let t = g.detail().await;
+    assert_eq!((t["input_sats"].as_u64(), t["fee_sats"].as_u64()), (Some(1_000_000), Some(3_000)), "{t}");
+    let shown: Vec<(String, u64)> = t["inputs"].as_array().unwrap().iter()
+        .map(|i| (i["outpoint"].as_str().unwrap().to_string(), i["amount_sats"].as_u64().unwrap())).collect();
+    assert_eq!(shown, vec![(g.coins[0].clone(), 500_000), (g.coins[1].clone(), 300_000), (g.coins[2].clone(), 200_000)]);
+
+    let txid = g.sent(source).await;
+    assert_eq!(g.state_of(), "broadcasting");
+    assert_eq!(sorted(g.coins_listed()), sorted(g.coins.clone()), "claimed until it confirms");
+    g.chain.lock().unwrap().mine(Some(&txid));
+    g.tick().await;
+    assert_eq!(g.state_of(), "confirmed");
+    assert_eq!(g.coins_listed(), Vec::<String>::new(), "all three coins left the list");
+    assert_eq!(g.chain.lock().unwrap().sent, vec![txid.clone()], "sent once");
+    let proof = g.proof().await;
+    assert_eq!((proof["status"].as_str(), proof["source_residual_sats"].as_u64()), (Some("verified"), Some(0)), "{proof}");
+    assert!(proof["key_visible"].is_null(), "no coin of this plan had a visible key (key-exposure 09): {proof}");
+
+    let r = client().get(format!("{}/api/plan/labels", g.base)).header("x-longship-token", &g.tok).send().await.unwrap();
+    let body = r.text().await.unwrap();
+    let label: serde_json::Value = body.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["type"] == "tx").unwrap();
+    let names: Vec<String> = g.coins.iter().map(|c| format!("{}:0", &c[..8])).collect();
+    assert_eq!(label["label"], format!("Old · {} + {} + {} · 0.01000000 BTC → 2 parts", names[0], names[1], names[2]));
+}
+
+#[tokio::test]
+async fn a_single_sig_send_with_three_coins_goes_from_build_to_completion() {
+    a_group_send_goes_from_build_to_completion(GroupSource::SingleSig).await;
+}
+
+#[tokio::test]
+async fn a_multisig_send_with_three_coins_goes_from_build_to_completion() {
+    a_group_send_goes_from_build_to_completion(GroupSource::Multisig).await;
+}
+
+/// A signed result that is not exactly the built transaction with every coin signed is
+/// refused on both paste routes, and nothing is recorded: a coin missing, added or swapped;
+/// a signature missing or invalid on any of the three inputs.
+async fn a_group_send_refuses_every_result_that_is_not_the_built_one(source: GroupSource) {
+    use bdk_wallet::bitcoin::OutPoint;
+    let g = group_send(source).await;
+    let good = g.signed(source);
+    let mut bad = Vec::new();
+    let foreign: OutPoint = format!("{}:0", "ee".repeat(32)).parse().unwrap();
+    for i in 0..3 {
+        let mut missing_coin = good.clone();
+        missing_coin.input.remove(i);
+        bad.push((format!("input {i} left out"), missing_coin));
+        let mut swapped = good.clone();
+        swapped.input[i].previous_output = foreign;
+        bad.push((format!("input {i} swapped"), swapped));
+        let mut unsigned = good.clone();
+        unsigned.input[i].witness = Default::default();
+        bad.push((format!("input {i} unsigned"), unsigned));
+        // A real signature by the right key, made for another input.
+        let mut invalid = good.clone();
+        invalid.input[i].witness = good.input[(i + 1) % 3].witness.clone();
+        bad.push((format!("input {i} with an invalid signature"), invalid));
+    }
+    let mut added = good.clone();
+    added.input.push(good.input[0].clone());
+    added.input[3].previous_output = foreign;
+    bad.push(("a coin added".into(), added));
+
+    for (what, tx) in &bad {
+        let (st, v) = g.submit(&tx_hex(tx)).await;
+        assert_eq!(st, 400, "{what}: {v}");
+        let line = g.submit_in_batch(&tx_hex(tx)).await;
+        assert_eq!(line["ok"], false, "{what}: {line}");
+        assert_eq!(tx_row(&g.state, g.id), ("awaiting_signature".into(), None, 0), "{what}: nothing recorded");
+    }
+    // The same invalid signature inside a PSBT the signer finalized.
+    let mut psbt: bdk_wallet::bitcoin::psbt::Psbt = g.unsigned.parse().unwrap();
+    for (i, input) in psbt.inputs.iter_mut().enumerate() {
+        input.final_script_witness = Some(good.input[if i == 2 { 0 } else { i }].witness.clone());
+    }
+    let (st, v) = g.submit(&psbt.to_string()).await;
+    assert_eq!(st, 400, "{v}");
+    let line = g.submit_in_batch(&psbt.to_string()).await;
+    assert_eq!(line["ok"], false, "{line}");
+    assert_eq!(g.state_of(), "awaiting_signature");
+
+    let line = g.submit_in_batch(&tx_hex(&good)).await;
+    assert_eq!(line["ok"], true, "the good one is taken: {line}");
+    assert_eq!(g.state_of(), "signed");
+}
+
+#[tokio::test]
+async fn a_single_sig_send_with_three_coins_refuses_every_other_result() {
+    a_group_send_refuses_every_result_that_is_not_the_built_one(GroupSource::SingleSig).await;
+}
+
+#[tokio::test]
+async fn a_multisig_send_with_three_coins_refuses_every_other_result() {
+    a_group_send_refuses_every_result_that_is_not_the_built_one(GroupSource::Multisig).await;
+}
+
+/// A send of `coins` coins of one address, built and waiting for a signature. One transaction
+/// paid the address that many times, and a PSBT carries the whole of it beside every coin.
+struct LargeSend {
+    base: String,
+    tok: String,
+    id: i64,
+    unsigned: String,
+    seed: [u8; 32],
+    _dir: tempfile::TempDir,
+}
+
+async fn large_send(source: GroupSource, coins: usize) -> LargeSend {
+    use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
+    let chain = shared(FakeChain::new());
+    let (base, tok, state, dir) = start_with_electrum(&format!("tcp://127.0.0.1:{}", spawn_fake_chain(chain.clone()))).await;
+    let seed = [0x53; 32];
+    let address = import_group_source(&base, &tok, source, seed).await;
+    assert_eq!(import(&base, &tok, "new", serde_json::json!({"xpub": live_sign::account_tpub([0x54; 32]), "script_type": "wpkh"})).await.status(), 200);
+    {
+        let (_, hex) = coinbase_to(&address, 100_000, 0);
+        let mut tx: bdk_wallet::bitcoin::Transaction = bdk_wallet::bitcoin::consensus::encode::deserialize_hex(&hex).unwrap();
+        tx.output = vec![tx.output[0].clone(); coins];
+        let mut c = chain.lock().unwrap();
+        let txid = c.add_tx(&serialize_hex(&tx));
+        c.mine(Some(&txid));
+    }
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64()), (200, Some(coins as u64)), "{v}");
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 2})).await;
+    assert_eq!((st, v["tx_count"].as_u64()), (200, Some(1)), "{v}");
+    let id = plan_ids(&state)[0];
+    let (st, v) = api_post(&base, &tok, &format!("txs/{id}/build"), serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    LargeSend { base, tok, id, unsigned: v["psbt"].as_str().unwrap().to_string(), seed, _dir: dir }
+}
+
+/// What the two routes that take a signed result are sent for a large send is far over the
+/// 2 MB the other routes stop at: its signed PSBT holds one funding transaction per coin.
+#[tokio::test]
+async fn a_signed_result_of_a_large_send_is_taken_by_both_routes() {
+    let two_mb = 2 * 1024 * 1024;
+    let g = large_send(GroupSource::SingleSig, 230).await;
+    let signed = live_sign::sign_psbt(&g.unsigned, g.seed);
+    assert!(signed.len() > two_mb, "{}", signed.len());
+    let (st, v) = api_post(&g.base, &g.tok, &format!("txs/{}/submit-signed", g.id), serde_json::json!({"psbt": signed})).await;
+    assert_eq!((st, v["state"].as_str()), (200, Some("signed")), "{v}");
+
+    // A multisig send: one cosigner by each route.
+    let g = large_send(GroupSource::Multisig, 230).await;
+    let one = ms_sign::sign(&g.unsigned, 1);
+    assert!(one.len() > two_mb, "{}", one.len());
+    let (st, v) = api_post(&g.base, &g.tok, &format!("txs/{}/submit-signed", g.id), serde_json::json!({"psbt": one})).await;
+    assert_eq!((st, &v["signatures"]), (200, &serde_json::json!({"have": 1, "need": 2})), "{v}");
+    let two = ms_sign::sign(&g.unsigned, 3);
+    let (st, v) = api_post(&g.base, &g.tok, "txs/submit-batch", serde_json::json!({"items": [{"result": two}]})).await;
+    assert_eq!((st, v["signed"].as_u64()), (200, Some(1)), "{v}");
+
+    // No other route takes that much.
+    let other = client().post(format!("{}/api/plan/generate", g.base)).header("x-longship-token", &g.tok)
+        .json(&serde_json::json!({"dial": 2, "note": two})).send().await.unwrap();
+    assert_eq!(other.status(), 413);
+}
+
+/// A cosigner's paste that signs only some of the coins is kept, though the count (the
+/// smallest over the coins) does not move; the rest can follow in another paste.
+#[tokio::test]
+async fn a_multisig_paste_that_signs_only_some_of_the_coins_is_kept() {
+    use bdk_wallet::bitcoin::psbt::Psbt;
+    let g = group_send(GroupSource::Multisig).await;
+    let whole: Psbt = ms_sign::sign(&g.unsigned, 1).parse().unwrap();
+    let mut some = whole.clone();
+    some.inputs[2].partial_sigs.clear();
+    let mut rest = whole;
+    rest.inputs[0].partial_sigs.clear();
+    rest.inputs[1].partial_sigs.clear();
+
+    let (st, v) = g.submit(&some.to_string()).await;
+    assert_eq!((st, &v["signatures"]), (200, &serde_json::json!({"have": 0, "need": 2})), "{v}");
+    let (st, v) = g.submit(&rest.to_string()).await;
+    assert_eq!((st, &v["signatures"]), (200, &serde_json::json!({"have": 1, "need": 2})), "the first paste was kept: {v}");
+    let (st, v) = g.submit(&ms_sign::sign(&g.unsigned, 2)).await;
+    assert_eq!((st, v["state"].as_str()), (200, Some("signed")), "{v}");
+}
+
+/// The Prepare readout names a send's first coin and says how many more it holds.
+#[tokio::test]
+async fn the_prepare_readout_says_how_many_coins_a_send_holds() {
+    let g = group_send(GroupSource::SingleSig).await;
+    g.state.store_guard().unwrap().conn().execute("UPDATE planned_txs SET state = 'queued'", []).unwrap();
+    let (st, v) = g.post("txs/build-all", serde_json::json!({})).await;
+    assert_eq!((st, v["count"].as_u64()), (200, Some(1)), "{v}");
+    let item = &v["batch"]["items"][0];
+    assert_eq!((item["coin"].as_str(), item["inputs"].as_u64()), (Some(format!("{}:0 + 2 more", &g.coins[0][..8]).as_str()), Some(3)), "{item}");
+}
+
+/// The coins of one send belong to one source wallet. A stored send whose third coin is
+/// another wallet's, or a replaced wallet's, is refused before anything is scanned, and
+/// stays queued.
+#[tokio::test]
+async fn a_send_whose_coins_belong_to_different_wallets_is_not_built() {
+    let g = group_send(GroupSource::SingleSig).await;
+    let (st, v) = g.post("wallets/old/import-multisig", serde_json::json!({"descriptor": ms_source_text(&[1, 2, 3], 0, "/<0;1>/*")})).await;
+    assert_eq!(st, 200, "{v}");
+    let other = v["wallet_id"].as_i64().unwrap();
+    let own = |wallet: i64| {
+        let s = g.state.store_guard().unwrap();
+        s.conn().execute("UPDATE planned_txs SET state = 'queued'", []).unwrap();
+        s.conn().execute("UPDATE utxos SET wallet_id = ?1 WHERE outpoint = ?2", rusqlite::params![wallet, g.coins[2]]).unwrap();
+    };
+    own(other);
+    let asked = g.chain.lock().unwrap().history_calls;
+    let (st, v) = g.post(&format!("txs/{}/build", g.id), serde_json::json!({})).await;
+    assert_eq!(st, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("belong to different source wallets"), "{v}");
+    assert_eq!((g.state_of().as_str(), g.chain.lock().unwrap().history_calls), ("queued", asked));
+
+    g.state.store_guard().unwrap().conn().execute("UPDATE wallets SET active = 0 WHERE id = ?1", [other]).unwrap();
+    let (st, v) = g.post(&format!("txs/{}/build", g.id), serde_json::json!({})).await;
+    assert_eq!(st, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("has since been replaced"), "{v}");
+}
+
+/// Conflicted when only the second or only the third coin was spent elsewhere, by a
+/// transaction that is mined or one that is not — the rules of a one-coin send.
+#[tokio::test]
+async fn a_send_is_conflicted_when_any_one_of_its_coins_was_spent_elsewhere() {
+    for (which, mined) in [(1, false), (2, true), (2, false)] {
+        let g = group_send(GroupSource::SingleSig).await;
+        let ours = g.sent(GroupSource::SingleSig).await;
+        let (foreign, foreign_hex) = spent_elsewhere(&g.coins[which]);
+        {
+            // The competitor displaced ours from the server's mempool.
+            let mut c = g.chain.lock().unwrap();
+            c.mempool.remove(&ours);
+            c.txs.remove(&ours);
+            c.add_tx(&foreign_hex);
+            if mined {
+                c.mine(Some(&foreign));
+            }
+        }
+        g.tick().await;
+        assert_eq!(g.state_of(), "conflicted", "coin {which}, mined {mined}");
+        let ev = event_details(&g.state, "tx.conflicted");
+        assert!(ev.len() == 1 && ev[0].contains(&foreign), "{ev:?}");
+        assert!(g.coins_listed().contains(&g.coins[0]), "its other coins stay claimed");
+    }
+}
+
+/// Two coins of one send can have different competitors. Once the one on the THIRD coin is
+/// mined ours is dead, also while the first coin's competitor is still unconfirmed. The
+/// release then removes the coin that competitor spent, and gives the others back.
+async fn a_dead_group_send_gives_back_the_coins_nobody_spent(release: &str) {
+    let g = group_send(GroupSource::SingleSig).await;
+    let ours = g.sent(GroupSource::SingleSig).await;
+    let (first, first_hex) = spent_elsewhere(&g.coins[0]);
+    let (third, third_hex) = spent_elsewhere(&g.coins[2]);
+    {
+        let mut c = g.chain.lock().unwrap();
+        c.mempool.remove(&ours);
+        c.txs.remove(&ours);
+        c.add_tx(&first_hex);
+    }
+    g.tick().await;
+    assert_eq!(g.state_of(), "conflicted");
+    assert_eq!(events_of(&g.state, "tx.conflict_lost"), 0, "only an unconfirmed competitor so far");
+    {
+        let mut c = g.chain.lock().unwrap();
+        c.add_tx(&third_hex);
+        c.mine(Some(&third));
+    }
+    g.tick().await;
+    let lost = event_details(&g.state, "tx.conflict_lost");
+    assert!(lost.len() == 1 && lost[0].contains(&third) && !lost[0].contains(&first), "{lost:?}");
+
+    // The unconfirmed competitor of coin 1 goes away: coins 1 and 2 are unspent.
+    {
+        let mut c = g.chain.lock().unwrap();
+        c.mempool.remove(&first);
+        c.txs.remove(&first);
+    }
+    // The server will not give the address's history: no proof, so nothing is released.
+    let ack = serde_json::json!({"acknowledge_dead_conflicts": true});
+    let script = electrum_scripthash(api_get(&g.base, &g.tok, "wallets/old/utxos").await[0]["address"].as_str().unwrap());
+    g.chain.lock().unwrap().poison_scripthashes.insert(script);
+    let (st, v) = g.post(release, ack.clone()).await;
+    assert!(st == 409 && v["error"].as_str().unwrap().contains("script history failed"), "{st} {v}");
+    assert_eq!((g.state_of().as_str(), g.coins_listed().len()), ("conflicted", 3));
+    { let mut c = g.chain.lock().unwrap(); c.poison_scripthashes.clear(); c.requests.clear(); }
+
+    let (st, v) = g.post(release, ack).await;
+    assert_eq!((st, v["released"][0]["foreign_txid"].as_str()), (200, Some(third.as_str())), "{v}");
+    let histories = g.chain.lock().unwrap().requests.iter().filter(|m| *m == "blockchain.scripthash.get_history").count();
+    assert_eq!(histories, 1, "three coins of one address: its history is asked for once");
+    let free: Vec<(String, bool)> = api_get(&g.base, &g.tok, "wallets/old/utxos").await.as_array().unwrap().iter()
+        .map(|u| (u["outpoint"].as_str().unwrap().to_string(), u["planned"].as_bool().unwrap())).collect();
+    assert_eq!(free, vec![(g.coins[0].clone(), false), (g.coins[1].clone(), false)],
+        "largest first: the two unspent coins can be planned again, the spent one is gone");
+}
+
+#[tokio::test]
+async fn a_reset_over_a_dead_group_send_gives_back_the_coins_nobody_spent() {
+    a_dead_group_send_gives_back_the_coins_nobody_spent("plan/reset").await;
+}
+
+#[tokio::test]
+async fn completing_over_a_dead_group_send_gives_back_the_coins_nobody_spent() {
+    a_dead_group_send_gives_back_the_coins_nobody_spent("plan/complete").await;
+}
+
+/// A crash at each stage: while building, between the send and its record, and between the
+/// confirmation and the removal of its coins. Each time the vault is opened again by a new
+/// server; the send goes on, is sent once, and all three coins leave the list.
+#[tokio::test]
+async fn a_send_with_three_coins_resumes_after_a_crash_at_any_stage_and_is_sent_once() {
+    let mut g = group_send(GroupSource::SingleSig).await;
+    async fn restart(g: &mut GroupSend) {
+        let (base, tok, state) = serve_vault(g.dir.path(), &g.electrum_url).await;
+        (g.base, g.tok, g.state) = (base, tok, state);
+    }
+    // While building.
+    g.state.store_guard().unwrap().conn().execute("UPDATE planned_txs SET state = 'building'", []).unwrap();
+    { let s = g.state.store_guard().unwrap(); server_engine(&s).recover_stuck_building().unwrap(); }
+    restart(&mut g).await;
+    assert_eq!(g.state_of(), "queued");
+    let (st, v) = g.post(&format!("txs/{}/build", g.id), serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    g.unsigned = v["psbt"].as_str().unwrap().to_string();
+
+    // Between the send and its record: signed, leased, and the network has it.
+    let txid = g.sent(GroupSource::SingleSig).await;
+    {
+        let s = g.state.store_guard().unwrap();
+        s.conn().execute("UPDATE planned_txs SET state = 'signed'", []).unwrap();
+        let e = server_engine(&s);
+        let ident = e.tx_identity(g.id).unwrap();
+        assert!(e.acquire_broadcast_lease(g.id, &ident, &s.vault_uuid().unwrap(), &txid).unwrap());
+        s.conn().execute("UPDATE broadcast_leases SET created_at = strftime('%s','now') - 700", []).unwrap();
+    }
+    restart(&mut g).await;
+    g.tick().await;
+    assert_eq!(tx_row(&g.state, g.id), ("broadcasting".into(), Some(txid.clone()), 0), "recorded from the network");
+
+    // Between the confirmation and the removal of its coins: two of the three rows are back.
+    let rows: Vec<(String, i64)> = coin_rows(&g.state);
+    assert_eq!(rows.len(), 3);
+    g.chain.lock().unwrap().mine(Some(&txid));
+    let saved: Vec<(String, i64, String, String, i64)> = {
+        let s = g.state.store_guard().unwrap();
+        let mut stmt = s.conn().prepare("SELECT outpoint, wallet_id, address, script_type, amount_sats FROM utxos").unwrap();
+        let v = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(|r| r.unwrap()).collect();
+        v
+    };
+    g.tick().await;
+    assert_eq!(g.state_of(), "confirmed");
+    {
+        let s = g.state.store_guard().unwrap();
+        for (o, w, a, t, v) in &saved[1..] {
+            s.conn().execute("INSERT INTO utxos (outpoint, wallet_id, address, script_type, amount_sats, confirmations, spent_in_plan)
+                              VALUES (?1, ?2, ?3, ?4, ?5, 5, 1)", rusqlite::params![o, w, a, t, v]).unwrap();
+        }
+        s.conn().execute("UPDATE plans SET status = 'approved', verification = NULL, verified_at = NULL", []).unwrap();
+    }
+    restart(&mut g).await;
+    g.tick().await;
+    assert_eq!(g.coins_listed(), Vec::<String>::new(), "the rest of its coins left the list");
+    assert_eq!(g.proof().await["status"], "verified");
+    assert_eq!(g.chain.lock().unwrap().sent, vec![txid], "never sent twice");
+}
+
+// ---------- key-exposure 09: what a finished plan moved off visible keys ----------
+
+/// How the move of [`finished_move`] differs from a plain one.
+#[derive(Clone, Copy, PartialEq)]
+enum Finish {
+    Verified,
+    ToTaproot,
+    /// The plan is one an older version made: no send says what it held.
+    NoRecord,
+    /// The other key-visible coin is planned too, and its send fails: archived as partial.
+    OneSendFailed,
+}
+
+struct FinishedMove {
+    dir: tempfile::TempDir,
+    electrum_url: String,
+    /// The plan's completion record, as the page reads it.
+    record: serde_json::Value,
+    /// The coins that stayed in the old wallet, by what was done with them.
+    dust: String,
+    unconfirmed: String,
+    other: String,
+    late: String,
+}
+
+/// A real scan, plan, signing and completion. Addresses 0 and 2 were spent from before. The
+/// plan moves 500 000 sats from address 0 (Key visible) and 300 000 from address 1 (Key
+/// hidden). In the old wallet stay: 300 sats on address 0, too small for its fee; 60 000 on
+/// address 1, unconfirmed when the plan was made; 200 000 on address 2 and 250 000 on address
+/// 3 (Key hidden), not selected; and 40 000 that reach address 0 after the plan was made.
+async fn finished_move(finish: Finish) -> FinishedMove {
+    let chain = shared(FakeChain::new());
+    let electrum_url = format!("tcp://127.0.0.1:{}", spawn_fake_chain(chain.clone()));
+    let (base, tok, state, dir) = start_with_electrum(&electrum_url).await;
+    let (seed, tpub) = ([0x61; 32], live_sign::account_tpub([0x61; 32]));
+    assert_eq!(import(&base, &tok, "old", serde_json::json!({"xpub": tpub, "script_type": "wpkh"})).await.status(), 200);
+    let to = if finish == Finish::ToTaproot { "tr" } else { "wpkh" };
+    let new = import(&base, &tok, "new", serde_json::json!({"xpub": live_sign::account_tpub([0x62; 32]), "script_type": to})).await;
+    assert_eq!(new.status(), 200);
+    let at = wallet::derive_addresses(wallet::ScriptType::Wpkh, &tpub, Network::Regtest, &[0], 0, 4).unwrap();
+    let fund = |address: usize, sats: u64, tag: u8| {
+        let (txid, hex) = coinbase_to(&at[address], sats, tag);
+        let mut c = chain.lock().unwrap();
+        c.add_tx(&hex);
+        c.mine(Some(&txid));
+        format!("{txid}:0")
+    };
+    for (address, tag) in [(0, 71), (2, 72)] {
+        let (txid, hex) = spent_elsewhere(&fund(address, 160_000, tag));
+        let mut c = chain.lock().unwrap();
+        c.add_tx(&hex);
+        c.mine(Some(&txid));
+    }
+    let (visible, hidden) = (fund(0, 500_000, 73), fund(1, 300_000, 74));
+    let dust = fund(0, 300, 75);
+    let unconfirmed = {
+        // Someone's payment, not mined (a coinbase cannot be unconfirmed).
+        let (payer, payer_hex) = coinbase_to("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080", 61_000, 80);
+        let (txid, hex) = make_raw_tx(&[(&payer, 0)], &[(at[1].clone(), 60_000)]);
+        let mut c = chain.lock().unwrap();
+        c.add_tx(&payer_hex);
+        c.mine(Some(&payer));
+        c.add_tx(&hex);
+        format!("{txid}:0")
+    };
+    let (other, _unselected) = (fund(2, 200_000, 77), fund(3, 250_000, 78));
+    assert_eq!(api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await.0, 200);
+    let mut selected = vec![&visible, &hidden, &dust, &unconfirmed];
+    if finish == Finish::OneSendFailed {
+        selected.push(&other);
+    }
+    let (st, v) = api_post(&base, &tok, "plan/generate", serde_json::json!({"dial": 2, "selected_outpoints": selected})).await;
+    assert_eq!((st, v["tx_count"].as_u64()), (200, Some(selected.len() as u64 - 2)), "{v}");
+    let late = fund(0, 40_000, 79);
+
+    for id in plan_ids(&state) {
+        let coin = api_get(&base, &tok, "plan/detail").await["txs"].as_array().unwrap().iter()
+            .find(|t| t["id"] == id).unwrap()["inputs"][0]["outpoint"].as_str().unwrap().to_string();
+        if coin == other {
+            // By SQL: a send fails through the engine only after days of refused attempts.
+            state.store_guard().unwrap().conn().execute("UPDATE planned_txs SET state = 'failed' WHERE id = ?1", [id]).unwrap();
+            continue;
+        }
+        let (st, v) = api_post(&base, &tok, &format!("txs/{id}/build"), serde_json::json!({})).await;
+        assert_eq!(st, 200, "{v}");
+        let signed = live_sign::sign(v["psbt"].as_str().unwrap(), seed);
+        let (st, v) = api_post(&base, &tok, &format!("txs/{id}/submit-signed"), serde_json::json!({"psbt": signed})).await;
+        assert_eq!((st, v["state"].as_str()), (200, Some("signed")), "{v}");
+        started_and_due(&state, Some(id));
+        if finish == Finish::NoRecord {
+            forget_key_exposure(&state);
+        }
+        let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+        assert_eq!((st, v["broadcasted"].as_array().unwrap().len()), (200, 1), "{v}");
+        chain.lock().unwrap().mine(v["broadcasted"][0].as_str());
+        assert_eq!(api_post(&base, &tok, "engine/tick", serde_json::json!({})).await.0, 200);
+    }
+    if finish == Finish::OneSendFailed {
+        let (st, v) = api_post(&base, &tok, "plan/complete", serde_json::json!({})).await;
+        assert_eq!(st, 200, "{v}");
+    }
+    let plan = api_get(&base, &tok, "setup/status").await["plan"].clone();
+    assert_eq!(plan["status"], "completed", "{plan}");
+    let left: Vec<String> = coin_rows(&state).into_iter().map(|(o, _)| o).collect();
+    assert!(!left.contains(&visible) && !left.contains(&hidden), "the moved coins' rows are gone: {left:?}");
+    state.lock();
+    FinishedMove { dir, electrum_url, record: plan["verification"].clone(), dust, unconfirmed, other, late }
+}
+
+/// Stories 41 and 43: what left visible keys, and every key-visible coin still there with why.
+/// Address 1's key is visible too by now: the plan spent from it.
+#[tokio::test]
+async fn a_finished_plan_says_what_moved_off_visible_keys_and_which_coins_remain() {
+    let m = finished_move(Finish::Verified).await;
+    assert_eq!(m.record["status"], "verified", "{}", m.record);
+    let want = serde_json::json!({
+        "moved_sats": 500_000,
+        "destination_taproot": false,
+        "remaining": [
+            {"outpoint": m.other, "amount_sats": 200_000, "reason": "not_in_plan"},
+            {"outpoint": m.unconfirmed, "amount_sats": 60_000, "reason": "unconfirmed"},
+            {"outpoint": m.late, "amount_sats": 40_000, "reason": "not_in_plan"},
+            {"outpoint": m.dust, "amount_sats": 300, "reason": "uneconomical"},
+        ],
+    });
+    assert_eq!(m.record["key_visible"], want);
+    let (base, tok, _state) = serve_vault(m.dir.path(), &m.electrum_url).await;
+    assert_eq!(api_get(&base, &tok, "setup/status").await["plan"]["verification"]["key_visible"], want, "after a restart");
+}
+
+#[tokio::test]
+async fn a_finished_plan_to_taproot_says_so() {
+    let m = finished_move(Finish::ToTaproot).await;
+    assert_eq!((&m.record["key_visible"]["destination_taproot"], &m.record["key_visible"]["moved_sats"]),
+        (&serde_json::json!(true), &serde_json::json!(500_000)), "{}", m.record);
+}
+
+#[tokio::test]
+async fn a_finished_plan_from_before_the_record_claims_nothing_about_visible_keys() {
+    let m = finished_move(Finish::NoRecord).await;
+    assert_eq!(m.record["status"], "verified", "{}", m.record);
+    assert!(m.record["key_visible"].is_null(), "{}", m.record);
+}
+
+#[tokio::test]
+async fn a_plan_archived_as_partial_counts_only_the_sends_that_confirmed() {
+    let m = finished_move(Finish::OneSendFailed).await;
+    assert_eq!(m.record["status"], "archived", "{}", m.record);
+    assert_eq!(m.record["key_visible"]["moved_sats"], 500_000, "{}", m.record);
+    assert_eq!(m.record["key_visible"]["remaining"][0], serde_json::json!({"outpoint": m.other, "amount_sats": 200_000, "reason": "not_sent"}), "{}", m.record);
 }
 
 // ---------- D122: background sending — Lock locks the screen while a plan sends ----------
@@ -10008,8 +12761,8 @@ async fn pause_and_close_from_the_list_and_the_refusals_while_sending() {
     assert!(vdir.join("busy.db").exists());
 
     // Pause and close: no password; the key leaves memory.
-    let (st, v) = api_post(&base, &tok, "vault/pause-close", serde_json::json!({})).await;
-    assert_eq!(st, 200, "{v}");
+    let (st, v) = api_post(&base, &tok, "vault/pause-close", serde_json::json!({"name": "busy"})).await;
+    assert_eq!((st, v["name"].as_str()), (200, Some("busy")), "{v}");
     assert!(!state.is_unlocked() && !state.is_screen_locked());
     assert_eq!(api_get(&base, &tok, "vault/status").await["migration"], "nothing");
     // It opens paused (the flag is in the vault, N4); resuming is the user's, with the password.
@@ -10020,6 +12773,33 @@ async fn pause_and_close_from_the_list_and_the_refusals_while_sending() {
     let why: String = s.conn().query_row(
         "SELECT detail FROM events WHERE kind='vault.locked' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
     assert!(why.contains("paused and closed from the vault list"), "{why}");
+}
+
+/// Code review 2, finding 6: Pause and close is pressed on a row of the vault list, and the
+/// list can be older than the server (another tab closed the vault it shows as sending, and
+/// a different vault went to the background since). The request names the row's vault, and
+/// the server pauses and closes only that one: for another name, or none, it refuses in
+/// plain words and the vault that is sending goes on sending.
+#[tokio::test]
+async fn pause_and_close_acts_only_on_the_vault_the_request_names() {
+    let (base, tok, state, vdir, _dir) = sending_vault_rig("busy").await;
+    assert_eq!(api_post(&base, &tok, "vault/lock", serde_json::json!({})).await.1["screen_locked"], true);
+    let still_sending = || state.is_unlocked() && state.is_screen_locked() && !state.is_paused();
+
+    let (st, v) = api_post(&base, &tok, "vault/pause-close", serde_json::json!({"name": "other"})).await;
+    assert_eq!((st, v["error"].as_str()), (409, Some(
+        "nothing was paused or closed: \"other\" is not the vault that is sending in the background. Look at the vault list again.")), "{v}");
+    assert!(still_sending(), "the vault that is sending was not touched");
+    let (st, v) = api_post(&base, &tok, "vault/pause-close", serde_json::json!({})).await;
+    assert_eq!((st, v["error"].as_str()), (400, Some(
+        "nothing was paused or closed: the request does not name the vault to pause and close.")), "{v}");
+    assert!(still_sending(), "nor by a request that names none");
+    assert_eq!(events_of(&state, "engine.paused"), 0);
+
+    let (st, v) = api_post(&base, &tok, "vault/pause-close", serde_json::json!({"name": "busy"})).await;
+    assert_eq!((st, v["closed"].as_bool(), v["paused"].as_bool(), v["name"].as_str()), (200, Some(true), Some(true), Some("busy")), "{v}");
+    assert!(!state.is_unlocked() && !state.is_screen_locked());
+    assert_eq!(events_in_file(&vdir.join("busy.db"), "engine.paused"), 1);
 }
 
 // ---------- D123: the plan keeps sending after a restart ----------
@@ -10037,7 +12817,7 @@ async fn restart_over(vdir: &std::path::Path, keep: bool) -> (String, String, Ar
     state.set_scheduler_interval(std::time::Duration::from_secs(60));
     state.set_keep_sending_after_restart(keep);
     server::resume_after_restart(&state).await;
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -10089,7 +12869,7 @@ async fn a_sending_vault_opens_by_itself_after_a_restart_screen_locked() {
     assert!(store::resume_key_path(&db).exists(), "still sending: the key stays");
 
     assert_eq!(api_post(&base, &tok, "vault/lock", serde_json::json!({})).await.1["screen_locked"], true);
-    assert_eq!(api_post(&base, &tok, "vault/pause-close", serde_json::json!({})).await.0, 200);
+    assert_eq!(api_post(&base, &tok, "vault/pause-close", serde_json::json!({"name": "auto"})).await.0, 200);
     assert!(!store::resume_key_path(&db).exists(), "pause and close takes the key with it");
     assert_eq!(events_in_file(&db, "vault.resume_key_removed"), 1);
     let (_, _, state) = restart_over(&vdir, true).await;
@@ -10130,7 +12910,8 @@ async fn the_saved_key_follows_the_plan() {
 
 /// D123: everything that goes wrong at boot fails closed — the vault stays closed and the
 /// Migration check says it needs you. A damaged or wrong key is left for the password open
-/// to replace; a server that does not keep sending after restarts opens nothing; two saved
+/// to replace; a server that does not keep sending after restarts opens nothing and removes
+/// the key (D186: turned off, no key waits on the disk for the next open); two saved
 /// keys open nothing; a restored backup without the key opens nothing.
 #[tokio::test]
 async fn a_restart_that_cannot_resume_fails_closed() {
@@ -10140,10 +12921,11 @@ async fn a_restart_that_cannot_resume_fails_closed() {
     assert_eq!(api_post(&base, &tok, "vault/lock", serde_json::json!({})).await.1["screen_locked"], true);
     let good = store::read_resume_key(&db).unwrap().unwrap();
 
-    // Not keeping sending after restarts: the key is ignored.
+    // Not keeping sending after restarts: nothing opens, and the key is gone from the disk.
     let (base, tok, st) = restart_over(&vdir, false).await;
     assert!(!st.is_unlocked());
     assert_eq!(api_get(&base, &tok, "vault/status").await["migration"], "nothing");
+    assert!(!store::resume_key_path(&db).exists(), "turned off, no key stays on the disk");
 
     // A damaged key, then a wrong one: closed, "needs you", the file left in place.
     for bad in [None, Some([9u8; 32])] {
@@ -10186,8 +12968,9 @@ async fn a_restart_that_cannot_resume_fails_closed() {
 
 /// D136: a crash between writing a saved key and renaming it into place leaves it under its
 /// temporary name. Every boot wipes those beside every vault, whether that vault resumes or
-/// not (and whether this server keeps sending after restarts or not); the finished key is
-/// untouched, so the sending vault still resumes.
+/// not (and whether this server keeps sending after restarts or not). The finished key is
+/// untouched on a server that keeps sending, so the sending vault still resumes; any other
+/// server removes it beside every vault (D186).
 #[tokio::test]
 async fn every_boot_wipes_a_leftover_temporary_key() {
     let (base, tok, state, vdir, _dir) = sending_vault_rig("tmpkey").await;
@@ -10205,14 +12988,17 @@ async fn every_boot_wipes_a_leftover_temporary_key() {
         std::fs::write(tmp(p), format!("SMRESUME1\n{}\n", "ab".repeat(32))).unwrap();
     };
 
-    for keep in [false, true] {
+    for keep in [true, false] {
         plant();
+        if !keep {
+            store::write_resume_key(&idle, &[7u8; 32]).unwrap();
+        }
         let (_, _, st) = restart_over(&vdir, keep).await;
         assert_eq!(st.is_screen_locked(), keep, "keep={keep}: resumes only when keeping on");
         for p in [&db, &idle] {
             assert!(std::fs::symlink_metadata(tmp(p)).is_err(), "keep={keep}: {} wiped", tmp(p).display());
         }
-        assert!(store::resume_key_path(&db).exists(), "keep={keep}: the finished key stays");
+        assert_eq!(store::resume_key_path(&db).exists(), keep, "keep={keep}: the finished key stays only when keeping on");
         assert!(!store::resume_key_path(&idle).exists(), "keep={keep}: the idle vault has none");
     }
 }
@@ -10468,7 +13254,7 @@ async fn chain_detect_requires_auth_and_unlocked_vault_ignores_public_hints_and_
             ..Default::default()
         },
     ));
-    let app = server::build_router(state);
+    let app = common::router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -10608,6 +13394,201 @@ async fn on_startos_detect_and_status_say_so_and_detect_tries_startos_services_o
     assert_eq!(api_get(&base, &tok, "settings/explorer").await, serde_json::json!({ "explorer_base": null }));
 }
 
+/// The page says how to get a new link when its own no longer works, so it has to know where
+/// longship runs without a token: `/health` says so. The page holds the command the start log names.
+#[tokio::test]
+async fn without_a_token_the_page_learns_it_is_the_docker_version_and_holds_its_link_command() {
+    let (base, _tok, state, _dir) = start_offline().await;
+    let get = |path: &str| client().get(format!("{base}{path}")).send();
+    let health: serde_json::Value = get("/health").await.unwrap().json().await.unwrap();
+    assert_eq!(health["docker"], false);
+    state.set_docker(true);
+    let health: serde_json::Value = get("/health").await.unwrap().json().await.unwrap();
+    assert_eq!(health["docker"], true);
+    let page = get("/").await.unwrap().text().await.unwrap();
+    assert!(page.contains("docker compose exec longship longship link"));
+    assert!(page.contains(r#"docker compose run --rm --no-deps -v "./BACKUP.zip:/backup.zip:ro" longship restore /backup.zip"#));
+    assert!(!page.contains("{{"), "a sentence of the server was not written in");
+}
+
+/// What a new vault says about backups: the two files by hand only where a user can reach them,
+/// which a Docker volume does not allow.
+#[tokio::test]
+async fn a_new_vault_names_the_backup_a_user_can_make_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok = AppState::fresh_token();
+    let state = Arc::new(AppState::locked(Network::Signet, tok.clone(), server::ChainSettings::default(), dir.path().join("vaults")));
+    let app = common::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    for (name, docker, by_hand) in [("one", false, true), ("two", true, false)] {
+        state.set_docker(docker);
+        let (code, v) = api_post(&base, &tok, "vault/create", serde_json::json!({"name": name, "password": "correct horse battery staple fjord 9!"})).await;
+        assert_eq!(code, 200, "{v}");
+        let note = v["backup_note"].as_str().unwrap();
+        assert!(note.starts_with("Download backup saves it as one encrypted file"), "{note}");
+        assert_eq!(note.contains(".db.salt"), by_hand, "{note}");
+        assert_eq!(api_post(&base, &tok, "vault/lock", serde_json::json!({})).await.0, 200);
+    }
+}
+
+/// `--docker`: chain status says the app runs as the Docker version; the page never guesses.
+#[tokio::test]
+async fn chain_status_says_when_it_is_the_docker_version() {
+    let (base, tok, state, _dir) = start_offline().await;
+    assert_eq!(api_get(&base, &tok, "chain/status?probe=false").await["docker"], false);
+    state.set_docker(true);
+    let status = api_get(&base, &tok, "chain/status?probe=false").await;
+    assert_eq!(status["docker"], true);
+    assert_eq!(status["startos"], false);
+}
+
+/// A Signet vault whose Tor proxy only counts who connects and hangs up, so every dial of a
+/// server is seen, whatever its address. `electrum` is what `--electrum` was given.
+async fn start_behind_counting_tor(electrum: Option<&str>) -> (String, String, Arc<AppState>, Arc<std::sync::atomic::AtomicUsize>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let tok = AppState::fresh_token();
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let boot = server::ChainSettings {
+        electrum_url: electrum.map(str::to_string),
+        tor_enabled: Some(true),
+        tor_socks5: Some(proxy.local_addr().unwrap().to_string()),
+        ..Default::default()
+    };
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = dials.clone();
+    std::thread::spawn(move || for _hung_up in proxy.incoming() {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let state = Arc::new(AppState::new(Store::open(&dir.path().join("t.db"), "pw").unwrap(), Network::Signet, tok.clone(), boot));
+    let app = common::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    (base, tok, state, dials, dir)
+}
+
+const NO_SERVER: &str = "No server chosen yet. Choose the server to read from under Connection, then try again.";
+
+/// Ticket 15 of the Docker version: a new vault there has no read server until one is saved or
+/// `--electrum` names one. The page's connection test then contacts nothing and says so.
+#[tokio::test]
+async fn in_the_docker_version_a_vault_without_a_server_says_so_and_dials_nothing() {
+    let (base, tok, state, dials, _dir) = start_behind_counting_tor(None).await;
+    let dialled = || dials.swap(0, std::sync::atomic::Ordering::SeqCst);
+    state.set_docker(true);
+
+    let status = api_get(&base, &tok, "chain/status?pool=true&test=abc").await;
+    assert_eq!((dialled(), &status["server_chosen"], &status["electrum_url"], &status["electrum"]),
+        (0, &serde_json::json!(false), &serde_json::Value::Null, &serde_json::Value::Null), "{status}");
+    assert_eq!((status["transport"].as_str(), status["broadcast"]["transport"].as_str()), (Some("tor"), Some("tor")), "{status}");
+    assert_eq!(events_of(&state, "chain.probe"), 0, "no test ran, so the log holds no result");
+
+    // Asked for without the page's test id, the Tor proof still runs: Tor needs no server.
+    let status = api_get(&base, &tok, "chain/status?send_probe=false").await;
+    assert_eq!((dialled(), status["proof"]["state"].as_str(), &status["electrum"]), (1, Some("red"), &serde_json::Value::Null), "{status}");
+
+    // A saved server ends the state, and is tested as in every other version.
+    let (code, v) = api_post(&base, &tok, "chain/node", serde_json::json!({"electrum_url": "tcp://node.example.org:50001"})).await;
+    assert_eq!(code, 200, "{v}");
+    let status = api_get(&base, &tok, "chain/status?tor_proof=false&test=abc").await;
+    assert_eq!((&status["server_chosen"], &status["electrum"]["ok"]), (&serde_json::json!(true), &serde_json::json!(false)), "{status}");
+    assert!(dialled() > 0, "the saved server is asked");
+}
+
+/// Reading fees, scanning, planning and the beat refuse in one sentence and contact nothing; a
+/// signed send that is due stays signed, whether it would go through a pool or the read server.
+#[tokio::test]
+async fn in_the_docker_version_nothing_reads_or_sends_before_a_server_is_chosen() {
+    for pool in [&[][..], &["tcp://electrum.example.org:50001"][..]] {
+        let (base, tok, state, dials, _dir) = start_behind_counting_tor(None).await;
+        import_both_wallets(&base, &tok).await;
+        seed_utxo(&state, "aa:0", 500_000);
+        assert_eq!(generate(&base, &tok).await.status(), 200, "off the Docker version a test network plans without an answer");
+        let id = plan_ids(&state)[0];
+        seed_signed_with_real_tx(&state, id, &"ab".repeat(32));
+        let mut settings = state.chain_settings();
+        settings.broadcast_pool = pool.iter().map(|s| s.to_string()).collect();
+        state.set_chain_settings(settings);
+        state.set_docker(true);
+        dials.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(api_get(&base, &tok, "chain/fee").await["error"], NO_SERVER);
+        for (path, body) in [
+            ("wallets/old/sync", serde_json::json!({})),
+            ("tools/xpub-scan", serde_json::json!({"xpub": TPUB_OLD, "script_type": "wpkh"})),
+            ("wallets/old/discover", serde_json::json!({"fingerprint": "d34db33f", "accounts": [{"script_type": "wpkh", "xpub": TPUB_OLD}]})),
+        ] {
+            let (code, v) = api_post(&base, &tok, path, body).await;
+            assert_eq!((code, v["error"].as_str()), (409, Some(NO_SERVER)), "{path}: {v}");
+        }
+        let (code, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["broadcasted"], serde_json::json!([]), "{v}");
+        assert!(v["warnings"].to_string().contains("No server chosen yet"), "{v}");
+        let (tx_state, _, leases) = tx_row(&state, id);
+        assert_eq!((tx_state.as_str(), leases), ("signed", 0), "the send waits, and costs no strike");
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 0, "pool {pool:?}");
+    }
+}
+
+/// A given `--electrum` is a chosen server, also when it is the developer default's address. The
+/// plain build and StartOS keep that default.
+#[tokio::test]
+async fn a_given_server_and_every_other_version_are_as_before() {
+    let default = "tcp://127.0.0.1:60401";
+    for (given, docker, startos) in [(Some(default), true, false), (None, false, false), (None, false, true)] {
+        let (base, tok, state, dials, _dir) = start_behind_counting_tor(given).await;
+        state.set_docker(docker);
+        state.set_startos(startos.then(server::StartosBoot::default));
+        let status = api_get(&base, &tok, "chain/status?tor_proof=false&test=abc").await;
+        assert_eq!((&status["server_chosen"], status["electrum_url"].as_str(), &status["electrum"]["ok"]),
+            (&serde_json::json!(true), Some(default), &serde_json::json!(false)), "{status}");
+        assert!(dials.load(std::sync::atomic::Ordering::SeqCst) > 0, "{given:?} docker={docker} startos={startos}");
+    }
+}
+
+/// The own node in the Docker version: the user's computer by its Docker name, in that exact
+/// spelling. A loopback address would be the container's own, so it is refused for every kind
+/// of read server, with the name to use. Off the Docker version both are as before.
+#[tokio::test]
+async fn the_docker_version_takes_this_computer_by_name_and_refuses_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok = AppState::fresh_token();
+    let state = Arc::new(AppState::new(
+        Store::open(&dir.path().join("t.db"), "pw").unwrap(), Network::Bitcoin, tok.clone(), server::ChainSettings::default(),
+    ));
+    let app = common::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let save = |url: &str, local: bool| api_post(&base, &tok, "chain/node", serde_json::json!({ "electrum_url": url, "local": local }));
+    let name = "tcp://host.docker.internal:50001";
+
+    // Not the Docker version: loopback is this computer, and the name is any other name.
+    let (code, v) = save(name, true).await;
+    assert_eq!(code, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("'host.docker.internal' is a hostname"), "{v}");
+    let (code, v) = save("tcp://127.0.0.1:50001", true).await;
+    assert_eq!(code, 200, "{v}");
+
+    // A vault that saved it there and is opened here: nothing is dialled, the connection test
+    // says why, and the page still gets its status.
+    state.set_docker(true);
+    let status = api_get(&base, &tok, "chain/status?tor_proof=false").await;
+    let detail = status["electrum"]["detail"].as_str().unwrap_or_else(|| panic!("{status}"));
+    assert!(detail.contains("127.0.0.1 is not this computer") && detail.contains("tcp://host.docker.internal:50001"), "{detail}");
+
+    let (code, v) = save(name, true).await;
+    assert_eq!((code, v["electrum_url"].as_str(), v["transport"].as_str()), (200, Some(name), Some("local node")), "{v}");
+    for (url, local) in [("tcp://127.0.0.1:50001", true), ("tcp://127.0.0.1:50001", false)] {
+        let (code, v) = save(url, local).await;
+        assert_eq!((code, v["error"].as_str()), (400, Some("In the Docker version, 127.0.0.1 is not this computer. For a node on this computer, choose Own node and type tcp://host.docker.internal:50001")), "{url} {local}");
+    }
+    assert_eq!(api_get(&base, &tok, "chain/status?probe=false").await["electrum_url"], name, "a refused save changes nothing");
+}
+
 /// The app as a StartOS service with a signet vault open and nothing saved in it; `boot_url` is
 /// the box's own node.
 async fn start_on_startos(boot_url: &str) -> (String, String, tempfile::TempDir) {
@@ -10621,7 +13602,7 @@ async fn start_on_startos(boot_url: &str) -> (String, String, tempfile::TempDir)
     };
     let state = Arc::new(AppState::new(Store::open(&dir.path().join("t.db"), "pw").unwrap(), Network::Signet, tok.clone(), boot));
     state.set_startos(Some(server::StartosBoot::default()));
-    let app = server::build_router(state);
+    let app = common::router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -10684,7 +13665,7 @@ async fn chain_status_says_whether_the_vault_has_a_saved_send_route() {
         ..Default::default()
     };
     let state = Arc::new(AppState::locked(Network::Signet, tok.clone(), boot, dir.path().into()));
-    let app = server::build_router(state);
+    let app = common::router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -10899,4 +13880,359 @@ async fn connection_test_progress_is_for_the_pages_own_test_in_an_open_vault() {
     assert_eq!(st, 200, "{v}");
     assert_eq!(api_get(&base, &tok, "chain/status/progress?test=d").await, empty);
     assert_eq!(api_get(&base, &tok, "chain/status/progress?test=before").await, empty, "the lock cleared it");
+}
+
+// ---------- Key exposure (key-exposure 02): Key visible, Key hidden, Not known ----------
+
+/// Put `hex` on the fake chain in a block of its own; its txid.
+fn put_mined(chain: &SharedChain, hex: &str) -> String {
+    let mut c = chain.lock().unwrap();
+    let txid = c.add_tx(hex);
+    c.mine(Some(&txid));
+    txid
+}
+
+/// Pay `sats` to `addr` in a block; the txid.
+fn pay(chain: &SharedChain, addr: &str, sats: u64, tag: u8) -> String {
+    put_mined(chain, &coinbase_to(addr, sats, tag).1)
+}
+
+/// An address that is not the source's.
+fn foreign_address() -> String {
+    wallet::derive_addresses(wallet::ScriptType::Wpkh, TPUB_NEW, Network::Regtest, &[0], 0, 1).unwrap()[0].clone()
+}
+
+/// How many times each method was asked for, by name.
+fn requests_by_method(chain: &SharedChain) -> std::collections::BTreeMap<String, usize> {
+    let mut by = std::collections::BTreeMap::new();
+    for m in &chain.lock().unwrap().requests {
+        *by.entry(m.clone()).or_insert(0) += 1;
+    }
+    by
+}
+
+/// Story 8: seeing exposure asks the read server for nothing beyond the normal scan. The
+/// numbers were taken from the scan as it was BEFORE exposure existed (this test passed
+/// unchanged then): one wpkh wallet with coins on three addresses, one of them spent from.
+#[tokio::test]
+async fn a_scan_asks_the_read_server_for_what_it_asked_before_exposure_existed() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, _state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    import_old(&base, &tok).await;
+    pay(&chain, &old_address(0), 100_000, 1);
+    pay(&chain, &old_address(1), 200_000, 2);
+    let spent = pay(&chain, &old_address(2), 300_000, 3);
+    pay(&chain, &old_address(2), 400_000, 4);
+    put_mined(&chain, &make_raw_tx(&[(&spent, 0)], &[(foreign_address(), 299_000)]).1);
+    chain.lock().unwrap().requests.clear();
+
+    let (st, v) = api_post(&base, &tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!((st, v["utxos"].as_u64()), (200, Some(3)), "{v}");
+    let asked: Vec<(String, usize)> = requests_by_method(&chain).into_iter().collect();
+    assert_eq!(asked, [
+        ("blockchain.block.header", 5),
+        ("blockchain.block.headers", 1),
+        ("blockchain.headers.subscribe", 1),
+        // 60 receive and 50 change addresses, then the 3 addresses holding coins once more
+        // for their usage counts.
+        ("blockchain.scripthash.get_history", 113),
+        ("blockchain.transaction.get", 5),
+        ("blockchain.transaction.get_merkle", 5),
+        ("server.ping", 2),
+        ("server.version", 2),
+    ].map(|(m, n)| (m.to_string(), n)));
+}
+
+/// `GET wallets/old/utxos`, one line per coin: its address, its sats, and its key exposure
+/// (`Some(true)` Key visible, `Some(false)` Key hidden, `None` Not known). By sats.
+async fn exposures(base: &str, tok: &str) -> Vec<(String, u64, Option<bool>)> {
+    let coins = api_get(base, tok, "wallets/old/utxos").await;
+    let mut out: Vec<_> = coins.as_array().unwrap().iter().map(|c| {
+        assert!(c.get("key_visible").is_some(), "every coin answers its exposure: {c}");
+        (c["address"].as_str().unwrap().to_string(), c["amount_sats"].as_u64().unwrap(), c["key_visible"].as_bool())
+    }).collect();
+    out.sort_by_key(|(_, sats, _)| *sats);
+    out
+}
+
+async fn scan_source(base: &str, tok: &str) -> serde_json::Value {
+    let (st, v) = api_post(base, tok, "wallets/old/sync", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    v
+}
+
+/// Stories 1, 4, 6 and decision 1: what each kind of history makes of a coin.
+#[tokio::test]
+async fn a_scan_says_of_each_coin_whether_its_key_is_visible() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, _state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    assert_eq!(import(&base, &tok, "old", serde_json::json!({"xpub": TPUB_OLD, "script_type": "all"})).await.status(), 200);
+    let taproot = wallet::derive_addresses(wallet::ScriptType::Tr, TPUB_OLD, Network::Regtest, &[0], 0, 1).unwrap()[0].clone();
+    // Address 0: received once. Address 1: received twice. Neither was spent from.
+    pay(&chain, &old_address(0), 10_000, 1);
+    pay(&chain, &old_address(1), 20_000, 2);
+    pay(&chain, &old_address(1), 21_000, 3);
+    // Address 2: one of its two coins was spent in a block. Address 3: in the mempool only.
+    let spent = pay(&chain, &old_address(2), 90_000, 4);
+    pay(&chain, &old_address(2), 30_000, 5);
+    put_mined(&chain, &make_raw_tx(&[(&spent, 0)], &[(foreign_address(), 89_000)]).1);
+    let spent = pay(&chain, &old_address(3), 91_000, 6);
+    pay(&chain, &old_address(3), 40_000, 7);
+    chain.lock().unwrap().add_tx(&make_raw_tx(&[(&spent, 0)], &[(foreign_address(), 90_000)]).1);
+    // Address 4: its coin was spent together with one of address 5 by a transaction that was
+    // then replaced by one spending only address 5's. The coin is unspent, its key was shown.
+    let kept = pay(&chain, &old_address(4), 50_000, 8);
+    let gone = pay(&chain, &old_address(5), 92_000, 9);
+    chain.lock().unwrap().add_tx(&make_raw_tx(&[(&kept, 0), (&gone, 0)], &[(foreign_address(), 141_000)]).1);
+    put_mined(&chain, &make_raw_tx(&[(&gone, 0)], &[(foreign_address(), 80_000)]).1);
+    // Taproot: received once, never spent from.
+    pay(&chain, &taproot, 60_000, 10);
+
+    scan_source(&base, &tok).await;
+    assert_eq!(exposures(&base, &tok).await, vec![
+        (old_address(0), 10_000, Some(false)),
+        (old_address(1), 20_000, Some(false)),
+        (old_address(1), 21_000, Some(false)),
+        (old_address(2), 30_000, Some(true)),
+        (old_address(3), 40_000, Some(true)),
+        (old_address(4), 50_000, Some(true)),
+        (taproot, 60_000, Some(true)),
+    ]);
+    // What the "Reused address" flag reads is as before: two coins, two transactions.
+    let coins = api_get(&base, &tok, "wallets/old/utxos").await;
+    let twice = coins.as_array().unwrap().iter().find(|c| c["amount_sats"] == 20_000).unwrap();
+    assert_eq!((twice["coins_on_address"].as_u64(), twice["address_history_count"].as_u64()), (Some(2), Some(2)), "{twice}");
+}
+
+/// Story 5: a multisig address that was spent from has shown its script.
+#[tokio::test]
+async fn a_multisig_coin_on_an_address_spent_from_reads_key_visible() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, _state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    let (st, v) = api_post(&base, &tok, "wallets/old/import-multisig",
+        serde_json::json!({"descriptor": ms_source_text(&[0, 7, 42], 0, "/<0;1>/*")})).await;
+    assert_eq!(st, 200, "{v}");
+    let address = |i: usize| v["first_receive"][i].as_str().unwrap().to_string();
+    pay(&chain, &address(0), 10_000, 1);
+    let spent = pay(&chain, &address(1), 90_000, 2);
+    pay(&chain, &address(1), 20_000, 3);
+    put_mined(&chain, &make_raw_tx(&[(&spent, 0)], &[(foreign_address(), 89_000)]).1);
+
+    scan_source(&base, &tok).await;
+    assert_eq!(exposures(&base, &tok).await, vec![(address(0), 10_000, Some(false)), (address(1), 20_000, Some(true))]);
+}
+
+/// Stories 9 and 10: a coin whose exposure was never checked reads Not known, a scan fills
+/// it in, an address spent from later changes at the next scan, and a key once seen stays
+/// visible when the read server no longer shows the spend (a replaced transaction is
+/// forgotten; a lagging server hides one).
+#[tokio::test]
+async fn exposure_is_filled_in_by_a_scan_and_follows_a_later_spend() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    import_old(&base, &tok).await;
+    let first = pay(&chain, &old_address(0), 90_000, 1);
+    pay(&chain, &old_address(0), 10_000, 2);
+    pay(&chain, &old_address(1), 20_000, 3);
+    scan_source(&base, &tok).await;
+    forget_exposure(&state);
+    assert_eq!(exposures(&base, &tok).await, vec![
+        (old_address(0), 10_000, None), (old_address(1), 20_000, None), (old_address(0), 90_000, None)]);
+
+    scan_source(&base, &tok).await;
+    assert_eq!(exposures(&base, &tok).await, vec![
+        (old_address(0), 10_000, Some(false)), (old_address(1), 20_000, Some(false)), (old_address(0), 90_000, Some(false))]);
+
+    let spend = chain.lock().unwrap().add_tx(&make_raw_tx(&[(&first, 0)], &[(foreign_address(), 89_000)]).1);
+    scan_source(&base, &tok).await;
+    assert_eq!(exposures(&base, &tok).await, vec![(old_address(0), 10_000, Some(true)), (old_address(1), 20_000, Some(false))]);
+
+    // The spend is replaced and forgotten: both coins of address 0 are unspent again, and
+    // its key has been seen all the same.
+    { let mut c = chain.lock().unwrap(); c.txs.remove(&spend); c.mempool.remove(&spend); }
+    scan_source(&base, &tok).await;
+    assert_eq!(exposures(&base, &tok).await, vec![
+        (old_address(0), 10_000, Some(true)), (old_address(1), 20_000, Some(false)), (old_address(0), 90_000, Some(true))]);
+}
+
+/// The scheduler's own scan records exposure too, for coins it knows and for new ones; and
+/// the plan's coin whose spend it has seen in the mempool reads Key visible.
+#[tokio::test]
+async fn the_beats_own_scan_records_exposure() {
+    let chain = shared(FakeChain::new());
+    let port = spawn_fake_chain(chain.clone());
+    let (base, tok, state, _dir) = start_with_electrum(&format!("tcp://127.0.0.1:{port}")).await;
+    let (_x, id, txid) = one_coin_plan_signed(&chain, &base, &tok, &state, 81).await;
+    let spent = pay(&chain, &old_address(1), 90_000, 1);
+    pay(&chain, &old_address(1), 10_000, 2);
+    scan_source(&base, &tok).await;
+    assert_eq!(exposures(&base, &tok).await, vec![
+        (old_address(1), 10_000, Some(false)), (old_address(1), 90_000, Some(false)), (old_address(0), 500_000, Some(false))]);
+
+    let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+    assert_eq!((st, &v["broadcasted"]), (200, &serde_json::json!([txid])), "{v}");
+    put_mined(&chain, &make_raw_tx(&[(&spent, 0)], &[(foreign_address(), 89_000)]).1);
+    pay(&chain, &old_address(2), 30_000, 3);
+    let (st, v) = api_post(&base, &tok, "engine/tick", serde_json::json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(tx_watch(&state, id).0, "broadcasting", "sent, in no block yet: {v}");
+    assert_eq!(exposures(&base, &tok).await, vec![
+        (old_address(1), 10_000, Some(true)), (old_address(2), 30_000, Some(false)), (old_address(0), 500_000, Some(true))]);
+}
+
+/// Coins as a vault from before exposure was recorded holds them. No interface writes such
+/// a row any more; that the upgrade leaves them so is the store's test.
+fn forget_exposure(state: &Arc<AppState>) {
+    state.store_guard().unwrap().conn().execute("UPDATE utxos SET key_visible = NULL", []).unwrap();
+}
+
+// ---------- D181: Download backup ----------
+
+/// `GET /api/vault/backup`: the status, the headers and the body as they came.
+async fn get_backup(base: &str, tok: &str) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
+    let r = client().get(format!("{base}/api/vault/backup")).header("x-longship-token", tok).send().await.unwrap();
+    (r.status().as_u16(), r.headers().clone(), r.bytes().await.unwrap().to_vec())
+}
+
+/// The files in a backup, by name, in the order the zip lists them.
+fn unzip(bytes: Vec<u8>) -> Vec<(String, Vec<u8>)> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    (0..zip.len()).map(|i| {
+        let mut f = zip.by_index(i).unwrap();
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut body).unwrap();
+        (f.name().to_string(), body)
+    }).collect()
+}
+
+/// Put a backup's files in a folder of their own and open the vault with its password, after
+/// the database's own two checks: SQLCipher's over every encrypted page, SQLite's over the rest.
+fn open_backup(bytes: Vec<u8>, password: &str) -> (Store, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let files = unzip(bytes);
+    for (name, body) in &files { std::fs::write(dir.path().join(name), body).unwrap(); }
+    let store = Store::open_existing(&dir.path().join(&files[0].0), password).unwrap();
+    let bad_pages: Vec<String> = store.conn().prepare("PRAGMA cipher_integrity_check").unwrap()
+        .query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    assert!(bad_pages.is_empty(), "{bad_pages:?}");
+    let check: String = store.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(check, "ok");
+    (store, dir)
+}
+
+/// One zip with the vault's two files under their own names, and nothing else: not the saved
+/// key, not its half-written form, not the list label, although all three lie beside them.
+#[tokio::test]
+async fn a_backup_is_the_vaults_two_files_and_nothing_else() {
+    let (base, tok, state, vdir, _dir) = sending_vault_rig("my vault").await;
+    // Lock saves the key while the plan sends; opening the vault again leaves it there.
+    state.set_keep_sending_after_restart(true);
+    assert_eq!(api_post(&base, &tok, "vault/lock", serde_json::json!({})).await.1["screen_locked"], true);
+    assert_eq!(api_post(&base, &tok, "vault/open", serde_json::json!({"name": "my vault", "password": BG_PW})).await.0, 200);
+    std::fs::write(vdir.join("my vault.db.resume.tmp"), b"half a key").unwrap();
+    for beside in ["my vault.db.resume", "my vault.db.resume.tmp", "my vault.db.meta"] {
+        assert!(vdir.join(beside).exists(), "{beside} lies beside the vault");
+    }
+
+    let (st, headers, body) = get_backup(&base, &tok).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(headers["content-type"], "application/zip");
+    assert_eq!(headers["cache-control"], "no-store");
+    let name = headers["content-disposition"].to_str().unwrap();
+    assert!(name.starts_with("attachment; filename=\"longship-backup-my_vault-regtest-") && name.ends_with(".zip\""), "{name}");
+    let names: Vec<String> = unzip(body.clone()).into_iter().map(|f| f.0).collect();
+    assert_eq!(names, ["my vault.db", "my vault.db.salt"]);
+    let (copy, _copy_dir) = open_backup(body, BG_PW);
+    let sends: i64 = copy.conn().query_row("SELECT count(*) FROM planned_txs WHERE state='signed'", [], |r| r.get(0)).unwrap();
+    assert_eq!(sends, 1, "the signed send is in the backup");
+}
+
+/// The log says that a backup was downloaded, with no file name and no path, and so does the
+/// diagnostic log. A refused request leaves no such line.
+#[tokio::test]
+async fn a_downloaded_backup_is_in_the_event_log_without_a_name() {
+    let (base, tok, state, _vdir, _dir) = start_vault_rig("secretname").await;
+    assert_eq!(client().get(format!("{base}/api/vault/backup")).send().await.unwrap().status(), 401, "no token");
+    assert_eq!(events_of(&state, "vault.backup_downloaded"), 0);
+    assert_eq!(get_backup(&base, &tok).await.0, 200);
+    let detail: String = state.store_guard().unwrap().conn()
+        .query_row("SELECT detail FROM events WHERE kind='vault.backup_downloaded'", [], |r| r.get(0)).unwrap();
+    assert_eq!(detail, "a backup of this vault was downloaded: still encrypted, it opens with the vault's password");
+    let diagnostic = api_get(&base, &tok, "events/export/diagnostic").await;
+    assert!(diagnostic["events"].as_array().unwrap().iter().any(|e| e["kind"] == "vault.backup_downloaded"), "{diagnostic}");
+}
+
+/// The page of a vault that is no longer open gets no backup of the one that is, and with no
+/// vault open there is nothing to download.
+#[tokio::test]
+async fn a_backup_needs_the_open_vault_and_its_session() {
+    let (base, tok, state, a, b, _dir) = start_two_vaults().await;
+    let rows = event_rows(&state);
+    let (s, v) = send_as("GET", &base, &tok, "vault/backup", Some(&a), None).await;
+    assert_eq!((s, v["error"].as_str()), (412, Some(REFUSED_OTHER_VAULT)));
+    let (s, v) = send_as("GET", &base, &tok, "vault/backup", None, None).await;
+    assert_eq!((s, v["error"].as_str()), (412, Some(REFUSED_NO_VAULT_NAMED)));
+    assert_eq!(event_rows(&state), rows);
+    assert_eq!(send_as("GET", &base, &tok, "vault/backup", Some(&b), None).await.0, 200);
+    assert_eq!(send_as("POST", &base, &tok, "vault/lock", Some(&b), Some(serde_json::json!({}))).await.0, 200);
+    let now = state.generation().to_string();
+    let (s, v) = send_as("GET", &base, &tok, "vault/backup", Some(&now), None).await;
+    assert_eq!((s, v["error"].as_str()), (409, Some("no vault open — open or create a vault first")));
+}
+
+/// Behind the locked screen, with the plan still sending, a backup waits for the password.
+#[tokio::test]
+async fn a_backup_is_refused_behind_the_locked_screen() {
+    let (base, tok, state, _vdir, _dir) = sending_vault_rig("bg").await;
+    assert_eq!(get_backup(&base, &tok).await.0, 200, "while the plan sends");
+    assert_eq!(api_post(&base, &tok, "vault/lock", serde_json::json!({})).await.1["screen_locked"], true);
+    assert_eq!(get_backup(&base, &tok).await.0, 423);
+    assert_eq!(events_of(&state, "vault.backup_downloaded"), 1);
+}
+
+/// A backup taken while the vault is being written is one moment of it. The scheduler beats
+/// (its own writes) and a second writer commits two rows at a time in transactions of many
+/// pages; every backup opens, passes the database's checks and holds both rows or neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_taken_while_the_scheduler_writes_is_whole() {
+    let (base, tok, state, _vdir, _dir) = sending_vault_rig("busy").await;
+    server::scheduler::spawn(state.clone(), std::time::Duration::from_millis(20));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let (state, stop) = (state.clone(), stop.clone());
+        move || {
+            let mut n = 0;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                {
+                    let s = state.store_guard().unwrap();
+                    let tx = s.conn().unchecked_transaction().unwrap();
+                    for half in ["test.half_a", "test.half_b"] {
+                        tx.execute("INSERT INTO events (kind, detail) VALUES (?1, hex(randomblob(20000)))", [half]).unwrap();
+                    }
+                    tx.commit().unwrap();
+                }
+                n += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            n
+        }
+    });
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let (st, _, body) = get_backup(&base, &tok).await;
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+        let (copy, _copy_dir) = open_backup(body, BG_PW);
+        let count = |kind: &str| -> i64 {
+            copy.conn().query_row("SELECT count(*) FROM events WHERE kind=?1", [kind], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(count("test.half_a"), count("test.half_b"));
+        seen.push(count("test.half_a"));
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(writer.join().unwrap() > 5);
+    assert!(seen.first() < seen.last(), "the vault was written between the backups: {seen:?}");
 }

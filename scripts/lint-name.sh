@@ -25,9 +25,10 @@ list_files | perl -0 -ne '
   chomp;
   my $f = $_;
   $f =~ s{^\./}{};
-  # History-only path allowlist:
+  # History and status path allowlist:
   next if $f eq "implementation-notes.md"
        || $f eq "progress.md"
+       || $f eq "docs/NOW.md"
        || $f =~ m{^(?:docs/planning|docs/audits|docs/design|\.scratch)/};
   next if !-f $f || -B $f;
 

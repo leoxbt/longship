@@ -7,11 +7,13 @@
 //! The privacy invariants it enforces are documented in `docs/design/privacy-model.md` and
 //! spec §4.1. Honest limit: this is timing/amount jitter, not CoinJoin/CoinSwap.
 
+mod address_group;
 pub mod draw;
 mod error;
 mod plan;
 mod types;
 
+pub use address_group::sends_an_address_apart;
 pub use error::{Error, Result};
 pub use plan::{
     estimate_output_vbytes, expected_gap_secs, output_count_range, output_count_range_min,
@@ -19,6 +21,6 @@ pub use plan::{
     VecAddressSource,
 };
 pub use types::{
-    Dial, FeeContext, InputUtxo, MigrationPlan, OutputShape, PlanOutcome, PlannedOutput,
-    PlannedTx, ScheduleSpread, ScriptType, SendSpread, SkipReason, SkippedCoin, SkippedCoins,
+    Dial, FeeContext, InputUtxo, KeyExposure, MigrationPlan, OutputShape, PlanOutcome, PlannedOutput,
+    PlannedTx, ScheduleSpread, ScriptType, SendOrder, SendSpread, SkipReason, SkippedCoin, SkippedCoins,
 };

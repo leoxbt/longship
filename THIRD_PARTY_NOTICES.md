@@ -10,7 +10,7 @@ Files:
 - `crates/server/assets/hw/bhwi_wasm_bg.wasm`
 - `crates/server/assets/hw/BUILD.txt`
 
-These files are compiled from the `bhwi-wasm` crate of **wizardsardine/bhwi** with three local patches applied, and checked in so ordinary builds do not require a `wasm32` toolchain.
+These files are compiled from the `bhwi-wasm` crate of **wizardsardine/bhwi** with four local patches applied, and checked in so ordinary builds do not require a `wasm32` toolchain.
 
 - **Upstream project:** https://github.com/wizardsardine/bhwi
 - **Pinned upstream commit:** `197ec97807b6cbc68504297eafc17eba0a2d46cf`
@@ -19,6 +19,7 @@ These files are compiled from the `bhwi-wasm` crate of **wizardsardine/bhwi** wi
   - `scripts/bhwi/0001-bhwi-wasm-trezor-over-webusb.patch` — adds Trezor (codec v1) over WebUSB, host passphrase support, passphrase toggle, richer `get_info`, and stale-report resync.
   - `scripts/bhwi/0002-bhwi-trezor-host-protocol-safe-7.patch` — adds Trezor Host Protocol (THP) support for Trezor Safe 7, using `trezor-thp` (`=0.1.1`, `MIT OR Apache-2.0`) and `trezor-noise-rust-crypto` (`=0.6.2`, `Unlicense`).
   - `scripts/bhwi/0003-bhwi-wasm-ledger-any-product-name.patch` — lets a Ledger connect whatever its WebHID product name; the picker's vendor id filter is unchanged.
+  - `scripts/bhwi/0004-bhwi-trezor-fingerprint-from-an-account-key.patch` — a Trezor's master fingerprint is read from a request for an account key (`m/84'/coin'/0'`), not for the root key, which Trezor firmware 2.13.1 and later warns about.
 - **Rebuilding and verification:** `scripts/build-bhwi-wasm.sh` checks out the pinned commit, applies the patches in order, builds the WebAssembly bundle with remapped paths, and writes the toolchain version and SHA-256 checksums to `crates/server/assets/hw/BUILD.txt`.
 
 ### `wizardsardine/bhwi` licence text (BSD-3-Clause)

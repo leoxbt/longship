@@ -655,7 +655,7 @@ fn create_private_db_file(path: &Path) -> Result<()> {
 }
 
 /// Path of the salt sidecar for a given DB path: `<db>.salt`.
-fn salt_path(db_path: &Path) -> std::path::PathBuf {
+pub(crate) fn salt_path(db_path: &Path) -> std::path::PathBuf {
     let mut p = db_path.as_os_str().to_owned();
     p.push(".salt");
     p.into()
@@ -668,7 +668,7 @@ fn salt_path(db_path: &Path) -> std::path::PathBuf {
 ///   per-vault Argon2 params so future cost bumps don't break existing vaults.
 /// - **Legacy** (exactly 16 raw bytes): pre-versioning vaults — opened with the original
 ///   params (see `LEGACY_KDF`).
-fn read_sidecar(db_path: &Path) -> Result<(Vec<u8>, KdfParams)> {
+pub(crate) fn read_sidecar(db_path: &Path) -> Result<(Vec<u8>, KdfParams)> {
     let sp = salt_path(db_path);
     // A missing sidecar gets a dedicated error: the bare ENOENT named no file, and the
     // usual cause (a backup that copied only the .db) has a specific fix to point at.
@@ -679,10 +679,15 @@ fn read_sidecar(db_path: &Path) -> Result<(Vec<u8>, KdfParams)> {
             Error::Io(e)
         }
     })?;
+    parse_sidecar(&bytes)
+}
+
+/// The salt and params in a sidecar file's bytes, in either format of [`read_sidecar`].
+pub(crate) fn parse_sidecar(bytes: &[u8]) -> Result<(Vec<u8>, KdfParams)> {
     if bytes.len() == SALT_LEN {
-        return Ok((bytes, LEGACY_KDF));
+        return Ok((bytes.to_vec(), LEGACY_KDF));
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(bytes);
     let mut lines = text.split('\n');
     if lines.next() != Some(SIDECAR_MAGIC) {
         return Err(Error::Open(format!(
@@ -1723,6 +1728,46 @@ mod tests {
         let row: (String, String) = s.conn()
             .query_row("SELECT notes, status FROM plans WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(row, ("One source coin per transaction.".into(), "approved".into()));
+    }
+
+    /// The v18 migration path an EXISTING vault takes on open (key-exposure 02): its coins
+    /// are kept and their key exposure is not known, neither visible nor hidden.
+    #[test]
+    fn v18_the_coins_of_an_existing_vault_have_no_known_exposure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v17.db");
+        {
+            let s = vault_at_version(&db, 17);
+            s.conn.execute("INSERT INTO wallets (role, descriptor, script_type, source) VALUES ('old','tr(a/<0;1>/*)','tr','xpub')", []).unwrap();
+            s.conn.execute(
+                "INSERT INTO utxos (outpoint, wallet_id, address, script_type, amount_sats, confirmations)
+                 VALUES ('aa:0', 1, 'bcrt1pcoin', 'tr', 70000, 3)", [],
+            ).unwrap();
+        }
+        let s = Store::open(&db, "pw").unwrap();
+        assert_eq!(s.schema_version().unwrap(), LATEST_VERSION, "old vault migrates on open");
+        let row: (i64, Option<bool>) = s.conn()
+            .query_row("SELECT amount_sats, key_visible FROM utxos WHERE outpoint = 'aa:0'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(row, (70000, None));
+    }
+
+    /// The v19 migration path an EXISTING vault takes on open (key-exposure 07): its plan is
+    /// switched off and its sends have no record of what they held.
+    #[test]
+    fn v19_a_plan_of_an_existing_vault_is_switched_off_and_its_sends_have_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v18.db");
+        {
+            let s = vault_at_version(&db, 18);
+            s.conn.execute("INSERT INTO plans (dial, status) VALUES (5, 'approved')", []).unwrap();
+            s.conn.execute("INSERT INTO planned_txs (plan_id, seq, spec, not_before) VALUES (1, 0, '{}', 77)", []).unwrap();
+        }
+        let s = Store::open(&db, "pw").unwrap();
+        assert_eq!(s.schema_version().unwrap(), 19, "old vault migrates on open");
+        let row: (bool, i64, Option<String>) = s.conn().query_row(
+            "SELECT p.key_visible_first, t.not_before, t.key_exposure FROM plans p JOIN planned_txs t ON t.plan_id = p.id",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(row, (false, 77, None));
     }
 
     /// The v14 migration path an EXISTING vault takes on open (decision #14 / D74): every

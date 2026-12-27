@@ -8,10 +8,11 @@
 //       UI_STATES_NOW=1800000000     fix the fixtures' clock (reproducible screenshots)
 //       UI_STATES_WORKERS=4          parallel pages (default 4)
 //       UI_STATES_NO_SHOTS=1         skip screenshots
-//       UI_STATES_NO_RETRY=1         no second run: a job's fixture remembers its first run's
-//                                    requests, so the second run can fail earlier and hide the first
+//       UI_STATES_NO_RETRY=1         no second run
+//       UI_STATES_DEBUG=1            the closed-vault jobs print every line that differs, not the first few
 // A job that fails beside the others is run once more alone; a pass there counts as ok and
 // the table says so (the timing checks read the wall clock, which a busy machine stretches).
+// The second run has a fixture of its own; when it fails too, the row names both failures.
 // Output: target/ui-states/<job>/<screen>-<width>.png, target/ui-states/report.json, and a
 // table on stdout (scenario × screen → ok / failed, with the first failure). Exit 1 on any.
 //
@@ -31,8 +32,7 @@ const { chromium } = require('playwright');
 const HW_STANDIN = require('./fixtures/hw-standin.cjs');
 const { scenario, respond, SCENARIOS, ROUTE_FAILURE_TARGETS } = require('./fixtures/migration.cjs');
 
-const source = fs.readFileSync(path.join(__dirname, '../crates/server/src/ui.rs'), 'utf8');
-const html = source.split('const SPA: &str = r##"')[1].split('"##;')[0];
+const { html } = require('./fixtures/page.cjs');
 const origin = 'http://longship.test', token = 'abcdef0123456789';
 const OUT = path.join(__dirname, '../target/ui-states');
 const WORKERS = +process.env.UI_STATES_WORKERS || 4;
@@ -40,6 +40,69 @@ const NOW = process.env.UI_STATES_NOW ? +process.env.UI_STATES_NOW : undefined;
 const SHOTS = !process.env.UI_STATES_NO_SHOTS;
 const ONLY = (process.env.UI_STATES_ONLY || '').split(',').map(s => s.trim()).filter(Boolean);
 const WIDTHS = [1440, 390];
+// signing-values-layout 01: what the device is handed in the `signing-values-*` jobs: one coin of
+// 165,940 sats to three Taproot outputs (62-character addresses), fee 103 sats.
+const SIGNING_VALUES = {
+  matches_plan: true, input_sats: 165940, output_sats: 165837, fee_sats: 103,
+  inputs: [{ outpoint: '948fa8de1f33f0601aecb1973e1c20bbdddb052a64c5d837964d95b969319874:1', amount_sats: 165940, address: 'bc1pwzcxrmnna80v548xnqfccdtsgf6fnpu4w96f8wctqdrlgjjuhlg80ves7c' }],
+  outputs: [{ to_address: 'bc1psavjuw2hum982py4683f9n5aa84r62fkrmtgn03awlzj59ncjpu0d6c9u2', amount_sats: 61204 }, { to_address: 'bc1pr8zccjqd6w989njf4rmrlygzkd4ppqr0pl2yx2wslkn9fec0zhhpr28g53', amount_sats: 58411 }, { to_address: 'bc1pm3msy5ssclnku2a0u7am3pkznp7qm6pwrsp2xdecat63syjsrgq92fslsj', amount_sats: 46222 }],
+};
+// The same transaction spending two coins (100,000 + 65,940 sats) in place of one.
+const SIGNING_TWO_INPUTS = { ...SIGNING_VALUES, inputs: [
+  { outpoint: '3b1e5c0a9d2f47e68a1c0b5d7f3e9a2c4d6b8e0f1a3c5e7092b4d6f8a0c2e4f6:0', amount_sats: 100000, address: 'bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297' },
+  { outpoint: 'e07a4c19b6d2385f0c7e1a94b3d5f6082a9c4e7b1d3f5a6c8e0b2d4f6a8c0e21:4', amount_sats: 65940, address: 'bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0' }] };
+// key-exposure 04 (ADR 0001): the same transaction spending three coins of ONE address.
+const SIGNING_THREE_COINS = { ...SIGNING_VALUES, inputs: [['3b1e5c0a9d2f47e68a1c0b5d7f3e9a2c4d6b8e0f1a3c5e7092b4d6f8a0c2e4f6:0', 100000], ['e07a4c19b6d2385f0c7e1a94b3d5f6082a9c4e7b1d3f5a6c8e0b2d4f6a8c0e21:4', 40000], ['5d9f2b7c4e1a8036d5b9f3c7e2a4860b1d7f5c3e9a2b4d6f80c1e3a5b7d9f102:1', 25940]]
+  .map(([outpoint, amount_sats]) => ({ outpoint, amount_sats, address: SIGNING_VALUES.inputs[0].address })) };
+// Transaction 2 of a scenario (1,020,000 sats, fee 202) as a send that holds three coins:
+// 600,000 + 300,000 + 120,000 sats, on one address; `mixed` puts the third on another one.
+const THREE_COINS = ['c1'.repeat(32) + ':0', 'c2'.repeat(32) + ':3', 'c3'.repeat(32) + ':12'];
+function holdsThreeCoins(fx, id = 2, mixed = false) {
+  const [a, b] = ['tb1qgroupaddress' + 's'.repeat(26), 'tb1qanotheraddress' + 's'.repeat(24)];
+  for (const route of ['/api/plan/detail', '/api/plan/journey']) {
+    const tx = fx.routes[route]?.txs?.find(t => t.id === id);
+    if (!tx) continue;
+    const rest = tx.input_sats - 900000;
+    tx.inputs = [[THREE_COINS[0], 600000, a], [THREE_COINS[1], 300000, a], [THREE_COINS[2], rest, mixed ? b : a]].map(([outpoint, amount_sats, address]) => ({ outpoint, amount_sats, address }));
+  }
+  if (fx.expect.review) fx.expect.review.coins = fx.expect.review.txs + 2; // one send holds three
+  return fx;
+}
+// A stand-in device that takes the transaction and never answers: the page stays on "confirm".
+const HW_NEVER_ANSWERS = HW_STANDIN.MODULE.replace('passphrase_protection:true', 'passphrase_protection:false').replace('free(){}', 'sign_psbt(){ return new Promise(() => {}); }\n    free(){}');
+// D172, the destination's address check: the addresses the mocked server derives, and a stand-in
+// device (Trezor, Ledger, Jade) that shows the address of its destination, or `window.__shows`.
+// `window.__held`, a promise, keeps its answer back.
+const FIRST_RECEIVE = 'tb1qfirstrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr';
+const MS_RECEIVE = ['tb1qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'tb1qbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'tb1qcccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'];
+const HW_VERIFIES = HW_STANDIN.MODULE.replace('if(keyReads++ === 0)', 'if(false)').replace('async display_address_by_path(){ return ', `async connect_ledger(){}
+    async connect_jade(){}
+    async register_wallet(){ return {status:'complete', hmac:'${'a'.repeat(64)}'}; }
+    async display_address_by_descriptor(_name, index){ await window.__held; return window.__shows ?? ${JSON.stringify(MS_RECEIVE)}[index]; }
+    async display_address_by_path(){ await window.__held; return window.__shows ?? `);
+// D173: a Ledger that signs, and lists in `window.__asked` everything it was asked.
+const HW_LEDGER_SIGNS = HW_STANDIN.MODULE.replace('free(){}', `async connect_ledger(){ window.__asked = ['connect']; }
+    async sign_psbt(...args){ window.__asked.push(args); return 'cHNidP8BAA-signed-on-the-ledger'; }
+    // D174: the app that is open, as [name, version]; null when the Ledger does not answer.
+    async get_info(){ if(!window.__app) throw new Error('Failed to get info'); return {firmware:window.__app[0], version:window.__app[1]}; }
+    free(){}`);
+// The source card beside it, as it was before D172.
+const SOURCE_CARD = `source|the wallet you are moving away from|5 coins · 0.01561725 BTC|0.01561725|BTC|5 coins, 1 unconfirmed · one address type at account 0, from the key|No visible keys found.|Address type|Native SegWit · BIP84 (wpkh)|Account|0 · path m/84'/1'/0'|Fingerprint|a1b2c3d4 · imported from a pasted key|Account key|${HW_STANDIN.PUB}|Copy key|▸|Full descriptor|+ Add multisig source|Replace source…`;
+const HW_VERIFIES_INIT = () => { for (const api of ['usb', 'hid', 'serial']) Object.defineProperty(navigator, api, { configurable: true, value: {} }); };
+// The mocked server's side of that check: `asks` lists each request for addresses, `hold` (a
+// promise) keeps the next answers back, `fails` refuses them.
+function addressServer(r, addresses) {
+  const server = { asks: [], hold: null, fails: false, addresses };
+  r['/api/wallets/new/addresses'] = url => {
+    if (url) server.asks.push(url.search);
+    return server.fails ? { status: 503, body: { error: 'the vault is busy' } } : { script_type: 'wpkh', start: 0, addresses: server.addresses };
+  };
+  r['/api/wallets/old/sync'] = { utxos: 1, total_sats: 100000, pruned: 0, suspicious: false, checked: 180 };
+  server.delays = url => (url.pathname === '/api/wallets/new/addresses' && server.hold ? server.hold : 0);
+  return server;
+}
+// The page's ink, its dimmer text colour and its "needs you" colour, as the browser gives them, per theme.
+const INKS = { dark: { ink: 'rgba(255, 255, 255, 0.92)', stone: 'rgba(255, 255, 255, 0.64)', needsYou: 'rgb(239, 195, 124)' }, light: { ink: 'rgb(14, 13, 12)', stone: 'rgba(14, 13, 12, 0.68)', needsYou: 'rgb(138, 90, 0)' } };
 const JOB_TIMEOUT_MS = 150000;
 
 // Scenarios that also run with markup and long hex in every free-text field.
@@ -61,6 +124,9 @@ const FAILURE_MARKS = {
   '/api/plan/preview': { plan: { pace: ['#dial-preview', /Estimate unavailable/] } },
   '/api/txs/awaiting': { sign: ['#batch-msg', /Could not refresh prepared transactions/] },
 };
+// The routes that belong to no open vault (the server's `belongs_to_no_vault`, written out
+// here on its own): the mocked server answers these whatever vault session a request names.
+const NO_VAULT_ROUTES = ['GET /api/vault/status', 'GET /api/vault/list', 'POST /api/vault/open', 'POST /api/vault/create', 'POST /api/vault/erase', 'POST /api/vault/pause-close', 'GET /api/chain/status'];
 const SCREEN_IDS = ['welcome', 'overview', 'timeline', 'activity', 'connection', 'tools', 'settings', 'help', 'wallets', 'plan', 'sign', 'start'];
 // Real bugs the matrix found that are not fixed yet (see CONTRIBUTING.md): a
 // failure that matches is reported as KNOWN and does not fail the run; once it stops
@@ -203,7 +269,152 @@ const count = (page, sel) => page.locator(sel).count();
 const visible = (page, sel) => page.locator(sel).first().isVisible();
 const plural = (n, one, many) => n === 1 ? one : many;
 
-async function layoutInvariants(page, where) {
+// vault-and-scan-follow-ups 01: what a page shows or holds of a vault outside the vault gate,
+// hidden parts included. Found by what it looks like, not by where the page puts it: an address,
+// a public key, a txid, an onion server, a key fingerprint, a dollar value, an amount, the vault's
+// name; an element marked as an amount, a copy button, a transaction or a coin; and (`controls`) a
+// form control that is not as the page was served. In text, in attribute values and in what a
+// control holds. Each line is "<nearest id>: <what> <the text>", with a count when there are more.
+async function vaultTraces(pg, { vaultName = null, controls = true } = {}) {
+  return pg.evaluate(({ vaultName, controls }) => {
+    const RULES = [
+      ['an address', /\b(?:bc1|tb1|bcrt1)[02-9ac-hj-np-z]{20,}/i],
+      ['a public key', /\b[xyztuvYZUV]pub[1-9A-HJ-NP-Za-km-z]{30,}/],
+      ['a txid or outpoint', /\b[0-9a-f]{64}\b/],
+      ['an onion server', /\b[a-z2-7]{56}\.onion\b/],
+      ['a key fingerprint', /\[[0-9a-f]{8}\//],
+      ['a dollar value', /\$\s?\d/],
+      ['an amount', /\b\d+\.\d{8}\b|\b\d[\d,]*\s?sats\b/],
+    ];
+    if (vaultName) RULES.push(['the vault name', { test: t => t.includes(vaultName) }]);
+    const MARKS = ['data-sats', 'data-usd', 'data-copy', 'data-tx', 'data-op'];
+    const gate = document.getElementById('welcome'), found = new Map();
+    const at = el => { for (let e = el; e && e !== document.body; e = e.parentElement) if (e.id) return '#' + e.id; return '<' + el.tagName.toLowerCase() + '>'; };
+    // The text found is quoted without what the clock moves ("28s ago" is "29s ago" a second later).
+    const add = (el, what, sample) => { const k = `${at(el)}: ${what}`; const of = found.get(k); if (of) of.n++; else found.set(k, { n: 1, sample: String(sample).replace(/\b\d+ ?(s|m|min|h|d) ago\b/g, 'a while ago').replace(/\s+/g, ' ').trim().slice(0, 60) }); };
+    const read = (el, t, how) => { for (const [what, rule] of RULES) if (rule.test(t)) add(el, what + how, t); };
+    const walk = el => {
+      if (el === gate || el.tagName === 'SCRIPT' || el.tagName === 'STYLE' || (el.classList && el.classList.contains('svg-defs'))) return;
+      for (const a of el.attributes) {
+        if (MARKS.includes(a.name)) add(el, 'an element marked ' + a.name, a.value);
+        read(el, a.value, ` in ${a.name}`);
+      }
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) {
+        const box = el.type === 'checkbox' || el.type === 'radio';
+        const now = box ? el.checked : el.value;
+        const served = box ? el.defaultChecked : el.tagName === 'SELECT' ? (([...el.options].find(o => o.defaultSelected) || el.options[0] || {}).value ?? '') : el.defaultValue;
+        if (!box) read(el, String(now), ' held by a control');
+        if (controls && now !== served) add(el, 'a control not as served', `${el.id || el.name || el.type}=${now}`);
+      }
+      for (const n of el.childNodes) {
+        if (n.nodeType === 3) read(el, n.nodeValue, '');
+        else if (n.nodeType === 1) walk(n);
+      }
+    };
+    walk(document.body);
+    return [...found].map(([k, v]) => `${k} "${v.sample}"${v.n > 1 ? ` (${v.n} times)` : ''}`).sort();
+  }, { vaultName, controls });
+}
+// The page outside the vault gate, as lines: every element's attributes, text and what its
+// controls hold. Two pages in the same state give the same lines. Toasts are left out (a line of
+// text that goes away), and so is what only the clock moves.
+async function pageOutsideGate(pg) {
+  return pg.evaluate(() => {
+    const gate = document.getElementById('welcome'), out = [];
+    // "8s ago" on one page is "7s ago" on the other, and "updated 2:47:00 PM" is "2:47:01 PM".
+    const clock = t => t.replace(/\b\d+ ?(s|m|min|h|d) ago\b/g, 'a while ago').replace(/\b\d{1,2}:\d{2}:\d{2}( ?[AP]M)?/g, 'a time');
+    const at = el => { const p = []; for (let e = el; e && e !== document.body; e = e.parentElement) { if (e.id) { p.unshift('#' + e.id); break; } p.unshift(e.tagName.toLowerCase()); } return p.join('>'); };
+    const walk = el => {
+      if (el === gate || el.id === 'toasts' || el.tagName === 'SCRIPT' || el.tagName === 'STYLE' || (el.classList && el.classList.contains('svg-defs'))) return;
+      const where = at(el);
+      if (el.hasAttribute('data-beat-age') || el.hasAttribute('data-countdown')) return; // a count the clock moves each second
+      // `ls-focus-in` is on an element for the 0.3 s its entrance plays, `ls-unlock-focus` on the ship mark while its unlock plays.
+      for (const a of el.attributes) out.push(`${where} ${a.name}="${clock((a.name === 'class' ? a.value.replace(/\bls-(focus-in|unlock-focus)\b/g, '') : a.value).replace(/\s+/g, ' ').trim()).slice(0, 80)}"`);
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) out.push(`${where} holds "${el.type === 'checkbox' || el.type === 'radio' ? el.checked : String(el.value).slice(0, 80)}"`);
+      for (const n of el.childNodes) {
+        if (n.nodeType === 3) { const t = clock(n.nodeValue.replace(/\s+/g, ' ').trim()); if (t) out.push(`${where} says "${t.slice(0, 80)}"`); }
+        else if (n.nodeType === 1) walk(n);
+      }
+    };
+    walk(document.body);
+    return out;
+  });
+}
+// The lines one page has and the other has not, each way, the first few.
+function linesApart(a, b, nameA, nameB) {
+  const left = (x, y) => { const have = new Map(); for (const l of y) have.set(l, (have.get(l) || 0) + 1); return x.filter(l => { const n = have.get(l) || 0; if (n) have.set(l, n - 1); return !n; }); };
+  const onlyA = left(a, b), onlyB = left(b, a);
+  if (process.env.UI_STATES_DEBUG) console.error(`--- only ${nameA}:\n` + onlyA.join('\n') + `\n--- only ${nameB}:\n` + onlyB.join('\n'));
+  const some = (ls, name) => (ls.length ? `${ls.length} only ${name}: ${ls.slice(0, 6).join(' | ')}${ls.length > 6 ? ' | …' : ''}` : '');
+  return [some(onlyA, nameA), some(onlyB, nameB)].filter(Boolean).join(' ;; ');
+}
+
+// hover-dollar-values 01: every amount on the screen is drawn as an amount. The amounts are found
+// by what the screen shows, not by how the page marks them: a number with eight decimals, or a
+// number followed by "BTC" or "sats", in the text in view (a number is one piece of text; its unit
+// may be the next piece). Each must sit in an element that carries
+// `data-sats`. Without a price no amount has a dollar hover text. With one (`priced`: the job's
+// vault is on mainnet with a price set) each amount has the hover text, or a dollar value printed
+// in its own cell, and never both. In SVG the hover text is a `<title>` child.
+// Not amounts drawn on a screen, so left out, each for its own reason:
+// (review 6: each is one text, not a kind of place, so an amount written by hand into another
+// help line, or into the selection line under another sentence, fails).
+const NOT_DRAWN_AMOUNTS = [
+  { in: '#toasts' },                                        // a toast is one line of text that goes away
+  { in: '#min-output-help' },                               // one fixed paragraph: "The default 0.0005 BTC moves coins under 0.001 BTC"
+  { in: '#utxo-sel-bar', starts: 'Selected by size, ' },    // "Selected by size, 0.001 to 0.57 BTC": the bounds the user typed, not an amount held
+];
+// Whether the page has a price now, as its own Settings line says it ("$80,000 per bitcoin · …"):
+// for a state reached after a job switched dollar values itself.
+const pricedNow = async page => /per bitcoin/.test(await page.locator('#price-status').textContent());
+async function amountsDrawn(page, where, priced) {
+  if (priced === undefined) priced = await pricedNow(page);
+  const r = await page.evaluate(({ skip }) => {
+    const inView = el => el.getClientRects().length > 0;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const nodes = []; let all = '';
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const el = n.parentElement;
+      if (!el || !inView(el) || el.closest('script,style,title,[inert],select,textarea')) continue;
+      nodes.push({ at: all.length, el }); all += n.nodeValue + '\u0001';
+    }
+    const elAt = i => { let k = 0; while (k + 1 < nodes.length && nodes[k + 1].at <= i) k++; return nodes[k].el; };
+    const path = el => { const id = el.closest('[id]'); return `${id ? '#' + id.id : ''} <${el.tagName.toLowerCase()}${el.className && el.className.baseVal === undefined ? '.' + String(el.className).trim().split(/\s+/).join('.') : ''}>`; };
+    const unmarked = [];
+    for (const m of all.matchAll(/\d[\d,]*\.\d{8}(?!\d)|\d[\d,]*(?:\.\d+)?\u0001?[ \u00a0]?\u0001?(?:BTC|sats)\b/g)) {
+      const el = elAt(m.index);
+      if (el.closest('[data-sats]') || skip.some(s => { const box = el.closest(s.in); return !!box && (!s.starts || box.textContent.trim().startsWith(s.starts)); })) continue;
+      unmarked.push(`"${m[0].replace(/\u0001/g, '')}" in ${path(el)}`);
+    }
+    const marked = [...document.querySelectorAll('[data-sats]')].filter(inView);
+    const hover = el => el instanceof SVGElement ? (el.querySelector(':scope > title')?.textContent || '') : (el.getAttribute('title') || '');
+    // The cell an amount sits in: up to two elements above it, and never past a table cell, a
+    // button, a paragraph (one line of text: the Timeline inspector's has the amount with its
+    // dollar value and the fee with hover text, and stands above a flow that prints both) or, in
+    // a chart, the group it is drawn in.
+    const cellOf = el => { let c = el; for (let i = 0; i < 2 && c.parentElement && c.parentElement !== document.body && !c.matches('td,th,g,button,p'); i++) c = c.parentElement; return c; };
+    const cellText = el => { const copy = cellOf(el).cloneNode(true); copy.querySelectorAll('title').forEach(t => t.remove()); return copy.textContent; };
+    const hasHover = el => /≈ \$/.test(hover(el));
+    const withHover = marked.filter(hasHover);
+    // Said twice: the cell of an amount with the hover text prints more dollar values than it has
+    // amounts without one (each of those has its own printed beside it; the same amount written
+    // in BTC and in sats counts once).
+    const saidTwice = el => { const c = cellOf(el);
+      return (cellText(el).match(/≈ \$/g) || []).length > new Set([...c.querySelectorAll('[data-sats]'), c].filter(x => x.matches('[data-sats]') && !hasHover(x)).map(x => x.getAttribute('data-sats'))).size; };
+    return {
+      unmarked: [...new Set(unmarked)], marked: marked.length, withHover: withHover.length,
+      neither: marked.filter(el => !hasHover(el) && !/≈ \$/.test(cellText(el))).map(el => `"${el.textContent.trim()}" in ${path(el)}`),
+      twice: withHover.filter(saidTwice).map(el => `"${el.textContent.trim()}" in ${path(el)}`),
+      badSats: marked.filter(el => !/^\d+$/.test(el.getAttribute('data-sats'))).length,
+    };
+  }, { skip: NOT_DRAWN_AMOUNTS });
+  check(r.unmarked.length === 0, `${where}: ${r.unmarked.length} amount(s) not drawn as an amount (no data-sats): ${r.unmarked.slice(0, 6).join('; ')}`);
+  eq(r.badSats, 0, `${where}: amounts whose data-sats is not a whole number`);
+  if (!priced) { eq(r.withHover, 0, `${where}: amounts with a dollar hover text, and no price is set`); return; }
+  check(r.neither.length === 0, `${where}: ${r.neither.length} amount(s) with neither a dollar hover text nor a dollar value beside: ${[...new Set(r.neither)].slice(0, 6).join('; ')}`);
+  check(r.twice.length === 0, `${where}: ${r.twice.length} amount(s) say the dollar value twice (hover text and beside): ${[...new Set(r.twice)].slice(0, 6).join('; ')}`);
+}
+async function layoutInvariants(page, where, priced) {
   const r = await page.evaluate(() => {
     const unnamed = [...document.querySelectorAll('input,select,textarea,button')]
       .filter(el => el.getClientRects().length && !el.closest('[inert]'))
@@ -219,6 +430,7 @@ async function layoutInvariants(page, where) {
   check(r.imgs === 0, `${where}: ${r.imgs} <img> element(s) in the DOM — a route value became markup`);
   check(r.xss === undefined, `${where}: injected script ran (window.__xss set)`);
   await buttonMargins(page, where);
+  await amountsDrawn(page, where, priced);
 }
 // first-box-run 15: a button in a row that centres its children sits on the row's centre line.
 // Every visible button whose parent is a flex row with `align-items:center`: its vertical
@@ -268,6 +480,7 @@ const PLAN_NOTES = (() => {
   const group = (sats, ...outpoints) => ({ count: outpoints.length, sats, outpoints });
   const left = (uneconomical, unconfirmed) => ({ skipped_coins: { count: uneconomical.count + unconfirmed.count, sats: uneconomical.sats + unconfirmed.sats, uneconomical, unconfirmed } });
   const coin = (c, n) => c.repeat(64) + ':' + n;
+  const staying = (g, ...on_planned_address) => ({ ...g, on_planned_address });
   const plain = { fee_source: 'live', fee_sat_per_vb: 2, address_freshness: 'checked', ...left(group(0), group(0)) };
   return {
     none: { fee_source: 'unknown', fee_sat_per_vb: 0, address_freshness: 'unknown' }, // made before the vault kept them
@@ -276,6 +489,11 @@ const PLAN_NOTES = (() => {
     fallback: { fee_source: 'fallback', fee_sat_per_vb: 5, fee_note: 'electrum fee estimate unavailable (connection refused)', address_freshness: 'unchecked',
       skipped_dust: [coin('b', 0), coin('c', 1)], ...left(group(2600, coin('b', 0), coin('c', 1)), group(300000, coin('d', 0))) },
     capped: { ...plain, fee_source: 'live-clamped', fee_sat_per_vb: 500 },
+    // key-exposure 05: coins left behind on addresses the plan spends from.
+    sharedAddress: (() => {
+      const p = { ...plain, ...left(staying(group(2600, coin('b', 0), coin('c', 1)), coin('b', 0)), staying(group(300000, coin('d', 0)), coin('d', 0))) };
+      return { ...p, skipped_coins: { ...p.skipped_coins, not_selected: group(410000, coin('e', 0), coin('f', 2)) } };
+    })(),
     manual: { ...plain, fee_source: 'override', fee_sat_per_vb: 235, skipped_dust: [coin('b', 0)], ...left(group(50000, coin('b', 0)), group(410000, coin('d', 0), coin('e', 0))),
       fee_warning: 'fees of 152000 sats are 14.5% of the 1050000 sats this plan moves — above the 10% guard (fee rate 235 sat/vB, source: override); planned anyway because the fee range was set by hand' },
   };
@@ -566,6 +784,43 @@ async function toStep(page, n) {
 // ---------------------------------------------------------------------------------------
 // The screens: how to drive each into its state, and what must hold there
 // ---------------------------------------------------------------------------------------
+// The Docker version, ticket 15: past setup, every screen says the same thing in place of a
+// failed connection, and its one action is Open Connection.
+const NO_SERVER_CHECKS = {
+  async overview(page) {
+    const row = page.locator('#dash-todo .ov-row', { hasText: 'No server chosen yet' });
+    eq((await row.locator('.what').textContent()).trim(), 'No server chosen yet. Nothing is read or sent until you choose one.', 'no server, overview: the row says so');
+    eq(await row.getByRole('button').allTextContents().then(a => a.join()), 'Open Connection →', 'no server, overview: one action');
+  },
+  async connection(page) {
+    eq(await page.getAttribute('#connect-apply', 'data-state'), 'none', 'no server, connection: its own state, not a failure');
+    eq(await text(page, '#connect-status-title'), 'No server chosen yet', 'no server, connection: title');
+    eq(await text(page, '#connect-status-detail'), "Press Detect my node, or type a server's address below. Longship contacts nothing until you do.", 'no server, connection: what to press');
+    eq(await visible(page, '#connect-retest'), false, 'no server, connection: nothing to test again');
+    eq(await visible(page, '#connection-diagnostics'), false, 'no server, connection: no diagnostics');
+    eq(await page.locator('#wz-node-url').inputValue(), '', 'no server, connection: the address is empty');
+  },
+  async wallets(page) {
+    eq(await text(page, '#wallets-conn-title'), 'No server chosen yet', 'no server, wallets: banner title');
+    eq(await text(page, '#wallets-conn-detail'), 'Choose where balances are read and how transactions are sent.', 'no server, wallets: banner detail');
+    eq(await visible(page, '#wallets-conn-retest'), false, 'no server, wallets: nothing to test again');
+    eq(await visible(page, '#wallets-conn-open'), true, 'no server, wallets: Open Connection');
+    eq(await page.locator('#wz-next').isDisabled(), true, 'no server, wallets: the next step is closed');
+  },
+  async start(page) {
+    await page.waitForFunction(() => document.getElementById('pf-route-tested').textContent === 'No server chosen yet.', null, { timeout: 5000 });
+    eq(await text(page, '#pf-route-st'), 'no server', 'no server, start: route status');
+    eq(await count(page, '#pf-route-dl .bad'), 0, 'no server, start: nothing red');
+    eq(await visible(page, '#pf-route-test'), false, 'no server, start: nothing to test again');
+    eq(await visible(page, '#pf-route-manage'), true, 'no server, start: the way to Connection');
+  },
+};
+async function checkNoServer(page, screen) {
+  await NO_SERVER_CHECKS[screen](page);
+  eq(await text(page, '#connection-name'), 'Not chosen yet', `no server, ${screen}: sidebar`);
+  eq(await count(page, '#sidebar-health .dot.bad, #phone-health-btn .dot.bad'), 0, `no server, ${screen}: no red dot`);
+  eq(await text(page, '#toasts'), '', `no server, ${screen}: no toast`);
+}
 const SCREENS = {
   async welcome(page, fx) {
     await page.goto(origin + '/#token=' + token);
@@ -592,6 +847,7 @@ const SCREENS = {
     eq(await count(page, '#dash-todo .c-st.awaiting_signature'), e.unsignedRow ? 1 : 0, 'overview: needs-signature row');
     eq(await count(page, '#dash-todo .c-st.node'), e.nodeRow ? 1 : 0, 'overview: node row');
     eq(await count(page, '#dash-todo .skeleton'), 0, 'overview: no skeletons left');
+    if (ctx.job.checkNoServer) return checkNoServer(page, 'overview');
     if (x.total && !x.history) {
       eq(await count(page, '#dash-pace svg rect.sq'), e.pace.rects, 'overview pace: one square per transaction');
       eq(await count(page, '#dash-pace svg rect.conf'), e.pace.conf, 'overview pace: confirmed squares');
@@ -707,6 +963,7 @@ const SCREENS = {
       check(await count(page, '#tx-flow-detail [data-copy]') >= 1, `timeline inspector ${id}: selected flow detail copyable`);
       if (rowData.txid) eq(await count(page, '#tx-inspector-meta [data-copy]'), 1, `timeline inspector ${id}: txid copyable`);
       await buttonMargins(page, `timeline inspector ${id}`);
+      await amountsDrawn(page, `timeline inspector ${id}`);
       if (rowData.address_used) {
         const metaTxt = await text(page, '#tx-inspector-meta');
         check(!/window open — sent at the next beat/i.test(metaTxt), `timeline inspector ${id}: D124 stopped never described as "window open — sent at the next beat"`);
@@ -796,13 +1053,15 @@ const SCREENS = {
     await firstTestDone();
     const sendRadio = name => page.getByRole('radio', { name, exact: true });
     const nextIs = label => page.waitForFunction(l => { const b = document.getElementById('ob-next-btn'); return b.textContent === l && !b.disabled; }, label, { timeout: 5000 });
+    eq(await page.locator('#s-onboarding').getByRole('button', { name: 'Download backup', exact: true }).isVisible(), true, 'onboarding: a new vault offers Download backup');
+    check((await text(page, '#s-onboarding')).includes('never run two copies of the same vault'), 'onboarding: the backup says never to run two copies');
     // first-box-run 08: step 1 has no fold, and no send route is chosen for the user.
     eq(await page.getByRole('button', { name: 'Edit connection' }).count(), 0, 'onboarding: step 1 has no Edit connection fold');
     eq(await visible(page, '#conn-editor'), true, 'onboarding: read and send choices are in view');
     eq(await page.locator('input[name="wz-send"]:checked').count(), 0, 'onboarding: no send route is selected on a new vault');
     eq(await text(page, '#ob-next-btn'), 'Save & test →', 'onboarding: the one button saves and tests');
     eq(await page.locator('#ob-next-btn').isDisabled(), true, 'onboarding: the button waits for a send route');
-    eq(await text(page, '#ob-step-1-hint'), 'Pick how to send first.', 'onboarding: the line under the panel says what is missing');
+    eq(await text(page, '#ob-step-1-hint'), cfg.mode === 'docker-no-server' ? 'Choose a server to read from first.' : 'Pick how to send first.', 'onboarding: the line under the panel says what is missing');
     eq(await visible(page, '#connect-save'), false, 'onboarding: no second Save & test inside the panel');
     // Left sidebar stays visible while move steps are gated.
     eq(await visible(page, '#nav'), true, 'onboarding: left sidebar stays visible');
@@ -917,6 +1176,94 @@ const SCREENS = {
         seq(fx.calls.explorerPosts, flow === 'skip' || !link ? [] : [{ explorer_base: link }], flow === 'skip' ? 'Skip does not save the explorer' : 'the explorer saved is the browser address');
         seq(fx.calls.pricePosts, flow === 'skip' ? [] : [{ mode: 'fetch', source: 'startos-mempool' }], flow === 'skip' ? 'Skip does not save dollar values' : 'dollar values are saved by the name startos-mempool');
         seq(fx.calls.onboardingPosts.length, 1, 'setup is finished');
+      }
+      checkAll(ctx, fails);
+      return;
+    }
+    if (cfg.mode === 'docker-no-server') {
+      // The Docker version, ticket 15: a new vault has no server, so the page says so in place of
+      // a failed test of an address nobody chose. The step opens once one is saved and tested.
+      const { detail, theme, asked } = cfg, where = `onboarding docker-no-server/${fx.network}`, fails = [];
+      const seq = (a, b, what) => { if (JSON.stringify(a) !== JSON.stringify(b)) fails.push(`${where}: ${what}: got ${JSON.stringify(a)}, expected ${JSON.stringify(b)}`); };
+      const closed = async () => [await page.locator('#ob-next-btn').isDisabled(), await page.locator('#ob-step-btn-2').isDisabled()];
+      seq([await text(page, '#connect-status-title'), await text(page, '#connect-status-detail')], ['No server chosen yet', detail], 'the strip says what is missing and what to press');
+      seq(await page.locator('#connect-status-title').evaluate(el => getComputedStyle(el).color), INKS[theme].ink, 'in the page\'s own ink, not red');
+      seq(await page.locator('#toasts .toast:not(:has-text("created — download a backup"))').count(), 0, 'no toast besides the one for the new vault');
+      seq([await text(page, '#connection-name'), await text(page, '#connection-health')], ['Not chosen yet', 'Not tested'], 'the sidebar says the same');
+      seq(await page.locator('#sidebar-health .dot.bad, #phone-health-btn .dot.bad').count(), 0, 'no red dot');
+      seq([await visible(page, '#connect-retest'), await visible(page, '#connection-diagnostics'), await visible(page, '#conn-checks')], [false, false, false], 'there is nothing to test again');
+      seq(await page.locator('#conn-panel').getByRole('button', { name: 'Detect my node', exact: true }).isVisible(), true, 'Detect my node is there');
+      seq(await page.locator('#conn-panel').getByRole('button', { name: 'Choose a Tor server', exact: true }).isVisible(), true, 'the server list is there');
+      seq([await page.locator('#wz-node-url').inputValue(), (await page.locator('body').textContent()).includes('127.0.0.1:60401')], ['', false], 'the developer address is nowhere');
+      seq(asked.filter(q => q !== '?probe=false'), [], 'no connection test was asked for');
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 1000 });
+        seq(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth) <= 1, true, `at ${width} px: nothing pushed sideways`);
+        if (SHOTS) { fs.mkdirSync(path.join(OUT, ctx.job.id), { recursive: true }); await page.screenshot({ path: path.join(OUT, ctx.job.id, `no-server-${width}.png`), fullPage: true, animations: 'disabled' }); }
+      }
+      await page.setViewportSize({ width: 1440, height: 1000 });
+      seq(await closed(), [true, true], 'the step after Connect is closed');
+      await sendRadio('Public Tor servers').check();
+      seq([await closed(), await text(page, '#ob-step-1-hint')], [[true, true], 'Choose a server to read from first.'], 'a send route alone does not open it');
+      await page.locator('#conn-detect-btn').click();
+      await page.getByRole('button', { name: 'Use for reads: This computer', exact: true }).click();
+      await sendRadio('My own node').check();
+      seq([await page.locator('#ob-next-btn').isDisabled(), await page.locator('#ob-step-btn-2').isDisabled(), fx.calls.nodePosts.length], [false, true, 0], 'a draft can be saved, and opens nothing yet');
+      await page.locator('#ob-next-btn').click();
+      await nextIs('Continue →');
+      seq([await text(page, '#connect-status-title'), await page.locator('#ob-step-btn-2').isDisabled(), fx.calls.nodePosts.map(p => p.electrum_url)], ['Connection works', false, ['tcp://host.docker.internal:50001']], 'saved and tested, the step opens');
+      seq(asked.some(q => q.includes('test=')), true, 'the saved server was tested');
+      checkAll(ctx, fails);
+      return;
+    }
+    if (cfg.mode === 'docker-mempool') {
+      // The Docker version: a Mempool on this computer has two addresses. Links get the one a
+      // browser opens, dollar values the one longship asks, and one press sets both.
+      const { flow } = cfg, where = `onboarding docker-mempool/${flow}`, fails = [];
+      const seq = (a, b, what) => { if (JSON.stringify(a) !== JSON.stringify(b)) fails.push(`${where}: ${what}: got ${JSON.stringify(a)}, expected ${JSON.stringify(b)}`); };
+      const fields = async () => [await page.locator('#ob-explorer-base').inputValue(), await page.locator('input[name="ob-price-mode"]:checked').inputValue(), await page.locator('#ob-price-custom').inputValue()];
+      const both = ['http://localhost:3006', 'mempool', 'http://host.docker.internal:3006'];
+      const toStep2 = async () => { await page.locator('#ob-next-btn').click(); await page.waitForSelector('#ob-step-2:not(.hidden)', { timeout: 5000 }); };
+      await sendRadio('My own node').check();
+      await page.locator('#ob-next-btn').click();
+      await nextIs('Continue →');
+      await toStep2();
+      seq([await page.getAttribute('#ob-explorer-base', 'placeholder'), await page.getAttribute('#ob-price-custom', 'placeholder')],
+        ['http://localhost:3006/ or https://192.168.1.10:4080/', 'http://host.docker.internal:3006/'], 'the examples can work here');
+      seq(await fields(), ['', 'off', ''], 'nothing is filled before a check');
+      if (flow === 'found' || flow === 'none') {
+        await page.getByRole('button', { name: 'Detect local mempool', exact: true }).click();
+        await page.waitForSelector('#ob-detect-mempool-status:not(.hidden)', { timeout: 5000 });
+        seq(await text(page, '#ob-detect-mempool-status'), flow === 'found' ? 'Found the Mempool on this computer.' : 'No Mempool answered on this computer, on port 3006 or 4080.', 'the line names what was checked');
+        seq(await fields(), flow === 'found' ? both : ['', 'off', ''], 'the press fills both, or nothing');
+      } else if (flow === 'row') {
+        // Pressed in step 1, after step 2 was seen: saved at once, and step 2 shows it.
+        await page.getByRole('button', { name: /Back/ }).click();
+        await page.locator('#conn-detect-btn').click();
+        await page.getByRole('button', { name: 'Use for links and dollar values: Mempool on this computer', exact: true }).click();
+        await page.waitForSelector('#conn-detect .nd-row[data-detect-kind="explorer"] .nd-tag', { timeout: 5000 });
+        await toStep2();
+        seq(await fields(), ['http://localhost:3006/', 'mempool', 'http://host.docker.internal:3006'], 'step 2 shows what the press saved');
+      } else {
+        // Typed for links, then dollar values from the same Mempool: this computer has another name there.
+        await page.locator('#ob-explorer-base').fill('http://localhost:8080/');
+        await page.getByRole('radio', { name: /^My own mempool instance/ }).check();
+        seq(await fields(), ['http://localhost:8080/', 'mempool', 'http://host.docker.internal:8080/'], 'the suggestion is an address longship can ask');
+      }
+      if (flow !== 'none') {
+        seq(await page.locator('#ob-price-card').getByText("host.docker.internal is Docker's name for this computer. Longship asks for the price there; links open at localhost.", { exact: true }).isVisible(), true, 'one line says what the name is');
+        seq(await page.locator('#ob-explorer-card').getByText(/host\.docker\.internal/).count(), 0, 'the address longship asks is not offered for links');
+      }
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 1000 });
+        seq(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth) <= 1, true, `step 2 at ${width} px: nothing pushed sideways`);
+        if (SHOTS) { fs.mkdirSync(path.join(OUT, ctx.job.id), { recursive: true }); await page.screenshot({ path: path.join(OUT, ctx.job.id, `step2-${width}.png`), fullPage: true, animations: 'disabled' }); }
+      }
+      if (flow === 'found') {
+        seq([fx.calls.explorerPosts.length, fx.calls.pricePosts.length], [0, 0], 'nothing is saved before Save & continue');
+        await page.getByRole('button', { name: 'Save & continue to Wallets →', exact: true }).click();
+        await page.waitForSelector('#s-wizard:not(.hidden)', { timeout: 5000 });
+        seq([fx.calls.explorerPosts, fx.calls.pricePosts], [[{ explorer_base: 'http://localhost:3006' }], [{ mode: 'fetch', source: 'http://host.docker.internal:3006' }]], 'each address is saved where it works');
       }
       checkAll(ctx, fails);
       return;
@@ -1237,6 +1584,7 @@ const SCREENS = {
     await page.waitForSelector('#s-connection:not(.hidden)', { timeout: 5000 });
     await page.waitForFunction(() => document.getElementById('connect-apply')?.dataset.state !== 'testing', null, { timeout: 5000 });
     const e = fx.expect.connect, mark = ctx.mark;
+    if (ctx.job.checkNoServer) return checkNoServer(page, 'connection');
     eq(await visible(page, '#s-connection'), true, 'connection: #s-connection visible');
     eq(await visible(page, '#conn-panel'), true, 'connection: reusable connection panel mounted');
     eq(await visible(page, '#conn-editor'), true, 'connection: Read/Send editor directly visible without extra Edit toggle');
@@ -1517,7 +1865,7 @@ const SCREENS = {
     if (ctx.job.checkDetectE) {
       // first-box-run 10 (board tab E): the readout on StartOS, the fold elsewhere, and the list
       // when nothing answered. Every check is collected, so one run names all that fail.
-      const { kind, link } = ctx.job.checkDetectE, where = `detect ${kind}`, onStartos = kind.startsWith('startos');
+      const { kind, link } = ctx.job.checkDetectE, where = `detect ${kind}`, onStartos = kind.startsWith('startos'), inDocker = kind.startsWith('docker');
       const fails = [];
       const seq = (a, b, what) => { if (JSON.stringify(a) !== JSON.stringify(b)) fails.push(`${where}: ${what}: got ${JSON.stringify(a)}, expected ${JSON.stringify(b)}`); };
       const rows = () => page.locator('#conn-detect .nd-row').evaluateAll(els => els.map(el => ['.nd-name', '.nd-url', '.nd-note', '.nd-act'].map(q => (el.querySelector(q)?.textContent || '').trim())));
@@ -1525,10 +1873,11 @@ const SCREENS = {
       seq(await visible(page, '#connect-head-startos'), onStartos, 'the StartOS local node badge follows the server\'s startos');
       seq(await text(page, '#conn-detect .nd-say'), onStartos
         ? 'Running your own node? Longship can check this StartOS box for your node and Mempool. Private addresses only, and no wallet data is sent.'
+        : inDocker ? 'Running your own node? Longship can check this computer for your node and Mempool. Private addresses only, and no wallet data is sent.'
         : 'Running your own node? Longship can check this machine and umbrel.local for it. Private addresses only, and no wallet data is sent.', 'idle words');
       await page.locator('#conn-detect-btn').click();
       await page.waitForSelector('#conn-detect[data-state="busy"]', { timeout: 5000 });
-      seq(await text(page, '#conn-detect .nd-say'), onStartos ? 'Checking this StartOS box…' : 'Checking this machine and umbrel.local…', 'busy words');
+      seq(await text(page, '#conn-detect .nd-say'), onStartos ? 'Checking this StartOS box…' : inDocker ? 'Checking this computer…' : 'Checking this machine and umbrel.local…', 'busy words');
       await page.waitForSelector('#conn-detect[data-state="done"]', { timeout: 5000 });
       const node = ['StartOS', 'tcp://10.0.3.1:50001', 'electrs/0.12.1', 'in use'];
       if (kind === 'startos-found') {
@@ -1565,6 +1914,56 @@ const SCREENS = {
           seq([w.url, w.act, w.noteLines <= 2, w.overflow <= 1], [true, true, true, true], `at ${width} px the address, its note and its tag stay inside the readout (${JSON.stringify(w)})`);
         }
         await page.setViewportSize({ width: 1440, height: 1000 });
+      }
+      if (kind === 'docker-found') {
+        // One press on the found Mempool: links by the address a browser opens, dollar values from
+        // the one longship asks. Test coins have no dollar value, so there it is links only.
+        const mainnet = fx.network === 'Bitcoin', use = mainnet ? 'Use for links and dollar values' : 'Use for links';
+        const row = act => ['Mempool on this computer', 'http://localhost:3006', 'block 927,114', act];
+        seq(await text(page, '#conn-detect .nd-say'), '1 node answered', 'summary');
+        seq(await rows(), [['This computer', 'tcp://host.docker.internal:50001', 'electrs/0.12.1', 'Use for reads'], row(use)], 'the node by the name the vault saves, the Mempool by the address a browser opens');
+        seq((await page.locator('#conn-detect details summary').allTextContents()).map(t => t.trim()), ['1 other place did not answer'], 'the other Mempool port is folded');
+        seq(await page.locator('#conn-detect .nd-row[data-detect-kind="explorer"]').getByText('host.docker.internal').count(), 0, 'the address longship asks is not shown as the link');
+        await page.getByRole('button', { name: `${use}: Mempool on this computer`, exact: true }).click();
+        await page.waitForSelector('#conn-detect .nd-row[data-detect-kind="explorer"] .nd-tag', { timeout: 5000 }).catch(() => {});
+        seq(fx.calls.explorerPosts, [{ explorer_base: 'http://localhost:3006' }], 'links are saved with the browser address');
+        seq(fx.calls.pricePosts, mainnet ? [{ mode: 'fetch', source: 'http://host.docker.internal:3006' }] : [], 'dollar values are saved with the address longship asks');
+        seq((await rows())[1], row(mainnet ? 'in use for links and dollar values' : 'in use for links'), 'the row says what it is used for');
+        for (const width of [390, 768, 1024, 1440]) {
+          await page.setViewportSize({ width, height: 1000 });
+          const m = await page.evaluate(() => {
+            const box = document.getElementById('conn-detect').getBoundingClientRect();
+            const inside = [...document.querySelectorAll('#conn-detect .nd-row > *')].every(el => { const r = el.getBoundingClientRect(); return r.left >= box.left - 1 && r.right <= box.right + 1; });
+            const name = document.querySelector('#conn-detect .nd-row[data-detect-kind="explorer"] .nd-name').getBoundingClientRect(), act = document.querySelector('#conn-detect .nd-row[data-detect-kind="explorer"] .nd-act').getBoundingClientRect();
+            const apart = name.right <= act.left + 1 || name.bottom <= act.top + 1 || act.bottom <= name.top + 1;
+            const url = document.querySelector('#conn-detect .nd-row[data-detect-kind="explorer"] .nd-url');
+            const lines = Math.round(url.getBoundingClientRect().height / parseFloat(getComputedStyle(url).lineHeight));
+            return { inside, apart, lines, overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+          });
+          seq([m.inside, m.apart, m.lines <= 2, m.overflow <= 1], [true, true, true, true], `at ${width} px the rows stay inside the readout and the link is readable (${JSON.stringify(m)})`);
+          if (SHOTS) { fs.mkdirSync(path.join(OUT, ctx.job.id), { recursive: true }); await page.locator('#conn-detect').screenshot({ path: path.join(OUT, ctx.job.id, `readout-${width}.png`), animations: 'disabled' }); }
+        }
+        await page.locator('#conn-detect [data-detect-apply="electrum"]').click();
+        await page.waitForSelector('#conn-detect .nd-row[data-detect-kind="electrum"] .nd-tag', { timeout: 5000 });
+        seq(await page.locator('#wz-node-url').inputValue(), 'tcp://host.docker.internal:50001', 'Use for reads fills the draft');
+      }
+      if (kind === 'docker-price-refused') {
+        // The second of the two saves fails: the links stay, the message says so, and the press is offered again.
+        await page.getByRole('button', { name: 'Use for links and dollar values: Mempool on this computer', exact: true }).click();
+        await page.locator('#toasts').getByText('Links are set. Could not save dollar values: price refused by test').waitFor({ timeout: 5000 });
+        seq(fx.calls.explorerPosts, [{ explorer_base: 'http://localhost:3006' }], 'links are saved');
+        seq((await rows())[1][3], 'Use for links and dollar values', 'the row still offers both');
+      }
+      if (kind === 'docker-none') {
+        seq(await rows(), [['This computer', 'tcp://host.docker.internal:50001', 'no answer', '']], 'the place tried is listed');
+        seq(await said('Running one elsewhere at home? Type its IP address under Read server address, for example tcp://192.168.1.50:50001. Names ending in .local may not work here.'), true, 'the manual-entry example');
+      }
+      {
+        // The words under the address, with Own node chosen.
+        await page.locator('.conn-seg-opt').filter({ hasText: 'Own node' }).click();
+        seq([await page.getAttribute('#wz-node-url', 'placeholder'), await text(page, '#wz-node-url-hint')], inDocker
+          ? ['tcp://host.docker.internal:50001', 'A node on this computer: tcp://host.docker.internal:50001. One elsewhere at home: its IP address, since .local names may not work here.']
+          : ['tcp://10.0.3.1:50001', 'A private IP address, including your Start9 electrs service.'], 'the address hint');
       }
       if (kind === 'startos-nolink') {
         seq(await rows(), [node, ['StartOS mempool', 'found, no address your browser can open', 'block 927,114', '']], 'the Mempool row says it has no address a browser can open');
@@ -1701,6 +2100,9 @@ const SCREENS = {
     check(Math.abs(grid[0].h - grid[1].h) <= 2 && Math.abs(grid[2].h - grid[3].h) <= 2, 'settings: paired cards in each row stretch to equal height');
     check((await text(page, '#settings-vault-name')).includes(fx.vaultName.replace(/<[^>]*>/g, '')) || fx.hostile, 'settings: This vault shows active vault name');
     check((await text(page, '#settings-vault-net')).trim().length > 0 && (await text(page, '#settings-vault-net')).trim() !== '—', 'settings: This vault shows network');
+    // D181: the backup button, on every platform, with the one thing not to do with the file.
+    eq(await page.locator('#settings-vault').getByRole('button', { name: 'Download backup', exact: true }).isVisible(), true, 'settings: This vault offers Download backup');
+    check((await text(page, '#settings-vault')).includes('Never run two copies of the same vault'), 'settings: the backup says never to run two copies');
     check((await text(page, '#settings-vault-opened')).trim().length > 0 && (await text(page, '#settings-vault-opened')).trim() !== '—', 'settings: This vault shows opened date');
     if (ctx.job.checkSettingsStartosPrice) {
       // A saved StartOS Mempool is shown by the name it is saved by, and saves back as that name.
@@ -1778,6 +2180,7 @@ const SCREENS = {
     await page.evaluate(async () => { await loadChainStatus(false); await loadWallets(); });
     await page.waitForFunction(() => connState !== 'testing' && !torRetryTimer, null, { timeout: 5000 });
     const marks = ctx.mark || {};
+    if (ctx.job.checkNoServer) return checkNoServer(page, 'wallets');
     eq(await count(page, '#page-actions #wz-next'), 1, 'wallets: Continue to plan sits in .ph header actions');
     eq(await count(page, '#old-found'), 0, 'wallets: redundant Coins found list removed');
     eq(await count(page, '#new-kind-single'), 0, 'wallets: stacked destination segmented control removed');
@@ -1872,9 +2275,16 @@ const SCREENS = {
           check(/stored in this vault/.test(await text(page, '#new-status-pill')), `wallets/destination status pill: "${await text(page, '#new-status-pill')}"`);
           eq(await visible(page, '#new-import'), false, 'wallets/destination: stored destination hides import form by default');
           eq(await visible(page, '#new-verify-note'), true, 'wallets/destination: amber verification warning visible below pair');
-          const a = fx.routes['/api/wallets/new/addresses'].addresses[0];
-          await page.waitForFunction(a => (document.getElementById('new-first-addr') || document.querySelector('#new-ms-verify .wza-addr code'))?.textContent === a, a, { timeout: 3000 }).catch(() => { throw new Failure('wallets/destination: the first receive address was not derived'); });
-          check(await count(page, '#wz-3 [data-copy]') >= 2, 'wallets/destination: key and first address are copyable');
+          // D172: the card shows no address until "Verify on hardware wallet" is pressed.
+          const answer = fx.routes['/api/wallets/new/addresses'], a = (typeof answer === 'function' ? answer() : answer).addresses[0];
+          const verify = page.getByRole('button', { name: 'Verify on hardware wallet', exact: true });
+          eq(await verify.getAttribute('aria-expanded'), 'false', 'wallets/destination: the address check starts closed');
+          eq(await count(page, '#new-verify-addrs *, #new-headline code'), 0, 'wallets/destination: an address is on the card before the check was opened');
+          await verify.click();
+          await page.locator('#new-verify-addrs code').first().filter({ hasText: a }).waitFor({ timeout: 3000 }).catch(() => { throw new Failure('wallets/destination: the first receive address was not derived when asked for'); });
+          await layoutInvariants(page, 'wallets/destination, address check open');
+          await verify.click();
+          check(await count(page, '#new-verify-addrs [data-copy]') >= 1 && await count(page, '#new-copy-key[data-copy]') === 1, 'wallets/destination: key and first address are copyable');
         }
       }
     }
@@ -1916,7 +2326,10 @@ const SCREENS = {
         if (!e.n) { check(/No coins yet|No source wallet/.test(hl), `plan/coins headline: "${hl}"`); eq(await count(page, '#coin-chart g.coin'), 0, 'plan/coins: no bars'); }
         else {
           // first-box-run 16: a locked plan's headline counts the plan's coins; nothing is selected.
-          if (statusPlan && statusPlan.status === 'approved') check(new RegExp(`^${fx.expect.review.txs} ${plural(fx.expect.review.txs, 'coin', 'coins')} in the saved plan`).test(hl), `plan/coins headline (locked): "${hl}"`);
+          if (statusPlan && statusPlan.status === 'approved') {
+            const coins = fx.expect.review.coins || fx.expect.review.txs; // one per send, unless the fixture says otherwise
+            check(new RegExp(`^${coins} ${plural(coins, 'coin', 'coins')} in the saved plan`).test(hl), `plan/coins headline (locked): "${hl}"`);
+          }
           else check(new RegExp(`^${e.avail}\\s*of ${e.avail} available ${plural(e.avail, 'coin', 'coins')} selected`).test(hl), `plan/coins headline: "${hl}"`);
           eq(await count(page, '#coin-preview-bars .cb'), Math.min(5, e.n), 'plan/coins: compact top-5 preview bars');
           if (!(await page.locator('#coins-disclosure').evaluate(el => el.open))) await page.locator('#coins-disclosure > summary').click();
@@ -1924,7 +2337,7 @@ const SCREENS = {
           eq(await count(page, 'input.pick'), e.listed, 'plan/coins: the ten largest listed');
           eq(await count(page, '#coin-chart g.coin.planned'), Math.min(60, e.planned), 'plan/coins: planned coins marked');
           if (e.planned && !(statusPlan && statusPlan.status === 'approved')) check((await text(page, '#coins-facts')).includes(`${e.planned} already in the plan`), 'plan/coins facts: planned count');
-          same(await page.locator('#coin-chips .c-chip').allTextContents(), [`All${e.n}`, `Available${e.avail}`, `Planned${e.planned}`, `Reused address${e.flagged}`], 'plan/coins chips');
+          same(await page.locator('#coin-chips .c-chip').allTextContents(), [`All${e.n}`, `Available${e.avail}`, `Planned${e.planned}`, `Reused address${e.flagged}`, `Key visible${e.keyVisible || 0}`], 'plan/coins chips');
           await page.locator('[data-coin-filter="flag"]').click(); eq(await count(page, 'input.pick'), Math.min(10, e.flagged), 'plan/coins reused-address filter');
           await page.locator('[data-coin-filter="all"]').click(); eq(await count(page, 'input.pick'), e.listed, 'plan/coins filter back to all');
           check(await count(page, '#utxo-list [data-copy]') >= 2 * e.listed, 'plan/coins: outpoint and address copyable per row');
@@ -1961,7 +2374,7 @@ const SCREENS = {
         eq(await count(page, '#dial-chart .wb-panel > svg'), 3, 'plan/pace: the trade-off chart, three panels');
         eq(await count(page, '#dial-chart .wb-mark-pt'), 3, 'plan/pace: one marker per panel');
         eq(await count(page, '#dial-chart polyline.ln.off'), 2, 'plan/pace: the other shape as a fainter line');
-        check(new RegExp(`${e.coins}\\s*${plural(e.coins, 'transaction', 'transactions')}`).test(await text(page, '#dial-preview')), `plan/pace preview counts the coins: "${(await text(page, '#dial-preview')).slice(0, 120)}"`);
+        check(new RegExp(`${e.sends ?? e.coins}\\s*${plural(e.sends ?? e.coins, 'transaction', 'transactions')}`).test(await text(page, '#dial-preview')), `plan/pace preview counts the sends: "${(await text(page, '#dial-preview')).slice(0, 120)}"`);
         // D125: the typical length and the range, never the one dry run alone; the band behind it.
         check(/to finish · usually \S/.test(await text(page, '#dial-preview')), `plan/pace: the preview names the usual range: "${(await text(page, '#dial-preview')).slice(0, 120)}"`);
         eq(await count(page, '#dial-chart polygon.band'), 1, 'plan/pace: the 8-in-10 band on the duration panel');
@@ -1991,8 +2404,9 @@ const SCREENS = {
           eq(await count(page, '#p-pace .gz .mk2'), 1, 'plan/review: usual range gauge marker');
           const say = await text(page, '#p-pace');
           check(new RegExp({ usual: 'Inside the usual range\\.', longer: 'Later than usual\\.', shorter: 'Shorter than usual\\.' }[e.pace]).test(say) && /8 of 10 draws/.test(say), `plan/review: pace note for "${e.pace}": "${say.slice(0, 160)}"`);
-          eq(await count(page, '#p-pace [data-redraw]'), e.pace !== 'usual' && e.redraw === 'available' ? 1 : 0, 'plan/review: a new draw is offered only outside the range');
-          if (e.pace !== 'usual' && e.redraw === 'manual_fee') check(/manual fee range/.test(say), 'plan/review: a manual-fee plan says how to draw again');
+          // `apart`: an older plan's note above has the one Redraw, or the words for a manual fee range.
+          eq(await count(page, '#p-pace [data-redraw]'), !e.apart && e.pace !== 'usual' && e.redraw === 'available' ? 1 : 0, 'plan/review: a new draw is offered only outside the range');
+          if (!e.apart && e.pace !== 'usual' && e.redraw === 'manual_fee') check(/manual fee range/.test(say), 'plan/review: a manual-fee plan says how to draw again');
           // Review's headline is the same measure: Start → the last window's close.
           const dur = spanSecs(await text(page, '#p-dur')), from = await page.evaluate(() => api('/plan/detail').then(d => d.pace_spread.from_start_secs));
           check(Math.abs(dur - from) < 120, `plan/review: the headline counts from Start (${dur}s vs ${from}s)`);
@@ -2089,6 +2503,7 @@ const SCREENS = {
     const e = fx.expect.track, mark = ctx.mark;
     if (mark) { check(new RegExp(mark[1]).test(await text(page, mark[0])), `start: expected ${mark[1]} in ${mark[0]}`); eq(await text(page, '#track-n'), '—', 'start: no stale number'); eq(await count(page, '#track-journey .c-step'), 0, 'start: no stale journey'); return; }
     eq(await text(page, '#track-n'), e.n, 'start headline number');
+    if (ctx.job.checkNoServer) return checkNoServer(page, 'start');
     if (!e.hasPlan) { eq(await count(page, '#track-journey .c-step'), 0, 'start: no journey without a plan'); return; }
     eq(await count(page, '#track-journey .c-step'), 7, 'start: seven journey steps');
     same(await page.locator('#track-journey .c-step.now .lbl').allTextContents(), e.journeyNow, 'start journey: the steps marked as current');
@@ -2166,7 +2581,8 @@ async function runJob(browser, job) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, ...(job.context || {}) });
   if (job.initScript) await context.addInitScript(job.initScript);
   const page = await context.newPage();
-  const pageErrors = [], consoleErrors = [], unmocked = [];
+  if (job.clock) await page.clock.setFixedTime(job.clock * 1000);
+  const pageErrors = [], consoleErrors = [], unmocked = [], unnamed = [];
   page.on('pageerror', e => pageErrors.push(e.message));
   // What the page itself reports to the vault's log as a script error (an ERROR line in
   // Activity) counts as a page error here, also when the browser raises no exception for it.
@@ -2177,6 +2593,9 @@ async function runJob(browser, job) {
   const attachRoutes = async (targetContext, state) => {
     const activeFx = state.fx || fx;
     const delays = state.delays !== undefined ? state.delays : (job.delays || null);
+    // The vault session the mocked server holds: `generation` is what /api/vault/status gives
+    // and moves on with every open; `refused` lists the requests that named another one.
+    const session = state.session || { generation: 1, refused: [] };
     await targetContext.route('**/*', async route => {
       const req = route.request(), url = new URL(req.url());
       if (url.origin !== origin) { unmocked.push('third-party ' + url.href); return route.abort(); }
@@ -2201,9 +2620,18 @@ async function runJob(browser, job) {
       }
       // The hardware wallet module is never loaded, except in a job that brings a stand-in.
       if (url.pathname.startsWith('/hw/')) return job.hwJs && url.pathname === '/hw/bhwi_wasm.js' ? route.fulfill({ contentType: 'application/javascript', body: job.hwJs }) : route.abort();
-      if (url.pathname === '/api/vault/status') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...activeFx.routes['/api/vault/status'], unlocked: state.getUnlocked() }) });
+      if (url.pathname === '/api/vault/status') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...activeFx.routes['/api/vault/status'], unlocked: state.getUnlocked(), generation: session.generation }) });
+      // The server's rule (vault-and-scan-follow-ups 06), kept here once for every job: a
+      // vault route is refused unless the request names the vault session that is open.
+      if (url.pathname.startsWith('/api/') && !NO_VAULT_ROUTES.includes(req.method() + ' ' + url.pathname) && req.headers()['x-longship-vault'] !== String(session.generation)) {
+        session.refused.push({ method: req.method(), path: url.pathname, named: req.headers()['x-longship-vault'] ?? null });
+        if (!('x-longship-vault' in req.headers())) unnamed.push(req.method() + ' ' + url.pathname);
+        return route.fulfill({ status: 412, contentType: 'application/json', body: JSON.stringify({ error: 'this page was opened under a vault that is no longer the open one', vault_changed: true }) });
+      }
       const r = respond(activeFx, url, req);
       if (!r) { unmocked.push(req.method() + ' ' + url.pathname + url.search); return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'not mocked: ' + url.pathname }) }); }
+      // Each open is a vault session of its own.
+      if ((url.pathname === '/api/vault/create' || url.pathname === '/api/vault/open') && r.status === 200) session.generation++;
       if ((url.pathname === '/api/vault/create' || url.pathname === '/api/vault/open') && r.status === 200) state.setUnlocked(true);
       if (url.pathname === '/api/vault/lock' && r.status === 200) state.setUnlocked(false);
       const rawDelay = delays && (typeof delays === 'function' ? delays(url, req) : delays[url.pathname]);
@@ -2306,6 +2734,13 @@ async function runJob(browser, job) {
       } : null,
     };
   };
+  // Wait until the page has asked for one more estimate than `had`. A fixed wait alone fails when
+  // the page or this script stands still for a moment on a busy computer; the caller still checks
+  // that the request came, and which coins it names.
+  const newEstimate = async (previews, had) => { for (const end = Date.now() + 5000; previews.length <= had && Date.now() < end;) await page.waitForTimeout(20); };
+  // An answer the job lets go itself, for what a page shows while it waits: with a delay by the
+  // clock, the answer can arrive before the job has looked.
+  const heldAnswer = () => { let letGo; const held = new Promise(done => { letGo = done; }); return { held, letGo }; };
   const openSubPage = async ({
     label,
     scenarioName = 'running-mixed',
@@ -2319,19 +2754,23 @@ async function runJob(browser, job) {
     autoUnlock = false,
     passphrase = 'sub-page-pass-123!',
     beforeUnlock = null,
+    initScript = null,
+    listless = false, // the page cannot read the vault list
   }) => {
     const subFx = scenario(scenarioName, { now: NOW, ...scenarioOpts, ...(fail ? { fail } : {}) });
     if (mutateFx) mutateFx(subFx);
     const subCtx = await browser.newContext({ viewport, colorScheme, ...(reducedMotion ? { reducedMotion } : {}) });
     let subUnlocked = false;
-    await attachRoutes(subCtx, { fx: subFx, delays, getUnlocked: () => subUnlocked, setUnlocked: v => { subUnlocked = v; }, trackFonts: false });
+    const session = { generation: 1, refused: [] };
+    await attachRoutes(subCtx, { fx: subFx, delays, session, getUnlocked: () => subUnlocked, setUnlocked: v => { subUnlocked = v; }, trackFonts: false });
+    if (initScript) await subCtx.addInitScript(initScript);
     const subPage = await subCtx.newPage();
     const errLabel = label || scenarioName;
     subPage.on('pageerror', e => pageErrors.push(`${errLabel}: ${e.message}`));
     subPage.on('console', m => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) consoleErrors.push(`${errLabel}: ${m.text()}`); });
     await subPage.goto(origin + '/#token=' + token);
     await subPage.waitForSelector('#welcome:not(.hidden)');
-    await subPage.waitForFunction(() => document.querySelectorAll('.vault-item').length >= 1);
+    if (!listless) await subPage.waitForFunction(() => document.querySelectorAll('.vault-item').length >= 1);
     const storageBefore = await subPage.evaluate(() => ({
       ls: Object.keys(localStorage).sort(),
       ss: Object.keys(sessionStorage).sort(),
@@ -2344,11 +2783,28 @@ async function runJob(browser, job) {
       await subPage.waitForFunction(() => !document.body.classList.contains('vault-gated'), null, { timeout: 5000 });
     };
     if (autoUnlock) await unlock();
-    return { subCtx, subPage, subFx, storageBefore, unlock, setUnlocked: v => { subUnlocked = v; } };
+    return { subCtx, subPage, subFx, storageBefore, unlock, session, setUnlocked: v => { subUnlocked = v; } };
   };
   const dir = path.join(OUT, job.id.replace(/[^A-Za-z0-9._+-]+/g, '_'));
   if (SHOTS) fs.mkdirSync(dir, { recursive: true });
-  const shot = async (screen, width) => { if (!SHOTS) return; await page.evaluate(() => document.getElementById('toasts').replaceChildren()); await page.evaluate(() => window.scrollTo(0, 0)); await page.screenshot({ path: path.join(dir, `${screen}-${width}.png`), fullPage: true, animations: 'disabled' }); };
+  // Every state a job takes a picture of is also read for amounts that are not drawn as one
+  // (hover-dollar-values 01): the drawers, panels and open rows the screens' first state lacks.
+  // With a price each amount there has the hover text or a dollar value beside, never both (review 7).
+  const shot = async (screen, width) => { await amountsDrawn(page, `${screen}@${width}, as pictured`); if (!SHOTS) return; await page.evaluate(() => document.getElementById('toasts').replaceChildren()); await page.evaluate(() => window.scrollTo(0, 0)); await page.screenshot({ path: path.join(dir, `${screen}-${width}.png`), fullPage: true, animations: 'disabled' }); };
+  // Dollar values saved in Settings, as a user does it: `to` is a price to type, or 'off'; `says`
+  // is what Settings then says. With `gate` the server's answer to the save is held and `says`
+  // is not waited for: the function returned lets the answer go, so a job can be back on a
+  // screen when the price arrives there.
+  const savePrice = async (pg, to, says, gate) => {
+    let letGo = () => {};
+    if (gate) gate.hold = new Promise(done => { letGo = () => { gate.hold = null; done(); }; });
+    await pg.getByRole('button', { name: 'settings', exact: true }).click();
+    if (to === 'off') await pg.locator('#s-settings input[name="price-mode"][value="off"]').check();
+    else { await pg.getByRole('radio', { name: /^A price I type/ }).check(); await pg.locator('#price-manual').fill(to); }
+    await pg.locator('#settings-price').getByRole('button', { name: 'Save', exact: true }).click();
+    if (!gate) await pg.locator('#price-status').getByText(says).waitFor({ timeout: 5000 });
+    return letGo;
+  };
   const smokeDir = path.join(__dirname, '../target/ui-smoke');
   const smokeSweep = async (name, theme, opts = {}) => {
     if (!SHOTS) return;
@@ -2397,7 +2853,7 @@ async function runJob(browser, job) {
       await SCREENS[screen](page, fx, ctx);
       for (const width of WIDTHS) {
         if (width !== 1440) await page.setViewportSize({ width, height: 844 });
-        await layoutInvariants(page, `${screen}@${width}`);
+        await layoutInvariants(page, `${screen}@${width}`, !!fx.priced);
         await shot(screen, width);
         if (CENTRED_SCREENS.includes(screen)) await centredAt(screen, width);
       }
@@ -2411,6 +2867,19 @@ async function runJob(browser, job) {
         const { bg, fg } = await page.evaluate(() => { const s = getComputedStyle(document.body); return { bg: s.backgroundColor, fg: s.color }; });
         eq(bg, 'rgb(11, 10, 9)', 'dark theme: body ground');
         eq(fg, 'rgba(255, 255, 255, 0.92)', 'dark theme: body ink');
+      }
+      // D153 (vault-and-scan-follow-ups 03): the gap limit the destination wallet's software
+      // needs, where the user checks that wallet: one row of Overview's facts while the plan
+      // runs or is finished, and one line of the finish step. `null` = it must not be there.
+      if (job.checkGapLimit && (screen === 'overview' || screen === 'start')) {
+        const want = job.checkGapLimit[screen === 'overview' ? 'overview' : 'finish'];
+        const got = await page.evaluate(which => {
+          const words = el => (el.innerText || '').replace(/\s+/g, ' ').trim();
+          if (which === 'start') { const el = document.getElementById('done-gap-limit'); return el && el.getClientRects().length ? words(el) : null; }
+          const dt = [...document.querySelectorAll('#dash-kv-run dt')].find(d => d.textContent.trim() === 'Destination');
+          return dt && dt.getClientRects().length ? words(dt.nextElementSibling) : null;
+        }, screen);
+        eq(got, want, `gap limit (${job.id}): ${screen === 'overview' ? "Overview's Destination row" : "the finish step's line"}`);
       }
       if (job.storedTheme && screen === 'welcome') {
         // Under system dark scheme, set stored choice to light, verify it overrides system,
@@ -2938,6 +3407,97 @@ async function runJob(browser, job) {
           }
         }
       }
+      if (job.checkPlaceTexts) {
+        // Docker version, ticket 07: each place longship runs in names its own way to a new link,
+        // and only the Docker version speaks of keeping the computer awake and of its restarts.
+        // `innerText` leaves out what is not shown; a closed <details> is opened first.
+        const { place, continues } = job.checkPlaceTexts, docker = place === 'docker', where = `${place}${continues ? ', Automatic continue on' : ''}: ${screen}`;
+        const command = 'docker compose exec longship longship link';
+        const restore = 'docker compose run --rm --no-deps -v "./BACKUP.zip:/backup.zip:ro" longship restore /backup.zip';
+        const shown = async (pg, sel) => (await pg.locator(sel).innerText()).replace(/\s+/g, ' ');
+        const says = (t, yes, phrase) => check(t.includes(phrase) === yes, `${where}: ${yes ? 'says' : 'does not say'} "${phrase}" (got "${t}")`);
+        // The risk is named outside the Docker version too, in Help (D188) and on the vault list (D189).
+        const restart = t => {
+          says(t, docker && !continues, 'nothing is sent until you open the vault again with its password');
+          says(t, docker && !continues, 'Automatic continue is off');
+          says(t, docker && continues, 'Automatic continue is on');
+          says(t, docker && continues, 'opens again by itself, locked, and the plan goes on');
+          says(t, docker && continues, 'whoever takes this computer or its disk can open that vault, read it, and send the signed transactions that still wait, all at once');
+          says(t, !docker, 'whoever takes the server or its drive can open that vault, read it, and send the signed transactions that still wait, all at once');
+          says(t, !docker || continues, 'They cannot move your coins anywhere else.');
+        };
+        // Vault files are in a Docker volume there, out of reach of a copy by hand. `full`: this
+        // place also says how to put a backup back.
+        const backup = (t, full) => {
+          says(t, !docker, '.salt');
+          if (full) { says(t, true, 'Download backup'); says(t, docker, restore); }
+        };
+        if (screen === 'welcome') {
+          await page.locator('.gate-adv > summary').click();
+          const t = await shown(page, '.gate-adv');
+          says(t, docker, 'Need a new link?'); says(t, !docker, 'Opening from Start9?');
+          says(t, docker, command); says(t, !docker, 'Show Auth Token');
+          says(t, docker, 'Keep this computer on and awake');
+          restart(t);
+          backup(await shown(page, '.gate-backup:visible'), true);
+          await shot('place-gate', 1440);
+          await page.setViewportSize({ width: 390, height: 844 });
+          check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${where}: the command fits a phone`);
+          await shot('place-gate', 390);
+          await page.setViewportSize({ width: 1440, height: 1000 });
+          await page.locator('.gate-adv > summary').click();
+
+          // An old link: the page has no accepted token, and still knows where it runs.
+          const old = await openSubPage({ label: `${job.id}-old-link`, scenarioName: 'wallets-only', scenarioOpts: { docker, startos: place === 'startos' },
+            initScript: () => { const real = window.fetch; window.fetch = (u, o) => String(u).startsWith('/api/') ? Promise.resolve(new Response('{"error":"bad token"}', { status: 401 })) : real(u, o); }, listless: true });
+          try {
+            await old.subPage.waitForSelector('#dlg-title', { timeout: 5000 });
+            const d = await shown(old.subPage, '#modal-root');
+            says(d, docker, command); says(d, docker, 'Every restart of longship makes a new link'); says(d, !docker, 'Show Auth Token');
+            eq(await old.subPage.locator('#dlg-in').isVisible(), true, `${where}: a token can still be entered`);
+            if (docker) {
+              const [line, field] = [await old.subPage.locator('#modal-root .link-command').boundingBox(), await old.subPage.locator('#dlg-in').boundingBox()];
+              check(line.height < 50 && field.y - line.y - line.height >= 8, `${where}: the command is on one line, clear of the field (${JSON.stringify([line, field])})`);
+            }
+            if (SHOTS) await old.subPage.screenshot({ path: path.join(dir, 'place-old-link-1440.png'), animations: 'disabled' });
+          } finally { await old.subCtx.close(); }
+        }
+        if (screen === 'start') {
+          const t = await shown(page, '#pf-card-keep');
+          says(t, docker, 'this computer, on and awake'); says(t, docker, 'while it is off or asleep, nothing is sent');
+          says(t, !docker, 'keep this app running');
+          await page.locator('#start-card-8 button.wb-start').click();
+          await page.waitForSelector('#dlg-body', { state: 'visible' });
+          const d = await shown(page, '#dlg-body');
+          says(d, docker, 'Keep this computer on and awake: while it is off or asleep, nothing is sent.'); says(d, !docker, 'Keep this app running');
+          await page.locator('#dlg-no').click();
+          await shot('place-start', 1440);
+        }
+        if (screen === 'help') {
+          const t = await shown(page, '#help-server');
+          says(t, docker, command); says(t, !docker, 'Show Auth Token'); says(t, !docker, 'On Start9 / StartOS 0.4, keep the longship service running');
+          says(t, docker, 'Keep this computer on and awake');
+          restart(t);
+          backup(t, true);
+          says(t, docker, 'Open the private link in Chrome, Chromium, Brave or Edge');
+          says(t, !docker, 'Open the service over HTTPS'); says(t, !docker, 'Start9');
+          says(t, true, 'connect your hardware wallet to the computer');
+          await shot('place-help', 1440);
+          await page.setViewportSize({ width: 390, height: 844 });
+          check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${where}: the commands fit a phone`);
+          await shot('place-help', 390);
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        }
+        if (screen === 'wallets') {
+          // A browser without WebUSB: longship's own USB is no way out in a container.
+          const t = (await page.locator('#hw-note-old').textContent()).replace(/\s+/g, ' ');
+          says(t, true, 'WebUSB is not available in this browser for Trezor'); says(t, !docker, 'plugged into the computer running longship');
+        }
+        if (screen === 'settings') {
+          backup(await shown(page, '#settings-vault'), false);
+          await shot('place-settings', 1440);
+        }
+      }
       if (job.checkWhyKeyboard && (screen === 'wallets' || screen === 'tools')) {
         const sel = screen === 'wallets' ? '#wz-step-1 details.why' : '#s-tools details.why';
         const n = await count(page, sel);
@@ -2949,6 +3509,8 @@ async function runJob(browser, job) {
           await page.locator('#old-replace-btn').click();
           openedReplace = true;
         }
+        // D148: the paste form has no "why" (the account one is for a hardware wallet).
+        if (screen === 'wallets') await page.locator('#old-method-device').click();
         const first = page.locator(`${sel}:visible`).first();
         const summary = first.locator('> summary');
         eq((await summary.textContent()).trim(), 'why', `${screen}: summary text is "why"`);
@@ -2961,6 +3523,7 @@ async function runJob(browser, job) {
         eq(await first.evaluate(el => el.open), true, `${screen}: Space opens details.why`);
         await page.keyboard.press('Enter');
         eq(await first.evaluate(el => el.open), false, `${screen}: Enter closes details.why`);
+        if (screen === 'wallets') await page.locator('#old-method-key').click();
         if (openedReplace) await page.locator('#old-import-cancel').click();
       }
       if (job.glowExpect) {
@@ -3109,6 +3672,29 @@ async function runJob(browser, job) {
         check(/still open in the server/.test(await text(page, '#vault-list-help')), 'welcome locked sending: vault-list-help updated');
         check(/pause and close/i.test(await text(page, '#vault-one-help')), 'welcome locked sending: vault-one-help updated');
         await shot('welcome-locked-sending', 1440);
+      }
+      if (job.checkPauseClose && screen === 'welcome') {
+        const { server, reset } = job.checkPauseClose;
+        page.once('close', reset); // a failed job is run a second time
+        const press = async () => {
+          await page.locator('.vault-row').first().locator('[data-pause-close]').click();
+          await page.locator('#modal-root #dlg-yes').click();
+        };
+        const toastSays = async (kind, line, where) => {
+          await page.waitForSelector(`#toasts .toast.${kind}`, { timeout: 5000 }).catch(() => { throw new Failure(`${where}: no ${kind} toast`); });
+          eq(await text(page, `#toasts .toast.${kind} span`), line, where);
+          await page.locator(`#toasts .toast.${kind} .toast-dismiss`).click();
+        };
+        // The list on the page is older than the server: another vault is the one sending now.
+        server.sending = 'another-vault';
+        await press();
+        await toastSays('err', 'Could not pause and close: nothing was paused or closed: "design-preview" is not the vault that is sending in the background. Look at the vault list again.', 'pause and close, stale list: the server\'s refusal is shown');
+        same(server.posts, [{ name: 'design-preview' }], 'pause and close, stale list: the request names the row that was pressed');
+        // The list is right: the toast names the vault the server says it closed.
+        server.sending = 'design-preview';
+        await press();
+        await toastSays('ok', '"design-preview (as the server names it)" paused and closed.', 'pause and close: the toast names the vault the server closed');
+        same(server.posts, [{ name: 'design-preview' }, { name: 'design-preview' }], 'pause and close: the request names the row that was pressed');
       }
       // first-box-run 13: the charts on the Plan step fit their column. Measured, not counted:
       // no chart box scrolls sideways, every panel and its marker label stay inside the card,
@@ -3351,6 +3937,459 @@ async function runJob(browser, job) {
         }
         await page.setViewportSize({ width: 1440, height: 1000 });
       }
+      // key-exposure 04 (ADR 0001): a send that holds three coins of one address. Every coin and the
+      // right total and fee on the plan's picture, the signing panel and the Inspector; the plan's
+      // own check says why they are together; the texts about it say "coins".
+      if (job.checkSeveralCoins) {
+        const kind = job.checkSeveralCoins, flat = async sel => (await page.locator(sel).first().innerText()).replace(/\s+/g, ' ').trim();
+        const pictured = async (at, name) => {
+          for (const width of [1440, 390]) {
+            await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+            await page.locator(at).first().scrollIntoViewIfNeeded();
+            const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+            check(over <= 1, `several coins, ${name} @ ${width}px: the page scrolls sideways by ${over}px`);
+            if (SHOTS) await page.screenshot({ path: path.join(dir, `several-coins-${name}-${width}.png`), fullPage: !/inspector/.test(name), animations: 'disabled' });
+          }
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        };
+        if (screen === 'plan') {
+          await page.getByRole('button', { name: 'Saved review', exact: true }).click();
+          await page.getByText(/^Saved plan refreshed/).waitFor({ timeout: 5000 });
+          const checks = await page.locator('#p-checks').innerText();
+          if (kind === 'mixed') {
+            check(checks.includes('1 transaction would combine coins of different addresses'), `several coins, mixed: the plan's check: ${checks}`);
+          } else {
+            check(checks.includes('coins on one address move together; coins on different addresses never do'), `several coins: the plan's check: ${checks}`);
+            check(!checks.includes('one coin per transaction'), `several coins: "one coin per transaction" is on the page: ${checks}`);
+            const amount = await flat('#p-amount-l');
+            const { txs, coins } = fx.expect.review; // 4 and 6 in the draft, 3 and 5 in the plan ready to start
+            check(amount.includes(`in ${coins} coins`) && !amount.includes('one coin per transaction'), `several coins: under the amount (${txs} transactions, ${coins} coins): ${amount}`);
+            check((await flat('#p-outs-l')).includes('per transaction'), `several coins: under the outputs: ${await flat('#p-outs-l')}`);
+          }
+          await page.locator('#p-flows').evaluate(el => { for (let d = el.closest('details'); d; d = d.parentElement.closest('details')) d.open = true; });
+          await page.locator('#p-flows tr.c-row[data-tx="2"]').click();
+          const row = page.locator('#p-flows tr.c-row[data-tx="2"] + tr.c-detail');
+          same(await row.locator('.fn.in .mono').evaluateAll(els => els.map(e => e.title)), THREE_COINS, 'several coins: the coins on the picture');
+          same(await row.locator('.fn.in [data-sats]').evaluateAll(els => els.map(e => +e.dataset.sats)), [600000, 300000, 120000], 'several coins: their amounts');
+          same(await row.locator('.fn.fee [data-sats]').evaluateAll(els => els.map(e => +e.dataset.sats)), [202], 'several coins: the fee');
+          same(await row.locator('svg[aria-label]').evaluateAll(els => els.map(e => e.getAttribute('aria-label'))), ['3 inputs to 2 outputs and the fee'], 'several coins: the name of the picture');
+          check((await flat('#p-flows tr.c-row[data-tx="2"]')).includes('3 → 2'), `several coins: the row: ${await flat('#p-flows tr.c-row[data-tx="2"]')}`);
+          await pictured('#p-flows tr.c-row[data-tx="2"]', `plan-${kind}`);
+        }
+        if (screen === 'sign') {
+          const panel = '#sign-now .signing-now[data-signing-state="confirm"]', V = SIGNING_THREE_COINS;
+          await page.locator('#sign-tab-usb').click();
+          await page.locator('#sign-all-hw').click();
+          await page.locator(panel).waitFor({ timeout: 5000 });
+          const said = await flat(panel);
+          check(said.includes('Inputs · the coins being spent'), `several coins, signing: the heading: ${said}`);
+          for (const c of V.inputs) eq(await count(page, `${panel} [title="${c.outpoint}"]`), 1, `several coins, signing: the coin ${c.outpoint}`);
+          eq(await page.locator(panel).getByRole('img', { name: V.inputs[0].address, exact: true }).count(), 3, 'several coins, signing: the address, once per coin');
+          same(await page.locator(`${panel} [data-sats]`).evaluateAll(els => els.map(e => +e.dataset.sats)), [61204, 58411, 46222, 103, 165940, 100000, 40000, 25940], 'several coins, signing: outputs, fee, total, then each coin');
+          await pictured(panel, 'signing');
+        }
+        if (screen === 'start') {
+          check((await flat('#pf-signed-amt')).includes('5 coins in 3 transactions'), `several coins, start: under the amount: ${await flat('#pf-signed-amt')}`);
+          await pictured('#pf-signed-amt', 'start');
+        }
+        if (screen === 'timeline') {
+          const id = fx.expect.addressUsed.id;
+          await page.locator(`#viz-chart .viz-row[data-tx="${id}"]`).click();
+          await page.waitForSelector('#tx-inspector:not(.hidden)', { state: 'visible' });
+          check((await flat('#tx-inspector-flow')).includes('Where the coins go'), `several coins, Inspector: the heading: ${await flat('#tx-inspector-flow')}`);
+          for (let i = 0; i < 3; i++) {
+            await page.locator(`#tx-inspector-flow [data-flow-node="in-${i}"]`).click();
+            const card = await flat('#tx-flow-detail');
+            check(card.includes(`Input ${i + 1} of 3`) && card.includes(THREE_COINS[i]), `several coins, Inspector: coin ${i + 1}: ${card}`);
+          }
+          const banner = await flat('#tx-inspector-banner');
+          check(banner.includes('could link these coins to that payment') && banner.includes('Its coins stay in the old wallet') && !/this coin|its coin\b/i.test(banner), `several coins, Inspector: the stopped send's text: ${banner}`);
+          await pictured('#tx-inspector-flow', 'inspector');
+          await page.keyboard.press('Escape');
+        }
+        if (screen === 'overview' && kind === 'stopped') {
+          const row = await flat('#dash-todo');
+          check(row.includes('link these coins to that payment on-chain') && !row.includes('this coin'), `several coins, Overview: the stopped send's text: ${row}`);
+        }
+      }
+      // key-exposure 07: the switch "Send key-visible coins first".
+      if (job.checkKeyFirst && screen === 'plan') {
+        const { kind, theme, asked } = job.checkKeyFirst, where = `key-visible first, ${kind} (${theme})`;
+        const box = page.locator('#key-first-box'), sw = page.getByRole('checkbox', { name: /^Send key-visible coins first/ });
+        const flat = async sel => (await page.locator(sel).first().innerText()).replace(/\s+/g, ' ').trim();
+        const settle = () => page.waitForTimeout(700); // past the 350 ms the page waits before it asks for an estimate
+        const pictured = async name => {
+          for (const w of [1440, 1024, 390]) {
+            await page.setViewportSize({ width: w, height: w === 390 ? 844 : 1000 });
+            const g = await page.evaluate(() => {
+              const b = document.getElementById('key-first-box').getBoundingClientRect(), c = document.querySelector('.plan-pace-card').getBoundingClientRect();
+              return { inside: b.width > 0 && b.left >= c.left && b.right <= c.right && b.bottom <= c.bottom, h: Math.round(b.height), over: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+            });
+            eq(g.inside, true, `${where} @ ${w}px: the switch is inside the Pace card`);
+            check(g.h >= 44, `${where} @ ${w}px: the switch is ${g.h}px tall`);
+            check(g.over <= 1, `${where} @ ${w}px: the page scrolls sideways (${g.over}px)`);
+            await box.scrollIntoViewIfNeeded();
+            await shot(`key-first-${name}-${theme}`, w);
+          }
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        };
+        const calm = async () => {
+          const c = await box.evaluate(el => [...el.querySelectorAll('.h3,.sub')].map(x => getComputedStyle(x).color));
+          check(c.length === 2 && !c.some(x => [TONES[theme].failed, TONES[theme].needsYou].includes(x)), `${where}: no alarm colour on the switch: ${c}`);
+        };
+        await page.locator('#plan-mode-cfg').click();
+        await page.locator('.plan-pace-card').waitFor({ timeout: 5000 });
+        if (kind === 'none') {
+          await settle();
+          eq(await box.isVisible(), false, `${where}: no switch without such coins`);
+          check(asked.preview.length > 0 && asked.preview.every(b => !('key_visible_first' in b)), `${where}: the estimate is asked for as before`);
+        }
+        if (kind === 'choose') {
+          await settle();
+          eq((await box.innerText()).replace(/\s+/g, ' ').trim(), 'Send key-visible coins first Gets them off visible keys sooner. The order can hint that these sends belong together.', `${where}: the switch and its cost`);
+          eq(await sw.isChecked(), false, `${where}: off by default`);
+          check(asked.preview.length > 0 && asked.preview.every(b => !b.key_visible_first), `${where}: the first estimate has it off`);
+          eq((await flat('#plan-choice-summary')).includes('key-visible coins first'), false, `${where}: the estimate names no switch that is off`);
+          await calm();
+          await pictured('off');
+          const from = asked.preview.length;
+          await sw.check(); await settle();
+          check(asked.preview.length > from && asked.preview.slice(from).every(b => b.key_visible_first === true), `${where}: a new estimate with it on`);
+          check((await flat('#plan-choice-summary')).includes(' · key-visible coins first'), `${where}: the estimate says it: ${await flat('#plan-choice-summary')}`);
+          await pictured('on');
+          // Coin 1 is Key visible, coin 3 Not known, the others Key hidden.
+          if (!(await page.locator('#coins-disclosure').evaluate(el => el.open))) await page.locator('#coins-disclosure > summary').click();
+          const coin = n => page.locator('#utxo-list tbody input.pick').nth(n - 1);
+          await coin(1).uncheck();
+          eq(await box.isVisible(), true, `${where}: a Not known coin is enough for the switch`);
+          await coin(3).uncheck();
+          eq(await box.isVisible(), false, `${where}: no such coin selected, no switch`);
+          const gone = asked.preview.length; await settle();
+          check(asked.preview.length > gone && asked.preview.slice(gone).every(b => !b.key_visible_first), `${where}: and the estimate is asked for as if it were off`);
+          eq((await flat('#plan-choice-summary')).includes('key-visible coins first'), false, `${where}: nor does the estimate say it`);
+          await page.locator('#generate-plan').click();
+          await page.waitForTimeout(300);
+          eq(asked.generate.length, 1, `${where}: a plan is asked for`);
+          eq(!!asked.generate[0].key_visible_first, false, `${where}: the plan is made as if it were off`);
+          await coin(1).check();
+          await sw.check(); await settle();
+          await page.locator('#generate-plan').click();
+          await page.waitForTimeout(300);
+          eq(asked.generate[1] && asked.generate[1].key_visible_first, true, `${where}: the plan is made with it on`);
+        }
+        // key-exposure 11: with a Taproot destination the coins do not get off visible keys.
+        if (kind === 'taproot') {
+          await settle();
+          eq((await box.innerText()).replace(/\s+/g, ' ').trim(), 'Send key-visible coins first Moves them from their old addresses sooner; the new coins are on Taproot, so their keys are visible too. The order can hint that these sends belong together.', `${where}: the switch and its cost`);
+          await calm();
+          await pictured('taproot');
+        }
+        if (kind === 'accounts') {
+          const account = n => page.locator('#plan-scope').getByRole('checkbox', { name: new RegExp(`account ${n} `) });
+          eq(await box.isVisible(), true, `${where}: account 1 has a key-visible coin`);
+          await account(1).uncheck();
+          eq(await box.isVisible(), false, `${where}: no switch while that account is left out`);
+          await account(1).check();
+          eq(await box.isVisible(), true, `${where}: and back`);
+        }
+        // A saved plan: the switch stands as the plan was made and cannot be moved.
+        if (kind === 'saved-on' || kind === 'saved-off' || kind === 'saved-older') {
+          if (kind === 'saved-older') eq(await box.isVisible(), false, `${where}: a plan from before the switch shows none`);
+          else {
+            eq(await sw.isChecked(), kind === 'saved-on', `${where}: as the plan was made`);
+            eq(await sw.isDisabled(), true, `${where}: locked with the plan`);
+          }
+          if (kind === 'saved-on') await pictured('locked');
+          await page.getByRole('button', { name: 'Saved review', exact: true }).click();
+          await page.getByText(/^Saved plan refreshed/).waitFor({ timeout: 5000 });
+          eq((await flat('#plan-lock-meta')).includes(' · key-visible coins first'), kind === 'saved-on', `${where}: Saved review: ${await flat('#plan-lock-meta')}`);
+          if (kind === 'saved-on') for (const w of [1440, 390]) {
+            await page.setViewportSize({ width: w, height: w === 390 ? 844 : 1000 });
+            check(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth) <= 1, `${where} @ ${w}px: Saved review scrolls sideways`);
+            await shot(`key-first-review-${theme}`, w);
+          }
+        }
+      }
+      // key-exposure 09: when the last key-visible coin usually leaves, on the estimate and the saved plan.
+      if (job.checkKeyLeaves && screen === 'plan') {
+        const { kind, theme } = job.checkKeyLeaves, where = `key-visible leaves, ${kind} (${theme})`;
+        const flat = async sel => (await page.locator(sel).first().innerText()).replace(/\s+/g, ' ').trim();
+        const says = async sel => ((await flat(sel)).match(/Last key-visible coin[^.]*\./) || [null])[0];
+        const pictured = async (name, sel) => {
+          for (const w of [1440, 1024, 390]) {
+            await page.setViewportSize({ width: w, height: w === 390 ? 844 : 1000 });
+            check(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth) <= 1, `${where} @ ${w}px: the page scrolls sideways`);
+            if (await page.locator(sel).isVisible()) await page.locator(sel).scrollIntoViewIfNeeded();
+            await shot(`key-leaves-${name}-${theme}`, w);
+          }
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        };
+        await page.locator('#plan-mode-cfg').click();
+        if (kind === 'choose') {
+          const est = '#dial-preview', settle = () => page.waitForTimeout(700); // past the 350 ms before a new estimate
+          await page.locator(`${est} .est-hero`).waitFor({ timeout: 5000 });
+          eq(await says(est), 'Last key-visible coin leaves in about 25 hours.', `${where}: pace 5`);
+          eq(await page.locator('#plan-dock-detail').evaluate(el => el.textContent.includes('Last key-visible coin leaves in about 25 hours.')), true, `${where}: the phone's estimate says it too`);
+          const tone = await page.locator(`${est} .est-key`).evaluate(el => getComputedStyle(el).color);
+          eq(tone, INKS[theme].stone, `${where}: a quiet line`);
+          await pictured('estimate', est);
+          await page.locator('#dial').fill('10');
+          eq(await says(est), 'Last key-visible coin leaves in about 2 days.', `${where}: pace 10`);
+          await page.locator('#dial').fill('1');
+          eq(await says(est), 'Last key-visible coin leaves in about 5 hours.', `${where}: pace 1`);
+          await page.locator('#dial').fill('5');
+          await page.getByRole('checkbox', { name: /^Send key-visible coins first/ }).check(); await settle();
+          eq(await says(est), 'Last key-visible coin leaves in about 10 hours.', `${where}: with the switch on`);
+          eq(await page.locator('#dial').inputValue(), '5', `${where}: the pace is never changed by itself`);
+          // Coin 1 is the only Key visible one.
+          if (!(await page.locator('#coins-disclosure').evaluate(el => el.open))) await page.locator('#coins-disclosure > summary').click();
+          await page.locator('#utxo-list tbody input.pick').first().uncheck(); await settle();
+          await page.locator(`${est} .est-hero`).waitFor({ timeout: 5000 });
+          eq(await says(est), null, `${where}: no such coin selected, no line`);
+          eq(await page.locator('#plan-dock-detail').evaluate(el => el.textContent.includes('key-visible coin')), false, `${where}: nor on the phone's estimate`);
+        } else {
+          const want = kind === 'saved' ? 'Last key-visible coin leaves in about 50 minutes.' : null;
+          await page.locator('#plan-saved-figures').waitFor({ timeout: 5000 });
+          eq(await says('#plan-estimate-rail'), want, `${where}: the saved plan's figures`);
+          if (want) await pictured('saved', '#plan-saved-figures');
+          await page.getByRole('button', { name: 'Saved review', exact: true }).click();
+          await page.getByText(/^Saved plan refreshed/).waitFor({ timeout: 5000 });
+          eq(await says('#p-pace'), want && 'Last key-visible coin usually leaves in about 50 minutes.', `${where}: the Usual range card`);
+          if (want) await pictured('review', '#p-pace');
+        }
+      }
+      // key-exposure 09: what the finished plan did for key-visible coins.
+      if (job.checkKeyResult && screen === 'start') {
+        const { kind, theme, want } = job.checkKeyResult, where = `key-visible result, ${kind} (${theme})`;
+        const box = page.locator('#done-key-visible');
+        const read = async () => ({
+          says: (await box.locator('p').allInnerTexts()).map(x => x.replace(/\s+/g, ' ').trim()),
+          coins: await box.locator('li').evaluateAll(els => els.map(el => [el.querySelector('.entity-value').title, [...el.childNodes].filter(n => !(n.classList && n.classList.contains('entity-ref'))).map(n => n.textContent).join('').replace(/\s+/g, ' ').trim()])),
+        });
+        if (!want) eq(await box.count() ? await box.isVisible() : false, false, `${where}: nothing is said`);
+        else {
+          same(await read(), want, where);
+          const body = (await page.locator('#wz-done').evaluate(el => el.textContent)).replace(/\s+/g, ' ');
+          check(!/quantum|keys? (is|are) hidden|Key hidden/i.test(body), `${where}: no claim that a key is hidden`);
+          if (kind === 'taproot') check(!/off visible keys/i.test(body), `${where}: nothing says the value is off visible keys`);
+          const colors = await box.evaluate(el => [el, ...el.querySelectorAll('p,li')].map(x => getComputedStyle(x).color));
+          check(!colors.some(c => [TONES[theme].failed, TONES[theme].needsYou].includes(c)), `${where}: no alarm colour: ${colors}`);
+          for (const w of [1440, 1024, 390]) {
+            await page.setViewportSize({ width: w, height: w === 390 ? 844 : 1000 });
+            const over = await page.evaluate(() => { const b = document.getElementById('done-key-visible'); return [document.documentElement.scrollWidth - document.documentElement.clientWidth, b.scrollWidth - b.clientWidth]; });
+            check(over.every(x => x <= 1), `${where} @ ${w}px: it does not fit (${over})`);
+            await box.scrollIntoViewIfNeeded();
+            await shot(`key-result-${kind}-${theme}`, w);
+          }
+          await page.setViewportSize({ width: 1440, height: 1000 });
+          if (kind === 'many') {
+            eq(await box.locator('li').nth(5).isVisible(), false, `${where}: past five coins the rest is folded`);
+            await box.locator('summary').click();
+            eq(await box.locator('li').nth(6).isVisible(), true, `${where}: and opens`);
+          }
+        }
+      }
+      // key-exposure 05 (ADR 0001): what the page says about coins on one address, before and after
+      // a plan exists. Five coins, two of them on one address: four transactions.
+      if (job.checkAddressGroups) {
+        const kind = job.checkAddressGroups, theme = job.context.colorScheme, flat = async sel => (await page.locator(sel).first().innerText()).replace(/\s+/g, ' ').trim();
+        const TOGETHER = 'coins on one address move together', APART = /coins on different addresses never do/i;
+        const oneCoin = async (sel, at) => {
+          const said = await page.locator(sel).first().evaluate(el => el.textContent.replace(/\s+/g, ' '));
+          check(!/one coin (per transaction|each)|own transaction|never combined|single-input|one old coin(?! )/i.test(said), `address groups, ${at}: still says every coin moves alone: ${(said.match(/.{40}(one coin (per transaction|each)|own transaction|never combined|single-input|one old coin(?! )).{20}/i) || [''])[0]}`);
+        };
+        const pictured = async name => {
+          for (const width of [1440, 768, 390]) {
+            await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+            const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+            check(over <= 1, `address groups, ${name} @ ${width}px: the page scrolls sideways by ${over}px`);
+            await shot(`address-groups-${name}-${theme}`, width);
+          }
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        };
+        if (screen === 'plan' && kind === 'configure') {
+          await page.locator('#dial-preview .est-hero').waitFor({ timeout: 5000 });
+          check((await flat('.plan-coins-card .ch')).includes(TOGETHER), `address groups: the Coins card: ${await flat('.plan-coins-card .ch')}`);
+          const est = await flat('#dial-preview');
+          check(est.includes('Transactions 4') && est.includes(TOGETHER) && APART.test(est), `address groups: the estimate counts sends: ${est}`);
+          check(/Outputs \d+ 1 to 4 per transaction/.test(est), `address groups: outputs in the estimate: ${est}`);
+          const limits = await page.locator('#dial-limits-fold').evaluate(el => el.textContent.replace(/\s+/g, ' '));
+          check(limits.includes('Coins on one address move together; coins on different addresses never do, at any setting.'), `address groups: what pace trades: ${limits}`);
+          check((await flat('#plan-shape-card')).includes('The coins of one address arrive as one.'), `address groups: the output shape: ${await flat('#plan-shape-card')}`);
+          await page.locator('#phone-row-shape').waitFor({ state: 'attached' });
+          const badge = page.locator('#utxo-list .pill', { hasText: /^2 coins on this address$/ }).first();
+          eq(await badge.getAttribute('title'), 'Coins on one address move together, in one transaction. Their shared address already links them.', 'address groups: the badge of a shared address');
+          await oneCoin('#plan-configure-view', 'Configure');
+          await oneCoin('#old-multi-help', 'which multisig wallets can be imported');
+          await pictured('configure');
+        }
+        if (screen === 'plan' && kind === 'notes') {
+          await page.getByRole('button', { name: 'Saved review', exact: true }).click();
+          await page.getByText(/^Saved plan refreshed/).waitFor({ timeout: 5000 });
+          same(await page.locator('#plan-notes .plan-note').evaluateAll(els => els.map(el => {
+            const c = el.cloneNode(true); c.querySelectorAll('details').forEach(d => d.remove());
+            return [el.dataset.level, c.textContent.replace(/\s+/g, ' ').trim()];
+          })), [
+            ['warn', '2 coins were left out as uneconomical. At 2 sat/vB each would lose too much to fees, so 2,600 sats were left on the source wallet. 1 of them shares an address with coins this plan moves.'],
+            ['warn', '1 unconfirmed coin was set aside. 300,000 sats. A coin is planned only once a block includes it. After that, sync the source wallet and it can go into a later plan. It shares an address with coins this plan moves.'],
+            ['info', '2 coins on an address this plan spends from were not in the plan. 410,000 sats stayed on the source wallet. Coins on one address usually move together: spending from an address shows its public key.'],
+          ], 'address groups: the notes');
+          await page.locator('#plan-notes .plan-note[data-level="info"] summary').click();
+          same(await page.locator('#plan-notes details[open] .entity-value').evaluateAll(els => els.map(el => el.title)), ['e'.repeat(64) + ':0', 'f'.repeat(64) + ':2'], 'address groups: the coins not in the plan are named');
+          same(await page.locator('#p-checks .plan-check').first().evaluate(el => [el.classList.contains('no'), el.textContent.trim()]), [false, 'coins on one address move together; coins on different addresses never do'], 'address groups: the check of a plan of one-coin sends');
+          await pictured('notes');
+        }
+        // Two coins of one address in two sends: a plan an older version made ('apart', with its
+        // 'apart-manual' and 'apart-started' forms), or a group split for its size ('split').
+        if (screen === 'plan' && ['apart', 'apart-manual', 'apart-started', 'split'].includes(kind)) {
+          await page.getByRole('button', { name: 'Saved review', exact: true }).click();
+          await page.getByText(/^Saved plan refreshed/).waitFor({ timeout: 5000 });
+          same(await page.locator('#p-checks .plan-check').first().evaluate(el => [el.classList.contains('no'), el.textContent.trim()]), {
+            apart: [true, 'coins of one address leave in different transactions'],
+            'apart-manual': [true, 'coins of one address leave in different transactions'],
+            'apart-started': [false, 'coins on different addresses never share a transaction'],
+            split: [false, 'coins of one address are split only where one transaction would be too big; coins on different addresses never share one'],
+          }[kind], `address groups: the check of a plan (${kind})`);
+          const note = page.locator('#plan-apart'), NOTE = 'This plan sends coins of one address at different times. Redraw to move them together.';
+          eq(await note.isVisible(), kind.startsWith('apart') && kind !== 'apart-started', `address groups: the Redraw note (${kind})`);
+          eq(await page.locator('#plan-body [data-redraw]').count(), kind === 'apart' ? 1 : 0, `address groups: one Redraw button at most (${kind})`);
+          if (kind === 'apart') {
+            check((await flat('#plan-apart')).startsWith(NOTE), `address groups: the note: ${await flat('#plan-apart')}`);
+            const rows = await note.getByRole('button', { name: 'Redraw', exact: true }).evaluate(b => { const mid = r => r.top + r.height / 2, t = document.createRange(); t.selectNodeContents(b.lastChild); return Math.abs(mid(b.querySelector('svg').getBoundingClientRect()) - mid(t.getBoundingClientRect())); });
+            check(rows <= 3, `address groups: the note's button has its icon beside its words (${rows}px apart)`);
+            await note.getByRole('button', { name: 'Redraw', exact: true }).click();
+            eq(await text(page, '#dlg-yes'), 'Redraw plan', 'address groups: the note\'s button asks as Redraw does');
+            await page.locator('#dlg-no').click();
+          }
+          if (kind === 'apart-manual') eq(await flat('#plan-apart'), 'This plan sends coins of one address at different times. It was made with a manual fee range, which is not saved with the plan: to move them together, use Edit plan… and create with your range.', 'address groups: the note of a plan with a manual fee range');
+          await pictured(kind === 'apart' ? 'older-plan' : kind);
+        }
+        if (screen === 'start' && kind === 'notes') {
+          check((await flat('#pf-signed-amt')).includes('3 coins in 3 transactions'), `address groups, start: under the amount: ${await flat('#pf-signed-amt')}`);
+        }
+        if (screen === 'help') {
+          check((await flat('#help-hide')).includes('Each transaction spends the coins of one old address, most often a single coin.'), `address groups, Help: ${await flat('#help-hide')}`);
+          await oneCoin('#s-help', 'Help');
+          // key-exposure 11: the three labels in the glossary's words, the check's limits, both costs.
+          await page.locator('.help-toc').getByRole('link', { name: 'Visible and hidden keys', exact: true }).click();
+          const keys = page.getByRole('region', { name: 'Visible and hidden keys', exact: true }), said = (await keys.innerText()).replace(/\s+/g, ' ');
+          for (const words of [
+            'Key visible. The coin’s address has been spent from before (for a multisig, its script was shown), or the address is Taproot, which shows its key on arrival.',
+            'Key hidden. No spend from the coin’s address was found, so the chain shows only a hash of its key until the coin is spent.',
+            'Key exposure not known. The exposure check did not finish for this coin.',
+            'forks such as Bitcoin Cash, an xpub you shared, or a transaction the read server leaves out',
+            'A send with several coins looks different from the plan’s other sends.',
+            'the order can hint that these sends belong together',
+          ]) check(said.includes(words), `Help, visible and hidden keys: "${words}" is missing from: ${said}`);
+          check(!/\bsafe|protected|secure|quantum/i.test(said), `Help, visible and hidden keys: a word the glossary avoids: ${said}`);
+          for (const width of [1440, 768, 390]) {
+            await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+            check(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth) <= 1, `Help @ ${width}px: the page scrolls sideways`);
+            await keys.scrollIntoViewIfNeeded();
+            await shot(`help-visible-keys-${theme}`, width);
+          }
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        }
+      }
+      // key-exposure 06: ticking works by address. Coins 1, 3 and 6 share one, and so does coin 4,
+      // which is in a plan already; 2 and 5 are alone.
+      if (job.checkTickTogether && screen === 'plan') {
+        const { theme, world, previews } = job.checkTickTogether, where = `ticking together (${theme})`;
+        const ops = ns => ns.map(coinFilterOutpoint), headline = () => text(page, '#coins-headline'), bar = () => text(page, '#utxo-sel-bar');
+        const settle = () => page.waitForTimeout(700); // past the 350 ms the page waits before it asks for an estimate
+        const box = n => page.getByRole('checkbox', { name: `Select coin ${coinFilterOutpoint(n)}`, exact: true });
+        const is = async (want, sum, what) => {
+          eq(await headline(), `${want.length} of 5 available coins selected · ${sum} BTC`, `${where}: ${what}`);
+          same(await page.locator('#utxo-list tbody input.pick').evaluateAll(els => els.filter(el => el.checked).map(el => el.dataset.op)), ops(want), `${where}: ${what}: the ticked rows`);
+          const on = sel => page.locator(sel).evaluateAll(els => els.filter(el => el.getAttribute('aria-pressed') === 'true').map(el => el.dataset.op));
+          same(await on('#coin-chart g.coin'), ops(want), `${where}: ${what}: the chart`);
+        };
+        const SAID = 'These 3 coins share an address, so they move together.', CUSTOM = 'Custom selection. Hidden or filtered-out coins keep their selection state.';
+        await page.locator('#plan-mode-cfg').click();
+        if (!(await page.locator('#coins-disclosure').evaluate(el => el.open))) await page.locator('#coins-disclosure > summary').click();
+        const asked = previews.length;
+        await box(6).uncheck();
+        await is([2, 5], '0.03700000', 'unticking one unticks its address');
+        eq(await bar(), `${SAID} ${CUSTOM}`, `${where}: the line says why`);
+        await newEstimate(previews, asked);
+        await settle();
+        for (const b of previews.slice(asked)) same([...b.selected_outpoints].sort(), ops([2, 5]), `${where}: the coins the estimate is asked for`);
+        check(previews.length > asked, `${where}: no new estimate`);
+        await box(3).check();
+        await is([1, 2, 3, 5, 6], '0.11100000', 'ticking one ticks its address');
+        eq(await bar(), `${SAID} ${CUSTOM}`, `${where}: the line, after a tick`);
+        await page.locator(`#coin-chart g.coin[data-op="${coinFilterOutpoint(1)}"]`).click();
+        await is([2, 5], '0.03700000', 'a bar of the chart does the same');
+        await page.mouse.move(0, 0); // the bar's tooltip goes
+        for (const w of [1440, 1024, 390]) {
+          await page.setViewportSize({ width: w, height: w === 390 ? 844 : 1000 });
+          if (!(await page.locator('#utxo-sel-bar').isVisible())) await page.locator('#phone-row-coins').click();
+          const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+          check(over <= 1, `${where} @ ${w}px: the page scrolls sideways (${over}px)`);
+          await shot(`tick-together-${theme}`, w);
+        }
+        await page.setViewportSize({ width: 1440, height: 1000 });
+        await page.locator(`#coin-preview-bars .cb[data-op="${coinFilterOutpoint(3)}"]`).click();
+        await is([1, 2, 3, 5, 6], '0.11100000', 'so does a bar at the top of the card');
+        await box(2).uncheck();
+        await is([1, 3, 5, 6], '0.08100000', 'a coin alone on its address goes alone');
+        eq(await bar(), CUSTOM, `${where}: nothing to explain for a coin alone on its address`);
+        // Far down the list the line at the top of the card is out of view: the page says it where the user is.
+        await page.setViewportSize({ width: 1440, height: 420 });
+        await box(6).scrollIntoViewIfNeeded();
+        await page.locator('#coin-chart').scrollIntoViewIfNeeded();
+        await page.locator(`#coin-chart g.coin[data-op="${coinFilterOutpoint(6)}"]`).click();
+        eq(await page.locator('#toasts .toast', { hasText: SAID }).count(), 1, `${where}: the line where the user is, when the card's own is out of view`);
+        await page.setViewportSize({ width: 1440, height: 1000 });
+        await is([5], '0.00700000', 'the far bar unticks its address');
+        // The size filter finds coins 2 and 3; coin 3 brings 1 and 6.
+        const from = page.getByLabel('Size from', { exact: true }), only = page.getByRole('button', { name: /^Select only th/ });
+        await from.fill('0.015');
+        await page.getByLabel('to', { exact: true }).fill('0.03');
+        eq(await text(page, '#coin-match-say'), '2 coins match · 0.05000000 BTC · 0 of them selected now · 2 more coins on their addresses move with them', `${where}: what the filter found`);
+        eq(await only.innerText(), 'Select only these 4', `${where}: the button counts what it selects`);
+        await shot(`tick-together-filter-${theme}`, 1440);
+        await only.click();
+        eq(await headline(), '4 of 5 available coins selected · 0.10400000 BTC', `${where}: exactly those four`);
+        eq(await bar(), 'Selected by size, 0.015 to 0.03 BTC, with the other coins on their addresses. The other coin stays on the source wallet.', `${where}: the summary says how`);
+        await page.getByRole('button', { name: 'Remove from selection', exact: true }).click();
+        eq(await headline(), '0 of 5 available coins selected · 0.00000000 BTC', `${where}: removing takes the whole address out`);
+        await page.locator('#pick-all').check();
+        eq(await headline(), '4 of 5 available coins selected · 0.10400000 BTC', `${where}: the box in the header ticks whole addresses`);
+        await page.getByRole('button', { name: 'Clear filter', exact: true }).click();
+        // The key-visible coins are the shared address's; its planned coin is never selected.
+        await page.getByRole('button', { name: 'Select only key-visible coins', exact: true }).click();
+        await is([1, 3, 6], '0.07400000', 'only the key-visible coins');
+        eq(await bar(), 'Only key-visible coins are selected. The other 2 coins stay on the source wallet.', `${where}: their summary`);
+        // A deposit on a selected address joins it; one on an address left out stays out.
+        const coin = (n, like, amount_sats) => ({ ...world.coins[like - 1], outpoint: coinFilterOutpoint(n), amount_sats, planned: false });
+        world.coins = [...world.coins, coin(7, 1, 300000), coin(8, 2, 200000)];
+        await page.getByRole('button', { name: 'Sync source wallet', exact: true }).click();
+        await page.waitForFunction(() => document.getElementById('coins-headline').textContent.includes('of 7 '), null, { timeout: 8000 });
+        eq(await headline(), '4 of 7 available coins selected · 0.07700000 BTC', `${where}: a new coin joins its address`);
+      }
+      // key-exposure 06: a send of many coins says that signing may be slow, before the device is
+      // asked and while it is; a smaller one does not.
+      if (job.checkLargeGroup && screen === 'sign') {
+        const theme = job.context.colorScheme, NOTE = `This send spends ${job.checkLargeGroup.coins} coins. Signing on the device may be slow.`, said = page.locator('#sign-open').getByText(NOTE, { exact: true });
+        const large = job.checkLargeGroup.note;
+        await page.locator('#sign-list tr.c-row[data-tx="1"]').click();
+        await page.waitForTimeout(400);
+        eq(await said.count(), large ? 1 : 0, `large group (${job.checkLargeGroup.coins}, ${theme}): the note before signing`);
+        if (large) {
+          await page.locator('#sign-tab-usb').click();
+          await page.locator('#sign-all-hw').click();
+          await page.locator('#sign-now .signing-now[data-signing-state="confirm"]').waitFor({ timeout: 5000 });
+          eq(await said.count(), 1, `large group (${theme}): the note while the device is asked, once`);
+          for (const width of [1440, 1024, 390]) {
+            await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+            const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+            check(over <= 1, `large group @ ${width}px: the page scrolls sideways (${over}px)`);
+            await shot(`large-group-${theme}`, width);
+          }
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        }
+      }
       if (job.checkReviewRows && screen === 'plan') {
         const cfg = job.checkReviewRows, at = w => `saved review rows (${cfg.kind}, ${cfg.theme}) @ ${w}px`;
         await page.getByRole('button', { name: 'Saved review', exact: true }).click();
@@ -3367,6 +4406,955 @@ async function runJob(browser, job) {
           await shot(`review-rows-${cfg.kind}-${cfg.theme}`, width);
         }
         await page.setViewportSize({ width: 1440, height: 1000 });
+      }
+      // hover-dollar-values 01: the signing queue's Amount and Fee carry the dollar value as the
+      // browser's own hover text. Dollar values are switched in Settings, as a user does it, with
+      // the server's answer held until the signing queue is in view again: the queue is then
+      // drawn again without a reload.
+      if (job.checkHoverDollars && screen === 'sign') {
+        const cfg = job.checkHoverDollars, row = '#sign-list tr.c-row[data-tx="1"]';
+        const amt = `${row} [data-sats="165940"]`, fee = `${row} [data-sats="103"]`;
+        const titles = async () => [await page.locator(amt).getAttribute('title'), await page.locator(fee).getAttribute('title')];
+        eq(await count(page, amt), 1, 'hover dollars: the Amount of row 1 is drawn as an amount');
+        eq(await count(page, fee), 1, 'hover dollars: the Fee of row 1 is drawn as an amount');
+        eq(await text(page, amt), '0.00165940 BTC', 'hover dollars: the Amount reads as before');
+        eq(await text(page, fee), '103 sats', 'hover dollars: the Fee reads as before');
+        if (cfg.testNetwork) {
+          // A price is saved (80,000), and the server answers none for test coins.
+          same(await titles(), [null, null], 'hover dollars: no hover text on a test network');
+          eq(await count(page, '#s-wizard [data-sats][title*="$"]'), 0, 'hover dollars: no amount on the test network signing queue has a dollar hover text');
+        } else {
+          same(await titles(), [null, null], 'hover dollars: no hover text while dollar values are off');
+          const save = async choose => {
+            let release; cfg.gate.hold = new Promise(r => { release = r; });
+            await page.getByRole('button', { name: 'settings', exact: true }).click();
+            await choose();
+            await page.locator('#settings-price').getByRole('button', { name: 'Save', exact: true }).click();
+            await page.getByRole('button', { name: 'sign', exact: true }).click();
+            await page.locator(amt).waitFor({ timeout: 5000 });
+            return () => { cfg.gate.hold = null; release(); };
+          };
+          const answerOn = await save(async () => { await page.getByRole('radio', { name: /^A price I type/ }).check(); await page.locator('#price-manual').fill('80000'); });
+          same(await titles(), [null, null], 'hover dollars: none yet while the server has not answered');
+          answerOn();
+          await page.locator(`${amt}[title]`).waitFor({ timeout: 5000 }).catch(() => {});
+          same(await titles(), ['≈ $133', '≈ $0.08'], 'hover dollars: turned on while the signing queue is open, the Amount and the Fee of row 1');
+          eq(await count(page, `${row} .usd`), 0, 'hover dollars: the row prints no dollar value beside the hover text');
+          for (const [sel, name] of [[amt, 'amount'], [fee, 'fee']]) {
+            await page.locator(sel).hover();
+            await shot(`hover-dollars-sign-queue-${name}-${cfg.theme}`, 1440);
+          }
+          // The price arrived with the signing queue in view. The wallets step, not in view then,
+          // has its dollar values when it is opened.
+          await page.getByRole('button', { name: 'wallets', exact: true }).first().click();
+          await page.locator('#old-headline [data-sats]').waitFor({ timeout: 5000 });
+          await amountsDrawn(page, 'hover dollars: wallets, opened after the price arrived on the signing queue', true);
+          await page.getByRole('button', { name: 'sign', exact: true }).click();
+          await page.locator(amt).waitFor({ timeout: 5000 });
+          const answerOff = await save(async () => { await page.locator('#s-settings input[name="price-mode"][value="off"]').check(); });
+          same(await titles(), ['≈ $133', '≈ $0.08'], 'hover dollars: still there while the server has not answered');
+          answerOff();
+          await page.locator(`${amt}:not([title])`).waitFor({ timeout: 5000 }).catch(() => {});
+          same(await titles(), [null, null], 'hover dollars: turned off while the signing queue is open, the hover text is gone');
+        }
+      }
+      // hover-dollar-values 01: a price that arrives while a screen is in view draws that screen's
+      // amounts again, on every screen that shows amounts. Dollar values are switched on in
+      // Settings with the server's answer held; the screen is opened by its sidebar button and
+      // has no dollar value; the server answers; every amount then has one (hover text or beside).
+      if (job.checkPriceArrives && screen === 'overview') {
+        const cfg = job.checkPriceArrives, inView = '.screen:not(.hidden)';
+        const settings = async (choose, wait) => {
+          await page.getByRole('button', { name: 'settings', exact: true }).click();
+          await choose();
+          await page.locator('#settings-price').getByRole('button', { name: 'Save', exact: true }).click();
+          if (wait) await page.locator('#price-msg').getByText(wait, { exact: true }).waitFor({ timeout: 5000 });
+        };
+        for (const name of cfg.screens) {
+          const where = `price arrives on ${name}`;
+          let release; cfg.gate.hold = new Promise(r => { release = r; });
+          await settings(async () => { await page.getByRole('radio', { name: /^A price I type/ }).check(); await page.locator('#price-manual').fill('80000'); });
+          await page.getByRole('button', { name, exact: true }).first().click({ timeout: 5000 });
+          await page.locator(`${inView} [data-sats]`).first().waitFor({ state: 'attached', timeout: 5000 });
+          await page.waitForTimeout(300);
+          check(await page.locator(`${inView} [data-sats]`).evaluateAll(els => els.some(el => el.getClientRects().length)), `${where}: the screen shows no amount, so the check would say nothing`);
+          await amountsDrawn(page, `${where}, before the server answers`, false);
+          check(!/≈ \$/.test(await page.locator(inView).innerText()), `${where}: a dollar value is shown before the server answered`);
+          // Review 5: a fold the user opened on this screen stays open when the price arrives.
+          const fold = cfg.folds && cfg.folds[name] ? page.locator(cfg.folds[name]) : null;
+          if (fold) { await fold.locator('summary').first().click(); eq(await fold.evaluate(d => d.open), true, `${where}: the fold is open before the price arrives`); }
+          // Review 3: the note about the coin left out says its amount, 50,000 sats.
+          const noteAmount = '#plan-notes-list [data-sats="50000"]';
+          if (cfg.notes && name === 'plan') eq(await page.locator(noteAmount).getAttribute('title'), null, `${where}: the amount in the plan note has no dollar value yet`);
+          cfg.gate.hold = null; release();
+          let last = null;
+          for (let i = 0; i < 25; i++) {
+            try { await amountsDrawn(page, `${where}, after the server answered`, true); last = null; break; } catch (e) { last = e; await page.waitForTimeout(200); }
+          }
+          if (last) throw last;
+          if (fold) eq(await fold.evaluate(d => d.open), true, `${where}: the fold the user opened is still open after the price arrived`);
+          if (cfg.notes && name === 'plan') {
+            eq(await page.locator(noteAmount).getAttribute('title'), '≈ $40.00', `${where}: the amount in the plan note has its dollar value`);
+            // The notes are drawn again when the step is: they keep the price of now, not of when the plan was read.
+            await page.locator('#plan-mode-cfg').click();
+            await page.locator('#plan-mode-rev').click();
+            await page.getByRole('button', { name: 'wallets', exact: true }).first().click();
+            await page.getByRole('button', { name: 'plan', exact: true }).first().click();
+            await page.locator(noteAmount).waitFor({ timeout: 5000 });
+            eq(await page.locator(noteAmount).getAttribute('title'), '≈ $40.00', `${where}: the amount in the plan note still has it after the step is drawn again`);
+          }
+          await settings(async () => { await page.locator('#s-settings input[name="price-mode"][value="off"]').check(); }, 'Dollar values are off.');
+        }
+      }
+      // hover-dollar-values 01: a scan on the Tools screen. A balance already has hover text, the
+      // full count in sats; the dollar value is added to it and does not take its place.
+      if (job.checkHoverTools && screen === 'tools') {
+        const priced = !!fx.priced, cell = '#tool-result tbody tr:first-child td:last-child [data-sats="123456"]';
+        await page.locator('#tool-xpub').fill('synthetic-public-key');
+        await page.locator('#tool-scan-btn').click();
+        await page.locator('#tool-result table').waitFor({ timeout: 5000 });
+        eq(await text(page, cell), '0.00123456 BTC 123,456 sats', 'hover dollars, Tools: a balance reads as before');
+        eq(await page.locator(cell).getAttribute('title'), priced ? '123,456 sats · ≈ $98.76' : '123,456 sats', 'hover dollars, Tools: the hover text of a balance');
+        eq(await page.locator('#tool-result tbody tr:nth-child(2) td:last-child').getAttribute('title'), '0 sats', 'hover dollars, Tools: an empty address keeps its hover text');
+        for (const width of WIDTHS) {
+          await page.setViewportSize({ width, height: width === 1440 ? 1000 : 844 });
+          await amountsDrawn(page, `tools with a scan@${width}`, priced);
+        }
+        await page.setViewportSize({ width: 1440, height: 1000 });
+        if (priced) {
+          // Dollar values turned off in Settings: back on Tools the result is drawn again without them.
+          await page.getByRole('button', { name: 'settings', exact: true }).click();
+          await page.locator('#s-settings input[name="price-mode"][value="off"]').check();
+          await page.locator('#settings-price').getByRole('button', { name: 'Save', exact: true }).click();
+          await page.locator('#price-msg').getByText('Dollar values are off.', { exact: true }).waitFor({ timeout: 5000 });
+          await page.getByRole('button', { name: 'wallet tools', exact: true }).click();
+          eq(await page.locator(cell).getAttribute('title'), '123,456 sats', 'hover dollars, Tools: with dollar values turned off the balance keeps its own hover text only');
+        }
+      }
+      // hover-dollar-values review 1: two vaults opened one after the other in one page, no
+      // reload. The first vault's signing queue (its row 1 moves 0.00165940 BTC) is never shown
+      // in the second, whose own row 1 moves 0.00222222 BTC: not while the second vault's
+      // requests are still unanswered, with a price that arrived when it opened.
+      if (job.checkTwoVaults && screen === 'welcome') {
+        const where = 'two vaults in one page', gate = { hold: null };
+        const second = scenario('signing-in-progress', { now: NOW, network: 'Bitcoin', priceUsd: 80000, queueOf: 6, toPrepare: true, txAmounts: { 1: { amount: 222222, fee: 111 } } });
+        const held = ['/api/plan/detail', '/api/txs'];
+        const { subCtx, subPage, subFx, unlock } = await openSubPage({
+          label: 'two-vaults', scenarioName: 'signing-in-progress', autoUnlock: true,
+          scenarioOpts: { network: 'Bitcoin', priceUsd: 80000, queueOf: 6, toPrepare: true, txAmounts: { 1: { amount: 165940, fee: 103 } } },
+          delays: url => (held.includes(url.pathname) ? gate.hold : null),
+        });
+        try {
+          const nav = name => subPage.getByRole('button', { name, exact: true }).first();
+          // What the screen in view says, and what the signing queue says.
+          const inView = () => subPage.locator('.screen:not(.hidden)').innerText(), queue = () => subPage.locator('#sign-list').innerText();
+          const FIRST = '0.00165940', SECOND = '0.00222222';
+          const first = { ...subFx.routes };
+          // The vault is locked from another tab: the next thing the page asks is refused, and it
+          // goes to the vault list with no reload. `from` is the sidebar button pressed, so the
+          // screen in view then. The other vault is opened from the list. Its price is answered;
+          // what it holds is not, until the job lets go.
+          const status = { locked: false };
+          const answerStatus = () => { const of = subFx.routes['/api/setup/status']; subFx.routes['/api/setup/status'] = (u, b) => (status.locked ? { status: 423, body: { error: 'vault locked' } } : typeof of === 'function' ? of(u, b) : of); };
+          answerStatus();
+          const openOther = async (routes, from) => {
+            status.locked = true;
+            await nav(from).click({ timeout: 2000 }).catch(() => {}); // the page's own next read may get there first
+            await subPage.waitForSelector('#welcome:not(.hidden)', { timeout: 5000 });
+            Object.assign(subFx.routes, routes); answerStatus();
+            status.locked = false;
+            let letGo; gate.hold = new Promise(done => { letGo = done; });
+            const priced = subPage.waitForResponse(r => new URL(r.url()).pathname === '/api/price', { timeout: 5000 });
+            await unlock();
+            await priced;
+            await subPage.locator('#price-status').filter({ hasText: '$80,000 per bitcoin' }).waitFor({ state: 'attached', timeout: 5000 }); // the page has taken the price in
+            return () => { gate.hold = null; letGo(); };
+          };
+          await nav('sign').click();
+          await subPage.locator('#sign-list').getByText(FIRST).waitFor({ timeout: 5000 });
+          // 1. Locked on the signing step: the second vault opens on that step.
+          let letGo = await openOther(second.routes, 'sign');
+          await subPage.locator('#wz-step-3').waitFor({ state: 'visible', timeout: 5000 });
+          eq((await queue()).includes(FIRST), false, `${where}: the first vault's row 1 is in the signing queue when the second vault opens on the signing step, before its own queue is read`);
+          letGo();
+          await subPage.locator('#sign-list').getByText(SECOND).waitFor({ timeout: 5000 });
+          eq((await queue()).includes(FIRST), false, `${where}: the first vault's row 1 is in the queue once the second vault's queue is read`);
+          // 2. Back to the first vault, locked on Overview: the second opens there, and the user
+          // presses "sign".
+          letGo = await openOther(first, 'sign'); letGo();
+          await subPage.locator('#sign-list').getByText(FIRST).waitFor({ timeout: 5000 });
+          await nav('overview').click();
+          await subPage.locator('#s-dash').waitFor({ state: 'visible', timeout: 5000 });
+          letGo = await openOther(second.routes, 'overview');
+          await nav('sign').click();
+          await subPage.locator('#wz-step-3').waitFor({ state: 'visible', timeout: 5000 });
+          eq((await inView()).includes(FIRST), false, `${where}: the first vault's row 1 is on the signing step when "sign" is pressed in the second vault, before its own queue is read`);
+          // A filter of the queue draws the queue from what the page holds. Until the second
+          // vault's queue is read there is none to press: the filters shown were the first
+          // vault's and went with it (vault-and-scan-follow-ups 01; before it the filter was
+          // there and this job pressed it).
+          eq(await subPage.locator('[data-sign-filter]').count(), 0, `${where}: filters of the queue on the page before the second vault's queue is read`);
+          letGo();
+          await nav('sign').click();
+          await subPage.locator('#sign-list').getByText(SECOND).waitFor({ timeout: 5000 });
+          eq((await queue()).includes(FIRST), false, `${where}: the first vault's row 1 is in the queue once the second vault's queue is read, after "sign" was pressed`);
+          eq(await subPage.locator('#sign-list [data-sats="222222"]').getAttribute('title'), '≈ $178', `${where}: the second vault's row 1 has its own dollar value`);
+        } finally { await subCtx.close(); }
+      }
+      // vault-and-scan-follow-ups 01: a closed vault leaves nothing on the page. A vault is used on
+      // every screen, then locked from another tab: the page's next read is refused and it goes
+      // to the vault list with no reload. `sweep`: at the gate the page outside it is as a page
+      // that never opened a vault; then an empty vault is opened and every screen is as on a page
+      // that opened only the empty vault.
+      if (job.closedVault && screen === 'welcome') {
+        const cv = job.closedVault, where = `closed vault, ${cv.kind}`;
+        const NAV = ['wallets', 'plan', 'sign', 'start', 'overview', 'timeline', 'activity', 'Connection', 'wallet tools', 'settings'];
+        // One page and the vault its server holds: `put` changes the vault, `lockedElsewhere`
+        // is the lock from another tab (every read refused, the vault list says locked).
+        const open = async (label, clock) => {
+          const world = { hold: null, held: () => false };
+          const sub = await openSubPage({ label: `${job.id} ${label}`, scenarioName: 'empty-vault', initScript: cv.initScript || null, delays: url => (world.hold && world.held(url.pathname) ? world.hold : null) });
+          const pg = sub.subPage, routes = sub.subFx.routes;
+          await pg.clock.setFixedTime(clock);
+          const put = fx => { for (const k of Object.keys(routes)) delete routes[k]; Object.assign(routes, fx.routes); };
+          const lockedElsewhere = () => { for (const k of Object.keys(routes)) if (!k.startsWith('/api/vault/')) routes[k] = { status: 423, body: { error: 'vault locked' } }; sub.setUnlocked(false); };
+          // Every answer the page asked for has arrived (but those the job holds back) and
+          // none was asked for since, three looks in a row.
+          let asking = 0;
+          const counted = r => { const u = new URL(r.url()); return u.pathname.startsWith('/api/') && !(world.hold && world.held(u.pathname)); };
+          pg.on('request', r => { if (counted(r)) { r.__counted = true; asking++; } });
+          for (const end of ['requestfinished', 'requestfailed']) pg.on(end, r => { if (r.__counted) asking--; });
+          const quiet = async () => { for (let calm = 0, t0 = Date.now(); calm < 3;) { await pg.waitForTimeout(50); calm = asking === 0 ? calm + 1 : 0; check(Date.now() - t0 < 15000, `${where}: the page is still waiting for ${asking} answer(s) after 15 s`); } };
+          // A sidebar button pressed, when it can be: false when the page does not offer it.
+          const press = async name => { const b = pg.locator(`#nav button.nv[aria-label="${name}"]`); if (!(await b.isEnabled())) return false; await b.click(); await quiet(); return true; };
+          const toGate = async (o = {}) => {
+            lockedElsewhere();
+            if (o.byPoll) { await pg.waitForSelector('#welcome:not(.hidden)', { timeout: 20000 }); await quiet(); return; } // nothing pressed: the page's status poll, every 15 s
+            // The next read is the page's own (its status poll) or the one a press makes. A drawer
+            // left open is in the way of a press: where no poll runs either, it is closed first.
+            const gated = () => pg.waitForSelector('#welcome:not(.hidden)', { timeout: 3000 }).then(() => true, () => false);
+            await pg.locator('#nav button.nv[aria-label="overview"]').click({ timeout: 2000 }).catch(() => {});
+            if (!(await gated())) { await pg.keyboard.press('Escape'); await pg.locator('#nav button.nv[aria-label="overview"]').click({ timeout: 2000 }).catch(() => {}); }
+            await pg.waitForSelector('#welcome:not(.hidden)', { timeout: 20000 });
+            await quiet();
+          };
+          // Another tab locked this page's vault and opened another one: the server holds
+          // that vault now, open, and no read of this page was refused in between.
+          const swappedElsewhere = fx => { put(fx); sub.session.generation++; };
+          return { ...sub, pg, world, put, press, toGate, quiet, swappedElsewhere };
+        };
+        // The first vault used as a user would: every screen opened, a key scanned on Tools,
+        // text typed into the log's filter, a transaction opened on the signing queue and one
+        // on Timeline, which stays open.
+        const useVault = async p => {
+          for (const name of NAV) {
+            if (!(await p.press(name))) continue;
+            if (name === 'sign' && await p.pg.locator('#sign-list tr.c-row').count()) await p.pg.locator('#sign-list tr.c-row td').first().click();
+            if (name === 'activity') await p.pg.locator('#ev-search').fill('typed for the first vault');
+            if (name === 'wallet tools') { await p.pg.locator('#tool-xpub').fill('first-vault-public-key'); await p.pg.locator('#tool-scan-btn').click(); await p.pg.locator('#tool-result table').waitFor({ timeout: 5000 }); }
+          }
+          if (await p.press('timeline') && await p.pg.locator('#viz-rows tr.c-row').count()) { await p.pg.locator('#viz-rows tr.c-row td').first().click(); await p.quiet(); }
+        };
+        // Both pages stand at one time: a page says the minute it read at, and two pages
+        // compared must not differ because a minute passed between them.
+        const clock = Date.now(), after = await open('after a vault', clock), fresh = await open('fresh', clock);
+        try {
+          if (cv.kind === 'sweep') {
+            const first = cv.first();
+            after.put(first); fresh.put(first);
+            await after.unlock(); await after.quiet();
+            await useVault(after);
+            await after.toGate();
+            await fresh.pg.reload(); await fresh.pg.waitForSelector('#welcome:not(.hidden)'); await fresh.quiet();
+            // A served page has a few of these itself (a placeholder address, the smallest output): the page after the vault has those and no more.
+            same(await vaultTraces(after.pg, { vaultName: first.vaultName }), await vaultTraces(fresh.pg, { vaultName: first.vaultName }), `${where}: at the vault list, what the page outside it shows or holds of a vault, against a page that never opened one`);
+            eq(linesApart(await pageOutsideGate(after.pg), await pageOutsideGate(fresh.pg), 'after the vault closed', 'on a page that never opened one'), '', `${where}: at the vault list, the page outside it is as on a page that never opened a vault`);
+            const empty = scenario('empty-vault', { now: NOW, network: 'Bitcoin' });
+            after.put(empty); fresh.put(empty);
+            await after.unlock(); await after.quiet(); await fresh.unlock(); await fresh.quiet();
+            for (const name of NAV) {
+              const a = await after.press(name), f = await fresh.press(name);
+              eq(a, f, `${where}: "${name}" can be pressed in the empty vault opened next, as on a page that opened only it`);
+              eq(linesApart(await vaultTraces(after.pg), await vaultTraces(fresh.pg), 'after the first vault', 'on a page that opened only the empty vault'), '', `${where}: an empty vault opened next, "${name}" pressed: what the page shows or holds of a vault`);
+              eq(linesApart(await pageOutsideGate(after.pg), await pageOutsideGate(fresh.pg), 'after the first vault', 'on a page that opened only the empty vault'), '', `${where}: an empty vault opened next, "${name}" pressed: the page is as on a page that opened only the empty vault`);
+            }
+          }
+          // The second vault opens and waits: its settings and its status are answered, what it
+          // holds (wallets, coins, plan, transactions, log, estimate, connection) is not yet. On
+          // every screen the page is as a page that opened only that vault and waits the same.
+          if (cv.kind === 'next-waits') {
+            const first = cv.first(), second = () => scenario('signing-in-progress', { now: NOW, network: 'Bitcoin', priceUsd: 80000, queueOf: 6, toPrepare: true, txAmounts: { 1: { amount: 222222, fee: 111 } } });
+            const answered = p => p.startsWith('/api/vault/') || p.startsWith('/api/settings/') || p === '/api/setup/status' || p === '/api/price' || p === '/api/events/client';
+            after.put(first);
+            await after.unlock(); await after.quiet();
+            await useVault(after);
+            await after.toGate();
+            for (const p of [after, fresh]) { p.put(second()); p.world.held = path => !answered(path); p.world.hold = new Promise(() => {}); await p.unlock(); await p.quiet(); }
+            for (const name of NAV) {
+              const a = await after.press(name), f = await fresh.press(name);
+              eq(a, f, `${where}: "${name}" can be pressed in the vault opened next while it waits, as on a page that opened only it`);
+              eq(linesApart(await vaultTraces(after.pg), await vaultTraces(fresh.pg), 'after the first vault', 'on a page that opened only the second'), '', `${where}: the second vault waits for its answers, "${name}" pressed: what the page shows or holds of a vault`);
+              eq(linesApart(await pageOutsideGate(after.pg), await pageOutsideGate(fresh.pg), 'after the first vault', 'on a page that opened only the second'), '', `${where}: the second vault waits for its answers, "${name}" pressed: the page is as on a page that opened only the second vault`);
+            }
+          }
+          // The plan step (the ticket's own case): the first vault's coin list, basis and
+          // estimate are gone when the second opens on that step, before its own are read.
+          if (cv.kind === 'plan-step') {
+            const pg = after.pg, LOADING = 'Loading an estimate for your selected coins…';
+            after.put(scenario('wallets-only', { now: NOW, network: 'Bitcoin', priceUsd: 80000 }));
+            await after.unlock(); await after.quiet();
+            await after.press('plan');
+            await pg.locator('#utxo-list [data-sats="512345"]').first().waitFor({ state: 'attached', timeout: 5000 }); // the list is folded: its rows are on the page, not in view
+            check((await text(pg, '#dial-preview')) !== LOADING, `${where}: the first vault's estimate is drawn before the vault closes`);
+            check((await text(pg, '#dial-basis')) !== '', `${where}: the first vault's basis line is written before the vault closes`);
+            await after.toGate();
+            after.put(scenario('wallets-only', { now: NOW, network: 'Bitcoin', priceUsd: 80000, coinSats: [777777, 888888] }));
+            let letGo; after.world.held = path => ['/api/wallets', '/api/wallets/old/utxos', '/api/plan/preview', '/api/chain/fee'].includes(path); after.world.hold = new Promise(done => { letGo = done; });
+            await after.unlock(); await after.quiet();
+            await after.press('plan');
+            await pg.locator('#wz-step-2').waitFor({ state: 'visible', timeout: 5000 });
+            eq(await text(pg, '#utxo-list'), '', `${where}: the coin list when the second vault opens on the plan step, before its coins are read`);
+            eq(await text(pg, '#dial-basis'), '', `${where}: the basis line when the second vault opens on the plan step, before its estimate is read`);
+            eq(await text(pg, '#dial-preview'), LOADING, `${where}: the estimate when the second vault opens on the plan step, before its own is read`);
+            after.world.hold = null; letGo();
+            await pg.locator('#utxo-list [data-sats="777777"]').first().waitFor({ state: 'attached', timeout: 5000 });
+            eq(await pg.locator('#utxo-list [data-sats="512345"]').count(), 0, `${where}: rows of the first vault's largest coin in the list once the second vault's coins are read`);
+          }
+          // What the page held of the first vault and did not draw, by what it would do next.
+          if (cv.kind === 'held-values') {
+            const pg = after.pg, step = name => pg.locator(`#nav button.nv[aria-label="${name}"]`);
+            // How far the wizard got and the vault's status: the first vault was on its start
+            // step. The second opens and its status is not read yet: no later step can be pressed.
+            after.put(scenario('running-mixed', { now: NOW, network: 'Bitcoin' }));
+            await after.unlock(); await after.quiet();
+            eq(await after.press('start'), true, `${where}: "start" can be pressed in the first vault, a running plan`);
+            await after.toGate();
+            after.put(scenario('signing-in-progress', { now: NOW, network: 'Bitcoin' }));
+            let letGo; after.world.held = path => path === '/api/setup/status'; after.world.hold = new Promise(done => { letGo = done; });
+            await after.unlock(); await after.quiet();
+            for (const name of ['plan', 'sign', 'start']) eq(await step(name).isDisabled(), true, `${where}: "${name}" is closed in the second vault before its status is read`);
+            after.world.hold = null; letGo();
+            await pg.locator('#wz-step-3').waitFor({ state: 'visible', timeout: 5000 });
+            eq(await step('start').isDisabled(), true, `${where}: "start" is closed in the second vault, which has transactions to sign`);
+            // The accounts left out of the plan: unticked in the first vault, ticked in the
+            // next, whose estimate is asked for every account.
+            await after.toGate();
+            after.put(multisigScenario('ms-source-imported').fx);
+            await after.unlock(); await after.quiet();
+            await after.press('plan');
+            const ticks = pg.locator('#plan-scope input[type="checkbox"]');
+            eq(await ticks.count(), 2, `${where}: the first vault's plan step lists two accounts`);
+            await ticks.nth(1).uncheck(); await after.quiet();
+            eq(await pg.locator('#plan-scope input[type="checkbox"]:checked').count(), 1, `${where}: one account ticked in the first vault after the other is unticked`);
+            await after.toGate();
+            const asked = [];
+            pg.on('request', r => { if (new URL(r.url()).pathname === '/api/plan/preview') asked.push(r.postData() || ''); });
+            after.put(multisigScenario('ms-source-imported').fx);
+            await after.unlock(); await after.quiet();
+            await after.press('plan');
+            eq(await pg.locator('#plan-scope input[type="checkbox"]:checked').count(), 2, `${where}: accounts ticked on the plan step of the vault opened next`);
+            check(asked.length > 0, `${where}: the vault opened next asked for an estimate`);
+            eq(asked.filter(body => body.includes('source_wallet_ids')).length, 0, `${where}: estimates the vault opened next asked for with some accounts left out`);
+          }
+          // An answer on its way when the vault closed: a Tools scan can take minutes. It ends
+          // after another vault has opened and is not shown there.
+          if (cv.kind === 'late-answer') {
+            const pg = after.pg, first = cv.first();
+            // The source scan, started on the plan step ("Sync source wallet").
+            { const scanning = scenario('wallets-only', { now: NOW, network: 'Bitcoin' });
+              scanning.routes['/api/wallets/old/sync'] = { utxos: 5, total_sats: 1561725, pruned: 0, suspicious: false, checked: 110 };
+              after.put(scanning);
+              await after.unlock(); await after.quiet();
+              await after.press('plan');
+              let letGo; after.world.held = path => path === '/api/wallets/old/sync'; after.world.hold = new Promise(done => { letGo = done; });
+              await pg.locator('#coins-sync').click();
+              await pg.locator('#sync-msg .hw-steps').waitFor({ timeout: 5000 });
+              await after.toGate();
+              after.put(scenario('wallets-only', { now: NOW, network: 'Bitcoin', coinSats: [777777, 888888] }));
+              await after.unlock(); await after.quiet();
+              await after.press('plan');
+              const answer = pg.waitForResponse(r => new URL(r.url()).pathname === '/api/wallets/old/sync', { timeout: 5000 });
+              after.world.hold = null; letGo();
+              await answer; await after.quiet();
+              eq(await text(pg, '#sync-msg'), '', `${where}: the scan line on the second vault's plan step after the first vault's scan was answered`);
+              eq((await text(pg, '#toasts')).includes('Found 5 coins'), false, `${where}: a toast for the first vault's scan in the second vault`);
+              eq(await pg.locator('#welcome').isHidden(), true, `${where}: the second vault is still open after the first vault's scan was answered`);
+              await after.toGate();
+            }
+            after.put(first);
+            await after.unlock(); await after.quiet();
+            await after.press('wallet tools');
+            let letGo; after.world.held = path => path === '/api/tools/xpub-scan'; after.world.hold = new Promise(done => { letGo = done; });
+            await pg.locator('#tool-xpub').fill('first-vault-public-key');
+            await pg.locator('#tool-scan-btn').click();
+            await pg.locator('#tool-msg').getByText('Scanning through your configured node…').waitFor({ timeout: 5000 });
+            await after.toGate();
+            after.put(scenario('empty-vault', { now: NOW, network: 'Bitcoin' }));
+            await after.unlock(); await after.quiet();
+            await after.press('wallet tools');
+            const answer = pg.waitForResponse(r => new URL(r.url()).pathname === '/api/tools/xpub-scan', { timeout: 5000 });
+            after.world.hold = null; letGo();
+            await answer; await after.quiet();
+            eq(await text(pg, '#tool-result'), '', `${where}: the Tools result in the second vault after the first vault's scan was answered`);
+            eq(await text(pg, '#tool-msg'), '', `${where}: the Tools line in the second vault after the first vault's scan was answered`);
+            eq(await pg.locator('#welcome').isHidden(), true, `${where}: the second vault is still open after the first vault's scan was answered`);
+          }
+          // review 2: a scan this page only watched (reported as running when the vault's page
+          // loaded) is asked about once a second on a timer of the page's own. The vault closes
+          // between two reads. The loop gives up after three reads without an answer, so each
+          // look below comes more than four seconds after the close.
+          if (cv.kind === 'watched-scan') {
+            const pg = after.pg, OUTWAIT = 4500;
+            const watched = () => { const fx = scenario('wallets-only', { now: NOW, network: 'Bitcoin' }); fx.routes['/api/wallets/old/sync/progress'] = { running: true, checked: 140, started_at: NOW || 1800000000 }; return fx; };
+            const watching = async () => { after.put(watched()); await after.unlock(); await after.quiet(); await pg.locator('#old-msg .hw-steps').getByText('140 checked').waitFor({ state: 'attached', timeout: 5000 }); };
+            // No vault is opened: the page stays at the vault list and asks the closed vault nothing.
+            await watching();
+            await after.toGate();
+            const asked = [], note = r => { const p = new URL(r.url()).pathname; if (p.startsWith('/api/') && !p.startsWith('/api/vault/')) asked.push(p); };
+            pg.on('request', note);
+            await pg.waitForTimeout(OUTWAIT);
+            pg.off('request', note);
+            eq(asked.join(' '), '', `${where}: what the page asked of the closed vault while it showed the vault list`);
+            eq(await text(pg, '#old-msg'), '', `${where}: the Source card's line behind the vault list, after the watched scan's vault closed`);
+            eq((await text(pg, '#toasts')).includes('scan'), false, `${where}: a toast about the scan at the vault list, after the watched scan's vault closed`);
+            // Another vault opens at once: two coins, and no scan was ever run in it.
+            await watching();
+            await after.toGate();
+            after.put(scenario('wallets-only', { now: NOW, network: 'Bitcoin', coinSats: [777777, 888888] }));
+            await after.unlock(); await after.quiet();
+            await pg.waitForTimeout(OUTWAIT);
+            eq(await text(pg, '#old-msg'), '', `${where}: the Source card's line in a second vault that never ran a scan`);
+            eq((await text(pg, '#toasts')).includes('scan'), false, `${where}: a toast about a scan in a second vault that never ran one`);
+            // Another vault opens whose own last scan failed. This page saw no scan run in it,
+            // so it draws no outcome (D152), and the first vault's loop must not draw it either.
+            await after.toGate();
+            await watching();
+            await after.toGate();
+            { const failed = scenario('wallets-only', { now: NOW, network: 'Bitcoin', coinSats: [777777, 888888] });
+              failed.routes['/api/wallets/old/sync/progress'] = { running: false, checked: 0, started_at: null, second_try: false, last: { ok: false, ended_at: 1800000060, utxos: null, error: 'the second vault\'s own scan failed' } };
+              after.put(failed); }
+            await after.unlock(); await after.quiet();
+            await pg.waitForTimeout(OUTWAIT);
+            eq(await text(pg, '#old-msg'), '', `${where}: the Source card's line in a second vault whose last scan failed, never seen running by this page`);
+            eq((await text(pg, '#toasts')).includes('scan'), false, `${where}: a toast about a scan in a second vault whose last scan failed`);
+            eq(await pg.locator('#welcome').isHidden(), true, `${where}: the second vault is still open`);
+          }
+          // review 2, the same cause in the device code: a wait on the device is not a request
+          // either. The stand-in device holds a call until the job lets it answer; the vault
+          // closes meanwhile. What the device then answers is the closed vault's: nothing more
+          // is asked of a server for it and nothing is drawn.
+          if (cv.kind === 'device-wait') {
+            const pg = after.pg, SETTLE = 800;
+            const holds = name => pg.waitForFunction(n => typeof window.standinDeviceHolds === 'function' && window.standinDeviceHolds(n), name, { timeout: 8000 });
+            const posts = to => { const seen = []; const note = r => { if (r.method() === 'POST' && to.test(new URL(r.url()).pathname)) seen.push(new URL(r.url()).pathname); }; pg.on('request', note); return { seen, off: () => pg.off('request', note) }; };
+            // Signing (review note 9): the device signs transaction 1 after another vault opened.
+            const signing = () => scenario('signing-in-progress', { now: NOW, network: 'Bitcoin', queueOf: 6, prepared: true });
+            after.put(signing());
+            await after.unlock(); await after.quiet();
+            await after.press('sign');
+            await pg.locator('#sign-tab-usb').click();
+            await pg.locator('#sign-all-hw').click();
+            await holds('sign');
+            await after.toGate();
+            after.put(signing());
+            await after.unlock(); await after.quiet();
+            await after.press('sign');
+            { const sent = posts(/^\/api\/txs\/\d+\/submit-signed$/);
+              eq(await pg.evaluate(() => window.standinDeviceAnswers('sign')), true, `${where}: the device was still asked to sign when the second vault opened`);
+              await pg.waitForTimeout(SETTLE); await after.quiet(); sent.off();
+              eq(sent.seen.join(' '), '', `${where}: signatures sent to the second vault for the first vault's transaction`);
+              eq(await text(pg, '#batch-results'), '', `${where}: the batch's result lines in the second vault`);
+              eq((await text(pg, '#toasts')).includes('batch'), false, `${where}: a toast about the first vault's batch in the second vault`); }
+            // An import: the device gives the key's fingerprint after another vault opened.
+            const startImport = async () => {
+              after.put(scenario('empty-vault', { now: NOW, network: 'Bitcoin' }));
+              await after.unlock(); await after.quiet();
+              await after.press('wallets');
+              await pg.locator('#old-method-device').click();
+              await pg.locator('#old-import-device').click();
+              await pg.locator('#modal-root #dlg-title').getByText('Passphrase protection is OFF on this Trezor').waitFor({ timeout: 8000 });
+            };
+            await after.toGate();
+            await startImport();
+            await pg.locator('#modal-root #dlg-no').click(); // "Continue with the standard wallet"
+            await holds('fingerprint');
+            await after.toGate();
+            after.put(scenario('empty-vault', { now: NOW, network: 'Bitcoin' }));
+            await after.unlock(); await after.quiet();
+            { const sent = posts(/^\/api\/wallets\/old\/import-device$/);
+              eq(await pg.evaluate(() => window.standinDeviceAnswers('fingerprint')), true, `${where}: the device was still asked for the key when the second vault opened`);
+              await pg.waitForTimeout(SETTLE); await after.quiet(); sent.off();
+              eq(sent.seen.join(' '), '', `${where}: imports sent to the second vault with the first vault's key`);
+              eq(await text(pg, '#old-msg'), '', `${where}: the Source card's line in the second vault after the first vault's device answered`); }
+            // The import's question is open when the vault closes. A dismissed dialog answers
+            // as cancelled, and cancel here means "continue with the standard wallet".
+            await after.toGate();
+            await startImport();
+            await after.toGate({ byPoll: true }); // the dialog is in the way of every press
+            { const asked = [], note = r => { const p = new URL(r.url()).pathname; if (p.startsWith('/api/') && !p.startsWith('/api/vault/')) asked.push(p); };
+              pg.on('request', note);
+              await pg.waitForTimeout(SETTLE);
+              await pg.evaluate(() => window.standinDeviceAnswers('fingerprint')); // if the import went on, its device call answers now
+              await pg.waitForTimeout(SETTLE); await after.quiet(); pg.off('request', note);
+              eq(asked.join(' '), '', `${where}: what the page asked of the closed vault after its import's question was dismissed`);
+              eq(await text(pg, '#old-msg'), '', `${where}: the Source card's line behind the vault list after the import's question was dismissed`); }
+          }
+          // review 2, the same cause twice more: a download the page fetches itself (the log
+          // export is not asked through the page's request function), and a file read before a
+          // request (a signed file dropped on the signing step).
+          if (cv.kind === 'export-and-file') {
+            const pg = after.pg, SETTLE = 800;
+            // The log export, answered after another vault opened.
+            { const first = scenario('running-mixed', { now: NOW, network: 'Bitcoin' });
+              first.routes['/api/events/export'] = { events: [{ kind: 'first.vault' }, { kind: 'first.vault' }, { kind: 'first.vault' }], completeness: { complete: true } };
+              after.put(first); }
+            await after.unlock(); await after.quiet();
+            await after.press('activity');
+            let letGo; after.world.held = path => path === '/api/events/export'; after.world.hold = new Promise(done => { letGo = done; });
+            const sent = pg.waitForRequest(r => new URL(r.url()).pathname === '/api/events/export', { timeout: 5000 });
+            await pg.locator('#activity-export').click();
+            await pg.locator('#modal-root #dlg-yes').click();
+            await sent;
+            await after.toGate();
+            after.put(scenario('running-mixed', { now: NOW, network: 'Bitcoin' }));
+            await after.unlock(); await after.quiet();
+            await after.press('activity');
+            let downloads = 0; pg.on('download', () => { downloads++; });
+            const answer = pg.waitForResponse(r => new URL(r.url()).pathname === '/api/events/export', { timeout: 5000 });
+            after.world.hold = null; letGo();
+            await answer; await pg.waitForTimeout(SETTLE); await after.quiet();
+            eq(downloads, 0, `${where}: files downloaded in the second vault for the export the first vault asked for`);
+            eq(await text(pg, '#activity-export-status'), '', `${where}: the export line in the second vault after the first vault's export was answered`);
+            // A signed file, still being read when the vault closes (the job holds every file read).
+            const signing = () => { const fx = scenario('signing-in-progress', { now: NOW, network: 'Bitcoin', queueOf: 6, prepared: true }); fx.routes['/api/txs/submit-batch'] = (_url, body) => ({ results: body.items.map(it => ({ line: it.result, ok: true, id: 1, already: false, state: 'signed', expected_txid: 'e'.repeat(64) })), signed: 1, already: 0 }); return fx; };
+            await after.toGate();
+            after.put(signing());
+            await after.unlock(); await after.quiet();
+            await after.press('sign');
+            await pg.locator('#sign-tab-ext').click();
+            await pg.locator('#batch-file').setInputFiles({ name: 'first-vault.psbt', mimeType: 'text/plain', buffer: Buffer.from('cHNidP8BAA-signed-for-the-first-vault') });
+            await pg.waitForFunction(() => window.heldFileReads.length === 1, null, { timeout: 5000 });
+            await after.toGate();
+            after.put(signing());
+            await after.unlock(); await after.quiet();
+            await after.press('sign');
+            const posted = [], note = r => { if (new URL(r.url()).pathname === '/api/txs/submit-batch') posted.push(r.postData() || ''); };
+            pg.on('request', note);
+            await pg.evaluate(() => window.heldFileReads.splice(0).forEach(read => read()));
+            await pg.waitForTimeout(SETTLE); await after.quiet(); pg.off('request', note);
+            eq(posted.length, 0, `${where}: signed files of the first vault sent to the second`);
+            eq(await text(pg, '#batch-results'), '', `${where}: the signed files' result lines in the second vault`);
+          }
+          // review 4: what the page binds to an element of a vault's region, it binds once. Read
+          // from the browser itself (DevTools' list of an element's listeners), after each of
+          // nine vaults opened in one page with every screen visited: every vault state the sweeps
+          // close, each followed by another vault.
+          if (cv.kind === 'listeners') {
+            const pg = after.pg, cdp = await pg.context().newCDPSession(pg);
+            const BOUND = { 'viz-chart': 'click keydown', 'viz-chips': 'click', 'viz-body': 'mouseleave mousemove', 'dash-pace': 'mouseleave mousemove',
+              'coin-chart': 'click keydown mouseleave mousemove', 'coin-preview-bars': 'click keydown', 'coin-chips': 'click' };
+            const bound = async id => {
+              const { result } = await cdp.send('Runtime.evaluate', { expression: `document.getElementById(${JSON.stringify(id)})` });
+              const { listeners } = await cdp.send('DOMDebugger.getEventListeners', { objectId: result.objectId });
+              return listeners.map(l => l.type).sort().join(' ');
+            };
+            const vaults = [
+              ['a running plan', () => scenario('running-mixed', { now: NOW, network: 'Bitcoin', priceUsd: 80000 })],
+              ['a second running plan', () => scenario('running-mixed', { now: NOW, network: 'Bitcoin', priceUsd: 80000 })],
+              ['wallets and coins, no plan', () => scenario('wallets-only', { now: NOW, network: 'Bitcoin', priceUsd: 80000 })],
+              ['a finished plan', () => scenario('completed-partial', { now: NOW, network: 'Bitcoin', priceUsd: 80000 })],
+              ['a plan not started', () => scenario('plan-draft-not-started', { now: NOW, network: 'Bitcoin', priceUsd: 80000 })],
+              ['a plan being signed', () => scenario('signing-in-progress', { now: NOW, network: 'Bitcoin', priceUsd: 80000, queueOf: 6, prepared: true, held: [1, 2] })],
+              ['an earlier migration and a draft', () => scenario('previous-migration-plus-draft', { now: NOW, network: 'Bitcoin', priceUsd: 80000 })],
+              ['a multisig plan', () => multisigScenario('ms-mixed-plan').fx],
+              ['a third running plan', () => scenario('running-mixed', { now: NOW, network: 'Bitcoin', priceUsd: 80000 })],
+            ];
+            for (const [i, [name, fx]] of vaults.entries()) {
+              if (i) await after.toGate();
+              { const vault = fx(); vault.routes['/api/tools/xpub-scan'] = cv.first().routes['/api/tools/xpub-scan']; after.put(vault); } // `useVault` scans a key on Tools
+              await after.unlock(); await after.quiet();
+              await useVault(after);
+              for (const [id, types] of Object.entries(BOUND)) eq(await bound(id), types, `${where}: listeners on #${id} after vault ${i + 1} of ${vaults.length} (${name})`);
+            }
+          }
+          // Ticket 06 (review 1): the vault is swapped under the page and no read is refused
+          // in between, so nothing tells the page. It still shows the first vault. Start is
+          // pressed: the request names the first vault's session, the server refuses it, the
+          // vault list shows and nothing of the first vault stays.
+          if (cv.kind === 'swapped-start') {
+            const pg = after.pg, ready = () => scenario('ready-to-start', { now: NOW, network: 'Bitcoin', priceUsd: 80000 });
+            const first = ready(), second = ready();
+            first.routes['/api/tools/xpub-scan'] = { addresses: [{ path: '0/0', address: 'bc1q' + 'k'.repeat(38), balance_sats: 123456, used: true }], scanned: 1, used: 1, funded: 1, total_balance_sats: 123456 }; // `useVault` scans a key on Tools
+            let started = 0;
+            second.routes['/api/plan/start'] = () => { started++; return { plan_id: 9, started_at: 1800000000, first_window_opens_at: 1800000600 }; };
+            after.put(first);
+            await after.unlock(); await after.quiet();
+            await useVault(after);
+            await pg.keyboard.press('Escape'); // `useVault` leaves Timeline's inspector open, in the way of a press
+            eq(await after.press('start'), true, `${where}: "start" can be pressed in the first vault, a signed plan`);
+            const named = []; pg.on('request', r => { if (new URL(r.url()).pathname === '/api/plan/start') named.push(r.method() + ' as ' + (r.headers()['x-longship-vault'] ?? 'no vault')); });
+            after.swappedElsewhere(second);
+            await pg.locator('#start-card-8 button.wb-start').click();
+            await pg.locator('#dlg-yes').click();
+            await pg.waitForSelector('#welcome:not(.hidden)', { timeout: 5000 }).catch(() => {});
+            await after.quiet();
+            eq(started, 0, `${where}: plans started in the second vault`);
+            eq(await pg.locator('#welcome').isVisible(), true, `${where}: the vault list shows after Start was pressed`);
+            eq(named.join(', '), 'POST as 2', `${where}: the Start request and the vault session it names (the first vault was the page's second session)`);
+            eq(/start|refus/i.test(await text(pg, '#toasts')), false, `${where}: a toast about the Start that was refused`);
+            await pg.waitForFunction(() => !document.getElementById('toasts').textContent, null, { timeout: 15000 }); // the first vault's "unlocked" toast fades by itself (D154 leaves toasts)
+            fresh.put(second);
+            await fresh.pg.reload(); await fresh.pg.waitForSelector('#welcome:not(.hidden)'); await fresh.quiet();
+            same(await vaultTraces(after.pg, { vaultName: first.vaultName }), await vaultTraces(fresh.pg, { vaultName: first.vaultName }), `${where}: at the vault list, what the page outside it shows or holds of a vault, against a page that never opened one`);
+            eq(linesApart(await pageOutsideGate(after.pg), await pageOutsideGate(fresh.pg), 'after the swap and the press', 'on a page that never opened a vault'), '', `${where}: at the vault list, the page outside it is as on a page that never opened a vault`);
+          }
+          // The same swap while the tab is hidden (a hidden tab asks nothing). Made visible, it
+          // asks which vault session is open before anything else, and shows the vault list
+          // with nothing pressed. A finished plan has no status poll to do it instead.
+          if (cv.kind === 'swapped-visible') {
+            const pg = after.pg;
+            const tab = hidden => pg.evaluate(h => { window.tabHidden = h; document.dispatchEvent(new Event('visibilitychange')); }, hidden);
+            for (const [name, vault] of [['a finished plan', () => scenario('completed-verified', { now: NOW, network: 'Bitcoin' })], ['a running plan', () => scenario('running-mixed', { now: NOW, network: 'Bitcoin' })]]) {
+              after.put(vault());
+              await after.unlock(); await after.quiet();
+              await after.press('overview');
+              await tab(true);
+              after.swappedElsewhere(scenario('ready-to-start', { now: NOW, network: 'Bitcoin' }));
+              const asked = [], note = r => { const u = new URL(r.url()); if (u.pathname.startsWith('/api/')) asked.push(r.method() + ' ' + u.pathname); };
+              pg.on('request', note);
+              await pg.waitForTimeout(300);
+              eq(asked.join(', '), '', `${where}, ${name}: what the hidden tab asked after the swap`);
+              await tab(false);
+              await pg.waitForSelector('#welcome:not(.hidden)', { timeout: 5000 }).catch(() => {});
+              await after.quiet(); pg.off('request', note);
+              eq(await pg.locator('#welcome').isVisible(), true, `${where}, ${name}: the vault list shows when the tab is visible again, nothing pressed`);
+              eq(asked[0], 'GET /api/vault/status', `${where}, ${name}: the first thing the tab asks when it is visible again`);
+              eq(asked.filter(a => a.startsWith('POST')).join(', '), '', `${where}, ${name}: writes sent by the tab that came back`);
+            }
+            // Visible again with its own vault still open: it stays.
+            after.put(scenario('running-mixed', { now: NOW, network: 'Bitcoin' }));
+            await after.unlock(); await after.quiet();
+            await tab(true); await tab(false); await after.quiet();
+            eq(await pg.locator('#welcome').isHidden(), true, `${where}: a tab that comes back to its own vault keeps it`);
+          }
+          // A dialog open when the vault closes goes with it.
+          if (cv.kind === 'dialog') {
+            const pg = after.pg;
+            after.put(scenario('running-mixed', { now: NOW, network: 'Bitcoin' }));
+            await after.unlock(); await after.quiet();
+            await pg.locator('#lock-btn').click();
+            await pg.locator('#modal-root #dlg-title').waitFor({ timeout: 5000 });
+            await after.toGate({ byPoll: true }); // a dialog is in the way of every press, and Escape would close it
+            eq(await pg.locator('#modal-root *').count(), 0, `${where}: elements of the first vault's dialog left on the vault list`);
+          }
+        } finally { await after.subCtx.close(); await fresh.subCtx.close(); }
+      }
+      // hover-dollar-values review 7: a price change changes dollar text and nothing else. On the
+      // signing queue the price goes from 80,000 to 90,000 while the user has a row open, text
+      // typed and not submitted, and the keyboard focus on another row.
+      if (job.checkPriceKeeps === 'queue' && screen === 'sign') {
+        const where = 'price changes on the signing queue', row = n => `#sign-list tr.c-row[data-tx="${n}"]`, amt = `${row(1)} [data-sats="165940"]`;
+        eq(await page.locator(amt).getAttribute('title'), '≈ $133', `${where}: row 1's Amount at 80,000`);
+        const letGo = await savePrice(page, '90000', null, job.gate);
+        await page.getByRole('button', { name: 'sign', exact: true }).click();
+        await page.locator(amt).waitFor({ timeout: 5000 });
+        await page.locator('#sign-tab-ext').click();
+        await page.locator('#ext-paste-toggle').click();
+        await page.locator('#batch-signed').fill('typed and not submitted');
+        if (await page.locator(row(2)).getAttribute('aria-expanded') !== 'true') await page.locator(`${row(2)} td`).first().click();
+        await page.locator(`${row(2)}[aria-expanded="true"]`).waitFor({ timeout: 5000 });
+        await page.locator(row(3)).focus();
+        eq(await page.locator(amt).getAttribute('title'), '≈ $133', `${where}: still the old price while the server has not answered`);
+        letGo();
+        await page.locator(`${amt}[title="≈ $149"]`).waitFor({ timeout: 5000 }).catch(() => {});
+        eq(await page.locator(amt).getAttribute('title'), '≈ $149', `${where}: row 1's Amount at 90,000`);
+        eq(await page.locator(`${row(1)} [data-sats="103"]`).getAttribute('title'), '≈ $0.09', `${where}: row 1's Fee at 90,000`);
+        eq(await page.locator(row(2)).getAttribute('aria-expanded'), 'true', `${where}: the row the user opened is still open`);
+        eq(await page.locator('#batch-signed').inputValue(), 'typed and not submitted', `${where}: the text typed is still there`);
+        eq(await page.evaluate(() => document.activeElement && document.activeElement.getAttribute('data-tx')), '3', `${where}: the keyboard focus is still on row 3`);
+        await amountsDrawn(page, `${where}, after the change`, true);
+      }
+      // Review 2: the signing panel, shown while the device is asked. The price changes: the
+      // panel's amounts change with the queue's, and nothing else about the panel does. It is
+      // the same element, in the same state, and the batch goes on.
+      if (job.checkPriceKeeps === 'panel' && screen === 'sign') {
+        const where = 'price changes while the device is asked', panel = '#sign-now .signing-now[data-signing-state="confirm"]';
+        const total = `${panel} .sv-total [data-sats="100000"]`, fee = `${panel} .sv-fee [data-sats="149"]`, out = `${panel} [data-sats="99851"]`;
+        const titles = async () => [await page.locator(total).getAttribute('title'), await page.locator(fee).getAttribute('title'), await page.locator(out).first().getAttribute('title')];
+        await page.locator('#sign-tab-usb').click();
+        await page.locator('#sign-all-hw').click();
+        await page.locator(total).waitFor({ timeout: 5000 });
+        same(await titles(), ['≈ $80.00', '≈ $0.12', '≈ $79.88'], `${where}: the panel's total, fee and output at 80,000`);
+        const held = await page.locator(panel).elementHandle(), said = await text(page, '#batch-msg');
+        const letGo = await savePrice(page, '90000', null, job.gate);
+        await page.getByRole('button', { name: 'sign', exact: true }).click();
+        await page.locator(total).waitFor({ timeout: 5000 });
+        await page.locator('#sign-stop').focus();
+        same(await titles(), ['≈ $80.00', '≈ $0.12', '≈ $79.88'], `${where}: still the old price while the server has not answered`);
+        letGo();
+        await page.locator('#sign-list tr.c-row[data-tx="1"] [data-sats="165940"][title="≈ $149"]').waitFor({ timeout: 5000 });
+        same(await titles(), ['≈ $90.00', '≈ $0.13', '≈ $89.87'], `${where}: the panel's total, fee and output at 90,000, as the queue has them`);
+        eq(await held.evaluate(el => el.isConnected), true, `${where}: the panel is the one that was shown, not one drawn in its place`);
+        eq(await count(page, panel), 1, `${where}: the panel still says the device is being asked`);
+        eq(await text(page, '#batch-msg'), said, `${where}: the line about the transaction on the device is unchanged`);
+        eq(await page.evaluate(() => document.activeElement && document.activeElement.id), 'sign-stop', `${where}: the keyboard focus is still on "Stop after this one"`);
+        eq(await page.locator('#sign-list tr.c-row.cur').getAttribute('aria-expanded'), 'true', `${where}: the row of the transaction on the device is still open`);
+        await amountsDrawn(page, `${where}, at 90,000`, true);
+        await savePrice(page, 'off', 'Dollar values are off.');
+        await page.getByRole('button', { name: 'sign', exact: true }).click();
+        await page.locator(total).waitFor({ timeout: 5000 });
+        same(await titles(), [null, null, null], `${where}: dollar values turned off, the panel has no hover text left`);
+        eq(await held.evaluate(el => el.isConnected), true, `${where}: turned off, the panel is still the one that was shown`);
+      }
+      if (job.checkTaprootNote) {
+        // D174: on the Source card and where signing starts, and on no other screen.
+        const { kind, source, sign } = job.checkTaprootNote, notes = page.locator('.note:visible').filter({ hasText: 'Taproot signatures' });
+        const want = { wallets: source, sign }[screen] || null, where = `the Taproot note for ${kind} on ${screen}`;
+        same((await notes.allInnerTexts()).map(t => t.replace(/\s+/g, ' ').trim()), want ? [want] : [], where);
+        if (screen === 'sign' && want) {
+          await page.locator('#sign-tab-ext').click();
+          eq(await notes.count(), 1, `${where}, with External PSBT chosen`);
+        }
+      }
+      if (job.checkLedgerSource && screen === 'sign') {
+        // D173: what "Sign all on Ledger" says and asks for each kind of single-key source. D174:
+        // one press for each app the Ledger has open; no two in a row end in the same line.
+        const { kind, rounds } = job.checkLedgerSource;
+        await page.locator('#sign-tab-usb').click();
+        await page.locator('#sign-hw-device').getByRole('radio', { name: 'Ledger', exact: true }).check();
+        for (const { app, says, asked, submitted } of rounds) {
+          const where = `a Ledger and ${kind}, ${app ? app.join(' ') : 'no answer about its app'}`;
+          await page.evaluate(open => { window.__asked = []; window.__app = open; }, app);
+          await page.locator('#sign-all-hw').click();
+          await page.waitForFunction(want => document.getElementById('batch-msg').textContent === want, says, { timeout: 5000 })
+            .catch(async () => { throw new Failure(`${where}: the line under the dock: "${await text(page, '#batch-msg')}"`); });
+          same(await page.evaluate(() => window.__asked), asked, `${where}: what the Ledger was asked`);
+          same(job.submits.splice(0), submitted, `${where}: the transactions handed to the server as signed`);
+          await page.locator('#sign-stop').waitFor({ state: 'hidden', timeout: 5000 });
+          await shot(`sign-ledger-${kind}${rounds.length > 1 ? `-${app ? app.join('-') : 'unread'}` : ''}`, 1440);
+        }
+      }
+      // signing-values-layout 01: the values to compare with the device, while the device is asked.
+      // Three outputs to 62-character addresses, one input. One column at every width: the outputs,
+      // the fee, the total, then the input; an address in groups of four, never broken inside one.
+      if (job.checkSigningValues && screen === 'sign') {
+        const SV = SIGNING_VALUES, kind = job.checkSigningValues.kind, panel = '#sign-now .signing-now[data-signing-state="confirm"]';
+        await page.locator('#sign-tab-usb').click();
+        await page.locator('#sign-all-hw').click();
+        await page.locator(panel).waitFor({ timeout: 5000 });
+        const said = (await page.locator(panel).innerText()).replace(/\s+/g, ' ');
+        if (kind === 'unreadable') {
+          check(said.includes('The details of this transaction could not be read. Verify every address and amount on the device itself.'), `signing values, unreadable: the sentence is missing: ${said}`);
+          check(!/Outputs ·|Input ·|Fee ·|Total/.test(said), `signing values, unreadable: values are shown under the sentence: ${said}`);
+        } else {
+          const verify = 'Verify these values on your Trezor. This is the transaction the device was just handed, in the order it shows it. Compare each address and amount with the device screen before you confirm; if anything differs, reject on the device.';
+          const sentence = { widths: verify, 'two-inputs': verify,
+            'outside-plan': 'These outputs are NOT the outputs of your plan. Do not confirm on the device — cancel there and reset the plan.',
+            'plan-order': 'Verify these values on your Trezor. These are the values from your plan — the exact signing order could not be read. Compare each address and amount with the device screen before you confirm.' }[kind];
+          check(said.includes(sentence), `signing values, ${kind}: the sentence above the values is missing: ${said}`);
+          // The heading names the device's order only where the order was read from what the device is handed.
+          if (kind === 'plan-order') check(said.includes('Outputs · to the new wallet 3 to compare') && !said.includes('in the device’s order'), `signing values, ${kind}: the outputs heading may not name the device's order: ${said}`);
+          else check(said.includes('Outputs · to the new wallet, in the device’s order 3 to compare'), `signing values, ${kind}: the outputs heading: ${said}`);
+          if (kind === 'two-inputs') check(said.includes('Inputs · the coins being spent') && !said.includes('Input ·'), `signing values, ${kind}: the heading of two inputs: ${said}`);
+          else check(said.includes('Input · the coin being spent') && !said.includes('Inputs ·'), `signing values, ${kind}: the input heading says "Input · the coin being spent": ${said}`);
+          check(!said.includes('not shown by every device'), `signing values, ${kind}: "not shown by every device" is on the panel: ${said}`);
+          check(!/group|in fours/i.test(said), `signing values, ${kind}: no text may say how the device groups an address: ${said}`);
+        }
+        // The elements of the panel that reach outside it, by class.
+        const outside = () => page.locator(panel).evaluate(root => { const box = root.getBoundingClientRect(); return [...root.querySelectorAll('*')].filter(e => e.getClientRects().length && (e.getBoundingClientRect().right > box.right + 0.5 || e.getBoundingClientRect().left < box.left - 0.5)).map(e => e.className).join(' | '); });
+        const selected = () => page.evaluate(() => String(getSelection()));
+        const noClipboard = () => page.evaluate(() => { window.__clipboard = navigator.clipboard; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }); });
+        const clipboardBack = () => page.evaluate(() => { getSelection().removeAllRanges(); Object.defineProperty(navigator, 'clipboard', { configurable: true, value: window.__clipboard }); });
+        // Two coins: each numbered, each with its own address, short coin id and links; a link selects its own row's value.
+        if (kind === 'two-inputs') {
+          const [a, b] = SIGNING_TWO_INPUTS.inputs;
+          eq(await text(page, `${panel} [title="${a.outpoint}"]`), '3b1e5c0a9d2f47…c2e4f6:0', 'signing values, two inputs: the first coin id as shown');
+          eq(await text(page, `${panel} [title="${b.outpoint}"]`), 'e07a4c19b6d238…8c0e21:4', 'signing values, two inputs: the second coin id as shown');
+          for (const addr of [a.address, b.address]) eq(await page.locator(panel).getByRole('img', { name: addr, exact: true }).count(), 1, `signing values, two inputs: elements named by the whole address ${addr}`);
+          same(await page.locator(`${panel} [data-copy]`).allTextContents(), ['copy', 'copy', 'copy', 'copy address', 'copy coin', 'copy address', 'copy coin'], 'signing values, two inputs: the copy links');
+          await noClipboard();
+          for (const [link, value] of [['Copy coin id of input 2', b.outpoint], ['Copy address of input 2', b.address], ['Copy coin id of input 1', a.outpoint], ['Copy address of output 3', SV.outputs[2].to_address]]) {
+            await page.locator(panel).getByRole('button', { name: link, exact: true }).click();
+            eq(await selected(), value, `signing values, two inputs, no clipboard: what "${link}" selects`);
+          }
+          await clipboardBack();
+        }
+        const SIDES = { 1440: 'right', 1100: 'under', 1024: 'under', 390: 'under' };
+        for (const width of kind === 'widths' ? [1440, 1100, 1024, 390] : kind === 'outside-plan' ? [1440] : []) {
+          await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+          await page.waitForFunction(phone => !!document.querySelector('#sign-phone-list #sign-open') === phone, width === 390, { timeout: 3000 });
+          await page.locator(panel).scrollIntoViewIfNeeded();
+          const where = `signing values @ ${width}px`;
+          const shown = [...SV.outputs.map(o => o.to_address), SV.inputs[0].address], inks = INKS[job.context.colorScheme];
+          const g = await page.evaluate(({ panel, addresses }) => {
+            const root = document.querySelector(panel), box = root.getBoundingClientRect();
+            // The element that holds an address and nothing else, and how many characters each of its lines holds.
+            const holder = a => [...root.querySelectorAll('*')].filter(e => e.textContent === a).pop() || null;
+            const lines = el => {
+              const out = [], walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+              for (let n = walker.nextNode(); n; n = walker.nextNode()) for (let i = 0; i < n.nodeValue.length; i++) {
+                if (/\s/.test(n.nodeValue[i])) continue;
+                const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + 1);
+                const top = r.getBoundingClientRect().top, last = out[out.length - 1];
+                if (last && Math.abs(last.top - top) < 4) last.n++; else out.push({ top, n: 1 });
+              }
+              return out.map(l => l.n);
+            };
+            const rect = el => { const b = el.getBoundingClientRect(); return { top: b.top, bottom: b.bottom, left: b.left, right: b.right }; };
+            return {
+              height: document.getElementById('sign-now').getBoundingClientRect().height, wide: box.width,
+              pageScrolls: document.scrollingElement.scrollWidth - document.scrollingElement.clientWidth,
+              addresses: addresses.map(a => { const el = holder(a); return el ? { lines: lines(el), ...rect(el), groups: [...el.children].map(c => ({ text: c.textContent, color: getComputedStyle(c).color })) } : null; }),
+            };
+          }, { panel, addresses: shown });
+          const amt = async sats => page.locator(`${panel} [data-sats="${sats}"]`).evaluateAll(els => els.map(e => { const b = e.getBoundingClientRect(); return { top: b.top, bottom: b.bottom, left: b.left, right: b.right }; }));
+          check(g.addresses.every(Boolean), `${where}: an address is not on the panel as one value`);
+          g.addresses.forEach((a, i) => {
+            const name = i < SV.outputs.length ? `output ${i + 1}'s address` : `the input's address`;
+            eq(a.lines.reduce((x, y) => x + y, 0), shown[i].length, `${where}: ${name}, characters shown`);
+            check(a.lines.slice(0, -1).every(n => n >= 4 && n % 4 === 0), `${where}: ${name} is written in lines of ${JSON.stringify(a.lines)} characters: a line holds fewer than four, or breaks inside a group of four`);
+          });
+          if (width !== 390) check(g.height < 1000, `${where}: the panel is ${g.height} px tall, 1,000 px or more`);
+          check(g.pageScrolls <= 0, `${where}: the page scrolls sideways by ${g.pageScrolls} px`);
+          eq(await outside(), '', `${where}: elements that reach outside the panel`);
+          // The order on screen: the outputs, the fee, the total, the input.
+          const [o1, o2, o3] = [await amt(61204), await amt(58411), await amt(46222)], fee = await amt(103), whole = await amt(165940);
+          same([o1.length, o2.length, o3.length, fee.length, whole.length], [1, 1, 1, 1, 2], `${where}: one amount for each output and for the fee, and two of the whole coin (the total and the input)`);
+          const tops = [g.addresses[0].top, g.addresses[1].top, g.addresses[2].top, fee[0].top, whole[0].top, g.addresses[3].top];
+          check(tops.every((t, i) => !i || t > tops[i - 1]), `${where}: the order on screen is not outputs, fee, total, input (tops ${JSON.stringify(tops.map(Math.round))})`);
+          check(whole[1].top >= g.addresses[3].top - 1, `${where}: the input's amount is above its address`);
+          // Each amount right of its address on a wide panel, under it on a narrow one.
+          [[o1[0], g.addresses[0]], [o2[0], g.addresses[1]], [o3[0], g.addresses[2]], [whole[1], g.addresses[3]]].forEach(([a, addr], i) => {
+            const side = a.left >= addr.right && a.top < addr.bottom ? 'right' : a.top >= addr.bottom - 1 ? 'under' : 'neither';
+            eq(side, SIDES[width], `${where} (panel ${Math.round(g.wide)} px): where amount ${i + 1} sits by its address`);
+          });
+          const edges = (SIDES[width] === 'right' ? [o1[0], o2[0], o3[0], fee[0], whole[0], whole[1]] : [fee[0], whole[0]]).map(a => Math.round(a.right * 2) / 2);
+          check(edges.every(e => Math.abs(e - edges[0]) <= 0.5), `${where}: the amounts do not end on one line (right edges ${JSON.stringify(edges)})`);
+          // Groups of four, alternating bright and dim: two colours, the first the page's ink.
+          g.addresses.forEach((a, i) => {
+            same(a.groups.map(x => x.text.length), [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2], `${where}: the groups of address ${i + 1}`);
+            const odd = new Set(a.groups.filter((_, k) => k % 2 === 0).map(x => x.color)), even = new Set(a.groups.filter((_, k) => k % 2 === 1).map(x => x.color));
+            same([[...odd], [...even]], [[inks.ink], [inks.stone]], `${where}: the colours of the groups of address ${i + 1}, odd groups then even ones`);
+          });
+          // The fee is in the "needs you" colour; its unit stays dim, as every amount's.
+          same(await page.locator(`${panel} [data-sats="103"]`).evaluate(el => { const out = [], w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT); for (let n = w.nextNode(); n; n = w.nextNode()) if (n.nodeValue.trim()) out.push([n.nodeValue.trim(), getComputedStyle(n.parentElement).color]); return out; }),
+            [['0.00000103', inks.needsYou], ['BTC', inks.stone], ['103 sats', inks.needsYou]], `${where}: the fee's text and its colours`);
+          // One value for the browser: selected, it is the address with no spaces; its name is the whole address.
+          for (const a of [SV.outputs[0].to_address, SV.inputs[0].address]) {
+            const named = page.locator(panel).getByRole('img', { name: a, exact: true });
+            eq(await named.count(), 1, `${where}: elements named by the whole address ${a}`);
+            await named.selectText();
+            eq(await selected(), a, `${where}: the text selected from an address`);
+          }
+          // A real copy of that selection, with the browser's own Copy and Paste: the address, no spaces.
+          if (width === 1440) {
+            await page.locator(panel).getByRole('img', { name: SV.outputs[0].to_address, exact: true }).selectText();
+            await page.keyboard.press('ControlOrMeta+c');
+            // Pasted into a box of the test's own (the page is given no clipboard to read on this origin).
+            await page.evaluate(() => { const box = document.createElement('textarea'); box.id = 'pasted-by-the-test'; box.style.cssText = 'position:fixed;top:0;left:0'; document.body.append(box); box.focus({ preventScroll: true }); });
+            await page.keyboard.press('ControlOrMeta+v');
+            eq(await page.locator('#pasted-by-the-test').inputValue(), SV.outputs[0].to_address, `${where}: what the browser's Copy command takes from a selected address`);
+            await page.evaluate(() => document.getElementById('pasted-by-the-test').remove());
+          }
+          // A click on an address selects the whole of it, as a click on a value of the old panel did.
+          await page.locator(panel).getByRole('img', { name: SV.outputs[1].to_address, exact: true }).locator('> span').nth(5).click();
+          eq(await selected(), SV.outputs[1].to_address, `${where}: the text selected by a click on a group of an address`);
+          await page.evaluate(() => getSelection().removeAllRanges());
+          // The input's coin id is shortened on screen and whole in its title.
+          eq(await text(page, `${panel} [title="${SV.inputs[0].outpoint}"]`), '948fa8de1f33f0…319874:1', `${where}: the input's coin id as shown`);
+          await amountsDrawn(page, where);
+          if (SHOTS) await page.locator('#sign-now').screenshot({ path: path.join(dir, `panel-${width}.png`), animations: 'disabled' });
+          if (SHOTS) await page.screenshot({ path: path.join(dir, `page-${width}.png`), animations: 'disabled' });
+        }
+        // Where the browser gives the page no clipboard, "copy coin" writes the whole coin id in
+        // place of the short one and selects it. At 1024 px the id is wider than its row: it wraps.
+        if (kind === 'widths') {
+          await page.setViewportSize({ width: 1024, height: 1000 });
+          await noClipboard();
+          await page.locator(panel).getByRole('button', { name: 'Copy coin id of input 1', exact: true }).click();
+          eq(await selected(), SV.inputs[0].outpoint, 'signing values, no clipboard: what "copy coin" selects');
+          eq(await outside(), '', 'signing values, no clipboard: elements that reach outside the panel once the whole coin id is written');
+          await clipboardBack();
+        }
+        await page.setViewportSize({ width: 1440, height: 1000 });
+      }
+      // Review 4: a scan on Tools is running when the price changes. The result of the scan
+      // before it is not put back under the running one.
+      if (job.checkPriceKeeps === 'tools-running' && screen === 'tools') {
+        const where = 'price changes during a Tools scan', FIRST = 'bc1q' + 'k'.repeat(38), SECOND = 'bc1q' + 'n'.repeat(38);
+        await page.locator('#tool-xpub').fill('first-public-key');
+        await page.locator('#tool-scan-btn').click();
+        await page.locator('#tool-result').getByText(FIRST).waitFor({ timeout: 5000 });
+        let letGo; job.gate.hold = new Promise(done => { letGo = () => { job.gate.hold = null; done(); }; });
+        await page.locator('#tool-xpub').fill('second-public-key');
+        await page.locator('#tool-scan-btn').click();
+        await page.locator('#tool-msg').getByText('Scanning through your configured node…').waitFor({ timeout: 5000 });
+        eq((await page.locator('#tool-result').innerText()).includes(FIRST), false, `${where}: the first key's result is gone once the second scan runs`);
+        await savePrice(page, '90000', '$90,000 per bitcoin');
+        await page.getByRole('button', { name: 'wallet tools', exact: true }).click();
+        eq(await text(page, '#tool-msg'), 'Scanning through your configured node…', `${where}: the second scan is still running`);
+        eq((await page.locator('#tool-result').innerText()).includes(FIRST), false, `${where}: the first key's result is shown under the second key's running scan`);
+        letGo();
+        await page.locator('#tool-result').getByText(SECOND).waitFor({ timeout: 5000 });
+        eq(await page.locator('#tool-result tbody tr:first-child td:last-child [data-sats="654321"]').getAttribute('title'), '654,321 sats · ≈ $589', `${where}: the second key's balance at 90,000`);
+      }
+      // Review 5: accounts of a device scan the user closed stay closed, and the one left open
+      // stays open, when the price changes; what is typed in the form stays.
+      if (job.checkPriceKeeps === 'tools-folds' && screen === 'tools') {
+        const where = 'price changes with a device scan shown', accounts = '#tool-tz-result details.tool-acct';
+        const opened = () => page.locator(accounts).evaluateAll(els => els.map(d => d.open));
+        await page.locator('#tool-tz-scan-btn').click();
+        await page.locator(accounts).first().waitFor({ timeout: 5000 });
+        same(await opened(), [true, true, true], `${where}: every account is open at first`);
+        await page.locator(`${accounts} > summary`).nth(1).click();
+        await page.locator(`${accounts} > summary`).nth(2).click();
+        same(await opened(), [true, false, false], `${where}: the user closes two accounts`);
+        await page.locator('#tool-xpub').fill('typed and not scanned');
+        eq(await page.locator(`${accounts} >> nth=0`).locator('summary [data-sats="111111"]').getAttribute('title'), '≈ $88.89', `${where}: the first account's total at 80,000`);
+        const letGo = await savePrice(page, '90000', null, job.gate);
+        await page.getByRole('button', { name: 'wallet tools', exact: true }).click();
+        await page.locator(`${accounts} > summary`).first().focus();
+        letGo();
+        await page.locator(`${accounts} summary [data-sats="111111"][title="≈ $100.00"]`).waitFor({ timeout: 5000 });
+        same(await opened(), [true, false, false], `${where}: the accounts the user closed are still closed, the open one still open`);
+        eq(await page.locator('#tool-xpub').inputValue(), 'typed and not scanned', `${where}: the text typed is still there`);
+        eq(await page.evaluate(() => { const a = document.activeElement; return !!a && a.tagName === 'SUMMARY' && a.parentElement === document.querySelector('#tool-tz-result details.tool-acct'); }), true, `${where}: the keyboard focus is still on the first account's line`);
+      }
+      // Review 7: with a price, the states a screen's first view lacks: the open rows of Saved
+      // review and of the signing queue, the Timeline inspector with each part of its flow, and
+      // the change-pace drawer. `job.pricedPanels` names the ones this scenario has.
+      if (job.pricedPanels) {
+        const opened = [], where = `with a price, ${screen}`;
+        if (screen === 'plan' && await count(page, '#plan-mode-rev')) {
+          await page.locator('#plan-mode-rev').click();
+          const rows = page.locator('#p-flows tr.c-row').filter({ visible: true });
+          if (await rows.count()) {
+            if (await rows.first().getAttribute('aria-expanded') !== 'true') await rows.first().locator('td').first().click();
+            await page.locator('#p-flows tr.c-row[aria-expanded="true"] + tr.c-detail').first().waitFor({ timeout: 5000 });
+            await amountsDrawn(page, `${where}: an open row of Saved review`, true); opened.push('review row');
+          }
+        }
+        if (screen === 'sign' && await count(page, '#sign-list tr.c-row')) {
+          const first = page.locator('#sign-list tr.c-row').first();
+          if (await first.getAttribute('aria-expanded') !== 'true') await first.locator('td').first().click();
+          await page.locator('#sign-list tr.c-row[aria-expanded="true"]').first().waitFor({ timeout: 5000 });
+          await amountsDrawn(page, `${where}: an open row of the signing queue`, true); opened.push('queue row');
+        }
+        if (screen === 'timeline' && await count(page, '#viz-rows tr.c-row')) {
+          await page.locator('#viz-rows tr.c-row').first().locator('td').first().click();
+          await page.waitForSelector('#tx-inspector:not(.hidden)', { state: 'visible' });
+          const parts = page.locator('#tx-inspector-flow button.fn');
+          for (let i = 0, n = await parts.count(); i < n; i++) { await parts.nth(i).click(); await amountsDrawn(page, `${where}: the inspector, part ${i + 1} of its flow`, true); }
+          opened.push('inspector');
+        }
+        if (screen === 'overview' && await visible(page, '#dash-pace-btn')) {
+          await page.locator('#dash-pace-btn').click();
+          await page.waitForSelector('#pace-card:not(.hidden)', { state: 'visible' });
+          await amountsDrawn(page, `${where}: the change-pace drawer`, true); opened.push('pace drawer');
+          await page.locator('#pace-close-btn').click();
+        }
+        const expected = { plan: 'review row', sign: 'queue row', timeline: 'inspector', overview: 'pace drawer' }[screen];
+        if (expected) same(opened, job.pricedPanels.includes(expected) ? [expected] : [], `${where}: the states this scenario has`);
       }
       if (job.checkSignWorkstation && screen === 'sign') {
         const theme = job.checkSignWorkstation;
@@ -3553,7 +5541,7 @@ async function runJob(browser, job) {
           await sweep('#old-hw-device', 'large', null, [[1100, 1000]]);
           await sweep('#new-hw-device', 'large', null, [[1100, 1000]]);
         } else if (screen === 'wallets') {
-          await page.getByRole('button', { name: 'use another device', exact: true }).click();
+          await page.getByRole('button', { name: 'Verify on hardware wallet', exact: true }).click();
           await page.locator('#verify-hw-device').getByRole('radio', { name: 'Ledger', exact: true }).check();
           await sweep('#verify-hw-device', 'compact');
           await page.locator('#old-replace-btn').click();
@@ -3833,6 +5821,8 @@ async function runJob(browser, job) {
         same([await off('Select only these 16'), await off('Add to selection'), await off('Remove from selection')], [true, true, true], `${where}: the three filter buttons are disabled`);
         eq(await page.getByRole('checkbox', { name: 'Select the 16 coins shown', exact: true }).isDisabled(), true, `${where}: the header box is disabled`);
         eq(await page.locator('#utxo-list tbody input.pick:not(:disabled)').count(), 0, `${where}: no coin can be ticked`);
+        eq(await page.locator('#coin-chips').getByRole('button', { name: /^Key visible/ }).textContent(), 'Key visible1', `${where}: a key-visible coin outside the plan`);
+        eq(await page.getByRole('button', { name: 'Select only key-visible coins', exact: true }).count(), 0, `${where}: no button to select it with`);
       }
       // first-box-run 16: with a plan saved and locked, Configure shows the saved plan. It asks for
       // no estimate, shows nothing as a failure, and offers one button to the review.
@@ -3849,7 +5839,9 @@ async function runJob(browser, job) {
         eq(seen.generates, 1, `${where}: one plan was created`);
         // The notes from creating the plan: one line each, at its own level, on Saved review.
         const notes = page.getByRole('region', { name: 'Notes on this plan', exact: true });
-        const noteLines = () => notes.locator('.plan-note').evaluateAll((els, levels) => els.map(el => [levels[getComputedStyle(el).color] || getComputedStyle(el).color, el.querySelector('b').textContent, el.textContent.replace(/\s+/g, ' ').trim(), el.getAttribute('role')]),
+        // Read in one step: the page draws the notes again when the saved plan is read, and a
+        // note taken from the page in between has no colour.
+        const noteLines = () => notes.evaluate((card, levels) => [...card.querySelectorAll('.plan-note')].map(el => [levels[getComputedStyle(el).color] || getComputedStyle(el).color, el.querySelector('b').textContent, el.textContent.replace(/\s+/g, ' ').trim(), el.getAttribute('role')]),
           { [TONES[theme].needsYou]: 'amber', [TONES[theme].stone]: 'grey', [TONES[theme].failed]: 'red' });
         const NOTES = [
           ['amber', '5 destination addresses were skipped.', '5 destination addresses were skipped. They already had history on the chain, so the plan started at the next unused address. Is the destination wallet in use somewhere else?', null],
@@ -4051,115 +6043,494 @@ async function runJob(browser, job) {
           eq(await card.isVisible(), false, `${at}: no notes beside a plan that could not be loaded`);
         } finally { await subCtx.close(); }
       }
-      // first-box-run 12: the address check on a device is offered only where a device is
-      // involved. A pasted key folds it behind one explained line; a device import offers one
-      // button naming the device. The controls line up at both widths.
+      // D172: the destination's address check opens from one button. The card asks for no address
+      // and shows none until the button is pressed, no device is picked for the user, and one line
+      // says whether an address was checked on a device in this page session.
+      if (job.checkVerifyRow || job.checkVerifyImport || job.checkVerifyTrezor || job.checkVerifyLate) page.setDefaultTimeout(5000);
+      const destCheck = {
+        verify: page.getByRole('button', { name: 'Verify on hardware wallet', exact: true }),
+        said: page.locator('#new-verify-status'),
+        group: page.getByRole('radiogroup', { name: 'Hardware wallet for address verification', exact: true }),
+        show: page.getByRole('button', { name: /^Show the address on my / }),
+        other: page.getByRole('button', { name: 'use another device', exact: true }),
+        listed: () => page.locator('#new-verify-addrs code').allInnerTexts(),
+        picked: place => page.locator(`${place} input:checked`).evaluateAll(els => els.map(el => el.value)),
+        // As the user has it: a scan from the Plan step reads the wallet list again.
+        redraw: async () => {
+          await page.locator('#nav button.nv[data-s="wizard"][data-step="2"]').click();
+          const read = page.waitForResponse(a => new URL(a.url()).pathname === '/api/wallets');
+          await page.locator('button[onclick^="syncOld"]').filter({ visible: true }).first().click();
+          await read;
+          await page.waitForTimeout(150);
+          await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+        },
+        reload: async () => {
+          await page.reload({ waitUntil: 'domcontentloaded' });
+          await page.waitForFunction(() => !document.body.classList.contains('vault-gated'), null, { timeout: 5000 });
+          await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+          await page.locator('#new-status-pill').getByText('stored in this vault').waitFor({ timeout: 5000 });
+        },
+        closed: async (server, where) => {
+          same(server.asks, [], `${where}: no address was asked for`);
+          check(!/tb1q/.test(await page.locator('#wz-3').textContent()), `${where}: no address is on the card`);
+          eq(await destCheck.group.isVisible(), false, `${where}: no picker while closed`);
+          eq(await destCheck.show.filter({ visible: true }).count(), 0, `${where}: no check button while closed`);
+          eq(await destCheck.verify.getAttribute('aria-expanded'), 'false', `${where}: the check is closed`);
+          eq(await destCheck.said.innerText(), 'not checked on a device', `${where}: the status line`);
+        },
+        shows: async (server, addresses, where) => {
+          await page.locator('#new-verify-addrs code').nth(addresses.length - 1).waitFor({ timeout: 3000 }).catch(() => { throw new Failure(`${where}: the addresses did not come`); });
+          eq(await destCheck.verify.getAttribute('aria-expanded'), 'true', `${where}: the check is open`);
+          same(await destCheck.listed(), addresses, `${where}: the addresses listed`);
+          same(server.asks, [`?start=0&count=${addresses.length}`], `${where}: asked for once, at the press`);
+        },
+      };
       if (job.checkVerifyRow && screen === 'wallets') {
-        const { theme, source } = job.checkVerifyRow, where = w => `verify row (${source}, ${theme} @ ${w}px)`;
-        const group = page.getByRole('radiogroup', { name: 'Hardware wallet for address verification', exact: true });
-        const show = page.getByRole('button', { name: /^Show the address on my / });
-        const other = page.getByRole('button', { name: 'use another device', exact: true });
-        const fold = page.locator('#wz-3 summary', { hasText: 'This key is from a hardware wallet? Check the address on its screen' });
-        const explain = page.getByText('Connect the device that holds this key. It shows the first receive address on its own screen, and Longship compares it with the one above. Optional.', { exact: true });
+        const { theme, source, server } = job.checkVerifyRow, where = w => `verify row (${source}, ${theme} @ ${w}px)`, at = where(1440);
+        const { verify, said, group, show, other } = destCheck, multi = source === 'multisig';
         const box = async loc => { const b = await loc.boundingBox(); return { left: Math.round(b.x), top: Math.round(b.y), h: Math.round(b.height), right: Math.round(b.x + b.width) }; };
         const H = w => (w >= 1024 ? 36 : 44);
-        const opened = async w => {
-          const g = await box(group), b = await box(show);
-          const boxes = await page.locator('#verify-hw-device label').evaluateAll(ls => ls.map(l => Math.round(l.getBoundingClientRect().height)));
-          same(boxes, Array(5).fill(H(w)), `${where(w)}: every device box is as tall as the button`);
-          eq(b.h, H(w), `${where(w)}: the button's height`);
-          eq(b.left, g.left, `${where(w)}: the picker and the button start at the same edge`);
-          check(b.top >= g.top + g.h, `${where(w)}: the button sits under the picker (${JSON.stringify([g, b])})`);
-          check(g.right <= w && b.right <= w, `${where(w)}: the controls stay on the page (${JSON.stringify([g, b])})`);
-          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-          check(overflow <= 1, `${where(w)}: the page scrolls sideways (${overflow}px)`);
+        const eachWidth = async (name, fn) => {
+          for (const [w, h] of [[1440, 1000], [390, 844]]) {
+            await page.setViewportSize({ width: w, height: h });
+            await layoutInvariants(page, where(w));
+            if (fn) await fn(w);
+            await shot(`verify-row-${source}-${name}-${theme}`, w);
+          }
+          await page.setViewportSize({ width: 1440, height: 1000 });
         };
-        eq(await page.getByRole('button', { name: 'Verify on device', exact: true }).count(), 0, `${where(1440)}: no button is called "Verify on device"`);
-        // Only a device import may say the destination was verified on a device.
-        eq(await page.locator('#wz-3 .wz-card-top .sub').innerText(), { device: 'a fresh wallet, verified on your device', ledger: 'a fresh wallet, verified on your device', pasted: 'a fresh wallet, from a pasted key', multisig: 'a fresh multisig wallet' }[source], `${where(1440)}: the card's sub-line`);
-        if (source === 'multisig') {
-          // One button for the first address and one per listed address, all in the same words.
-          await group.getByRole('radio', { name: 'Jade', exact: true }).check();
-          for (const [w, h] of [[1440, 1000], [390, 844]]) {
-            await page.setViewportSize({ width: w, height: h });
-            same(await show.allInnerTexts(), Array(4).fill('Show the address on my Jade'), `${where(w)}: the buttons name the picked device`);
-            const rights = await show.evaluateAll(bs => bs.map(b => Math.round(b.getBoundingClientRect().right)));
-            check(rights.every(x => x <= w), `${where(w)}: every button stays on the page (${rights})`);
-            const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-            check(overflow <= 1, `${where(w)}: the page scrolls sideways (${overflow}px)`);
-            await show.last().scrollIntoViewIfNeeded();
-            await shot(`verify-row-multisig-${theme}`, w);
-          }
-          await page.setViewportSize({ width: 1440, height: 1000 });
-        } else if (source === 'ledger') {
-          // A freshly loaded page has Trezor picked; the stored row knows it was a Ledger.
-          eq(await show.innerText(), 'Show the address on my Ledger', `${where(1440)}: the button names the device the wallet was imported from`);
-          eq(await text(page, '#new-facts'), "First receive address. Check it on your Ledger's own screen: a compromised computer cannot draw there.", `${where(1440)}: the words under the address`);
-          eq(await group.isVisible(), false, `${where(1440)}: no picker until "use another device"`);
-          await other.click();
-          await group.getByRole('radio', { name: 'Jade', exact: true }).check();
-          eq(await show.innerText(), 'Show the address on my Jade', `${where(1440)}: after "use another device" the button names the picked device`);
-        } else if (source === 'device') {
-          eq(await text(page, '#new-facts'), "First receive address. Check it on your Trezor's own screen: a compromised computer cannot draw there.", `${where(1440)}: the words under the address`);
-          eq(await fold.isVisible(), false, `${where(1440)}: no folded line for a device import`);
-          for (const [w, h] of [[1440, 1000], [390, 844]]) {
-            await page.setViewportSize({ width: w, height: h });
-            await show.scrollIntoViewIfNeeded();
-            eq(await show.innerText(), 'Show the address on my Trezor', `${where(w)}: one button naming the device`);
-            eq(await group.isVisible(), false, `${where(w)}: no picker until "use another device"`);
+        const sourceCard = async label => eq((await page.locator('#wz-2').innerText()).split('\n').join('|'), SOURCE_CARD, `${at}: the source card ${label}`);
+        // A stored destination, the page loaded again, then its card drawn again.
+        server.asks.length = 0;
+        await destCheck.reload();
+        await sourceCard('before the check');
+        await destCheck.closed(server, `${at}, after a reload`);
+        await destCheck.redraw();
+        await destCheck.closed(server, `${at}, drawn again`);
+        eq(await page.locator('#wz-3 .wz-card-top .sub').innerText(), { ledger: 'a fresh wallet, from a hardware wallet', unnamed: 'a fresh wallet, from a hardware wallet', pasted: 'a fresh wallet, from a pasted key', multisig: 'a fresh multisig wallet' }[source], `${at}: the card's sub-line`);
+        eq(await text(page, '#new-headline'), multi ? 'Multisig · 2-of-3 P2WSH (BIP48)' : 'Native SegWit · account 0', `${at}: the headline`);
+        eq(await text(page, '#new-facts'), { ledger: 'Imported from your Ledger · only this latest import is ever paid.', unnamed: 'Imported from a hardware wallet · only this latest import is ever paid.', pasted: 'Imported from a pasted key · only this latest import is ever paid.', multisig: 'Imported from a coordinator descriptor · only this latest import is ever paid.' }[source], `${at}: the line under it`);
+        if (multi) check((await page.locator('#new-ms-verify').innerText()).includes(MS_DESCRIPTOR), `${at}: the descriptor stays on the card while the check is closed`);
+        if (source === 'pasted') {
+          const kv = await text(page, '#new-captured');
+          check(/not in the descriptor · imported from a pasted key/.test(kv), `${at}: the Fingerprint line: "${kv}"`);
+          check(!/signing/.test(kv), `${at}: a destination never signs, and its key list says nothing about signing: "${kv}"`);
+        }
+        await eachWidth('closed', async w => eq((await box(verify)).h, H(w), `${where(w)}: the button's height`));
+
+        // Opened from the keyboard: the focus stays on the button, and Tab goes on into the check.
+        await verify.focus();
+        await page.keyboard.press('Enter');
+        const addresses = multi ? MS_RECEIVE : [FIRST_RECEIVE];
+        await destCheck.shows(server, addresses, at);
+        eq(await page.evaluate(() => document.activeElement.textContent.trim()), 'Verify on hardware wallet', `${at}: the focus stays on the button`);
+        await sourceCard('with the check open');
+        await page.keyboard.press('Tab');
+        eq(await page.evaluate(() => document.getElementById('new-verify-body').contains(document.activeElement)), true, `${at}: Tab goes into the check`);
+
+        if (source === 'ledger') {
+          eq(await show.innerText(), 'Show the address on my Ledger', `${at}: the button names the device the wallet was imported from`);
+          eq(await show.isEnabled(), true, `${at}: and can be pressed`);
+          eq(await group.isVisible(), false, `${at}: no picker until "use another device"`);
+          eq(await text(page, '#new-verify-help'), "First receive address. Check it on your Ledger's own screen: a compromised computer cannot draw there.", `${at}: the words over the address`);
+          await eachWidth('open', async w => {
             const b = await box(show), o = await box(other);
-            same([b.top, b.h, o.top, o.h], [b.top, H(w), b.top, H(w)], `${where(w)}: the button and "use another device" share a top and a height`);
+            same([b.h, o.top, o.h], [H(w), b.top, H(w)], `${where(w)}: the button and "use another device" share a top and a height`);
             check(o.left >= b.right && o.right <= w, `${where(w)}: "use another device" sits beside the button, on the page (${JSON.stringify([b, o])})`);
-            await shot(`verify-row-device-${theme}`, w);
-          }
-          await page.setViewportSize({ width: 1440, height: 1000 });
-          await other.click();
-          eq(await group.isVisible(), true, `${where(1440)}: "use another device" opens the picker`);
-          eq(await other.count(), 0, `${where(1440)}: "use another device" is gone once the picker is open`);
-          await group.getByRole('radio', { name: 'Ledger', exact: true }).check();
-          eq(await show.innerText(), 'Show the address on my Ledger', `${where(1440)}: the button names the picked device`);
-          eq(await text(page, '#new-facts'), "First receive address. Check it on your Ledger's own screen: a compromised computer cannot draw there.", `${where(1440)}: the words under the address name the picked device`);
-        } else {
-          eq(await text(page, '#new-facts'), 'First receive address. Compare it with the one your wallet shows for this seed.', `${where(1440)}: the words under the address`);
-          const kv = await page.locator('#new-captured').innerText();
-          check(/not in the descriptor · imported from a pasted key/.test(kv.replace(/\s+/g, ' ')), `${where(1440)}: the Fingerprint line: "${kv}"`);
-          check(!/signing/.test(kv), `${where(1440)}: a destination never signs, and its key list says nothing about signing: "${kv}"`);
-          for (const [w, h] of [[1440, 1000], [390, 844]]) {
-            await page.setViewportSize({ width: w, height: h });
-            await fold.scrollIntoViewIfNeeded();
-            eq(await fold.isVisible(), true, `${where(w)}: the folded line is in view`);
-            eq(await group.isVisible(), false, `${where(w)}: no picker while folded`);
-            eq(await show.isVisible(), false, `${where(w)}: no "Show the address" button while folded`);
-            eq(await explain.isVisible(), false, `${where(w)}: the explanation is folded too`);
-            await shot(`verify-row-pasted-${theme}`, w);
-          }
-          await page.setViewportSize({ width: 1440, height: 1000 });
-          await fold.click();
-          eq(await explain.isVisible(), true, `${where(1440)}: opened, one sentence says what happens`);
-          eq(await group.isVisible(), true, `${where(1440)}: opened, the picker shows`);
-          eq(await show.innerText(), 'Show the address on my Trezor', `${where(1440)}: opened, one button naming the device`);
-          eq(await other.count(), 0, `${where(1440)}: no "use another device" beside an open picker`);
-          // The check itself, pressed inside the fold: the stand-in Trezor shows the same address.
+          });
           await show.click();
-          const result = page.locator('#new-verify-fold [role="status"]');
-          await result.getByText('device matches', { exact: true }).waitFor({ timeout: 5000 }).catch(() => { throw new Failure(`${where(1440)}: pressing the button in the fold gave no result`); });
-          eq((await result.innerText()).replace(/\s+/g, ' ').trim(), "device matches Trezor confirmed m/84'/1'/0'/0/0", `${where(1440)}: the result line, inside the fold`);
-          eq(await show.innerText(), 'Show the address on my Trezor', `${where(1440)}: the button reads the same after the check`);
+        } else {
+          same([await group.isVisible(), await destCheck.picked('#verify-hw-device')], [true, []], `${at}: the picker is open with no device checked`);
+          eq(await other.filter({ visible: true }).count(), 0, `${at}: no "use another device" beside an open picker`);
+          same(await show.evaluateAll(bs => bs.map(b => [b.textContent, b.disabled])), Array(multi ? 4 : 1).fill(['Show the address on my device', true]), `${at}: nothing can be checked before a device is picked`);
+          if (!multi) eq(await text(page, '#new-verify-help'), source === 'pasted' ? 'First receive address. Compare it with the one your wallet shows for this seed.' : 'First receive address. Pick your device and check it on the device\'s own screen: a compromised computer cannot draw there.', `${at}: the words over the address`);
+          eq(await page.getByText('Connect the device that holds this key. It shows the first receive address on its own screen, and Longship compares it with the one above. Optional.', { exact: true }).isVisible(), source === 'pasted', `${at}: a pasted key says what the check does`);
+          await eachWidth('open', async w => {
+            const g = await box(group), b = await box(show.first());
+            same(await page.locator('#verify-hw-device label').evaluateAll(ls => ls.map(l => Math.round(l.getBoundingClientRect().height))), Array(5).fill(H(w)), `${where(w)}: every device box is as tall as the button`);
+            same([b.h, b.left], [H(w), g.left], `${where(w)}: the button's height, and its edge under the picker's`);
+            check(b.top >= g.top + g.h, `${where(w)}: the button sits under the picker (${JSON.stringify([g, b])})`);
+          });
+          await group.getByRole('radio', { name: 'Ledger', exact: true }).check();
+          same(await show.evaluateAll(bs => bs.map(b => [b.textContent, b.disabled])), Array(multi ? 4 : 1).fill(['Show the address on my Ledger', false]), `${at}: the buttons name the picked device`);
+          await show.last().click();
         }
-        if (source !== 'multisig') for (const [w, h] of [[1440, 1000], [390, 844]]) {
-          await page.setViewportSize({ width: w, height: h });
-          await show.scrollIntoViewIfNeeded();
-          await opened(w);
-          await shot(`verify-row-${source}-open-${theme}`, w);
+        // A match sets the line; the check stays as it is across a redraw, with no second request.
+        const result = multi ? page.locator('.ms-verify-2') : page.locator('#new-verify-device-msg');
+        const says = async (words, label) => result.getByText(words, { exact: true }).waitFor({ timeout: 5000 }).catch(async () => { throw new Failure(`${at}: ${label}: "${await result.innerText()}"`); });
+        await says('device matches', 'the check gave no match');
+        eq(await said.innerText(), 'checked on Ledger', `${at}: the status line after a match`);
+        await destCheck.redraw();
+        await destCheck.shows(server, addresses, `${at}, drawn again while open`);
+        await says('device matches', 'the result was lost in a redraw');
+        eq(await said.innerText(), 'checked on Ledger', `${at}: the status line after a redraw`);
+        await sourceCard('after a match');
+        await eachWidth('checked');
+        // Closed and opened again.
+        await verify.click();
+        eq(await page.locator('#new-verify-addrs').isVisible(), false, `${at}: a second press closes the check`);
+        eq(await said.innerText(), 'checked on Ledger', `${at}: the status line stays with the check closed`);
+        await verify.click();
+        await destCheck.shows(server, addresses, `${at}, opened again`);
+        // Loaded again, nothing is remembered; a mismatch and an empty answer set nothing.
+        server.asks.length = 0;
+        await destCheck.reload();
+        await destCheck.closed(server, `${at}, loaded again after a match`);
+        await verify.click();
+        await destCheck.shows(server, addresses, `${at}, loaded again`);
+        if (source === 'ledger') {
+          await other.click();
+          same([await group.isVisible(), await destCheck.picked('#verify-hw-device'), await show.isDisabled()], [true, [], true], `${at}: "use another device" opens the picker with nothing checked`);
+          eq(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Trezor', `${at}: the focus goes to the picker's first box`);
         }
-        await page.setViewportSize({ width: 1440, height: 1000 });
+        await group.getByRole('radio', { name: 'Ledger', exact: true }).check();
+        for (const [shown, words] of [['tb1qanother', 'address mismatch'], ['', 'verification failed']]) {
+          await page.evaluate(a => { window.__shows = a; }, shown);
+          await show.last().click();
+          await says(words, 'a wrong answer was not said');
+          eq(await said.innerText(), 'not checked on a device', `${at}: the status line after "${words}"`);
+        }
+        // After a match, a later mismatch takes the claim back.
+        await page.evaluate(() => { window.__shows = undefined; });
+        await show.last().click();
+        await says('device matches', 'the check gave no match');
+        await page.evaluate(() => { window.__shows = 'tb1qanother'; });
+        await show.last().click();
+        await says('address mismatch', 'a wrong answer was not said');
+        eq(await said.innerText(), 'not checked on a device', `${at}: the status line after a match and then a mismatch`);
+        if (multi) {
+          // Address 2 stands as a mismatch: a match on address 1 does not hide it, address 2's own does.
+          await page.evaluate(() => { window.__shows = undefined; });
+          await show.nth(2).click();
+          await page.locator('.ms-verify-1').getByText('device matches', { exact: true }).waitFor({ timeout: 5000 });
+          eq(await said.innerText(), 'not checked on a device', `${at}: the status line with address 1 matching after a mismatch on address 2`);
+          await verify.click();
+          eq(await said.innerText(), 'not checked on a device', `${at}: the same with the check closed`);
+          await verify.click(); await show.last().click();
+          await says('device matches', 'the check gave no match');
+          eq(await said.innerText(), 'checked on Ledger', `${at}: the status line once address 2 itself matches`);
+        }
+      }
+      // D172, straight after an import, by a user: a vault with no destination.
+      if (job.checkVerifyImport && screen === 'wallets') {
+        const { theme, kind, server } = job.checkVerifyImport, where = `verify after an import (${kind}, ${theme})`;
+        const { verify, said, group, show } = destCheck, replace = page.locator('#new-replace-btn');
+        const importIt = async how => {
+          if (await replace.isVisible()) await replace.click();
+          if (how === 'multisig') {
+            await page.locator('#new-method-multi').click();
+            await page.locator('#ms-desc').fill(MS_DESCRIPTOR);
+            await page.locator('#ms-import').click();
+          } else if (how === 'device') {
+            await page.locator('#new-method-device').click();
+            await page.locator('#new-hw-device').getByRole('radio', { name: 'Ledger', exact: true }).check();
+            await page.locator('#new-import-device').click();
+          } else {
+            await page.locator('#new-method-key').click();
+            await page.locator('#new-xpub').fill(HW_STANDIN.PUB);
+            await page.locator('#new-import-key').click();
+          }
+          await page.waitForSelector('#new-import.hidden', { state: 'attached', timeout: 5000 }).catch(() => { throw new Failure(`${where}: the import did not finish`); });
+          await page.waitForTimeout(150);
+        };
+        await importIt(kind);
+        if (kind === 'pasted') same(await destCheck.picked('#verify-hw-device'), [], `${where}: no device is chosen for the user`);
+        await destCheck.closed(server, where);
+        const said1 = { multisig: /press “Verify on hardware wallet”/, pasted: /first receive address \(press “Verify on hardware wallet” to see it\)\.$/, device: /COMPARE the account key/ }[kind];
+        check(said1.test(await text(page, '#new-msg')), `${where}: the message says what to do next: "${await text(page, '#new-msg')}"`);
+        if (kind === 'multisig') {
+          const card = await page.locator('#new-ms-verify').innerText();
+          check(card.includes(MS_DESCRIPTOR) && ['aaaaaaaa', 'bbbbbbbb', 'cccccccc'].every(f => card.includes(`${f} m/48'`)), `${where}: the descriptor and the cosigners are on the card: "${card}"`);
+        }
+        await shot(`verify-import-${kind}-${theme}`, 1440);
+        await verify.click();
+        await destCheck.shows(server, kind === 'multisig' ? MS_RECEIVE : [FIRST_RECEIVE], where);
+        if (kind === 'device') eq(await show.innerText(), 'Show the address on my Ledger', `${where}: the check names the device`);
+        else await group.getByRole('radio', { name: 'Ledger', exact: true }).check();
+        await show.first().click();
+        await page.locator('#new-verify-device-msg').getByText('device matches', { exact: true }).waitFor({ timeout: 5000 });
+        eq(await said.innerText(), 'checked on Ledger', `${where}: the status line after a match`);
+        // The same destination imported again starts from nothing too.
+        if (kind === 'device') await destCheck.other.click();
+        server.asks.length = 0;
+        await importIt(kind);
+        await destCheck.closed(server, `${where}, then imported again`);
+        eq(await page.locator('#new-verify-device-msg').textContent(), '', `${where}, then imported again: no result of the first import`);
+        await verify.click();
+        await destCheck.shows(server, server.addresses, `${where}, then imported again`);
+        same([await group.isVisible(), await destCheck.picked('#verify-hw-device'), await show.first().innerText()], kind === 'device' ? [false, [], 'Show the address on my Ledger'] : [true, [], 'Show the address on my device'], `${where}, then imported again: the device`);
+        // Another destination in its place starts from nothing.
+        server.asks.length = 0;
+        await importIt(kind === 'pasted' ? 'multisig' : 'pasted');
+        await destCheck.closed(server, `${where}, then replaced`);
+        eq(await page.locator('#new-verify-device-msg').textContent(), '', `${where}, then replaced: no result of the old one`);
+        server.addresses = kind === 'pasted' ? MS_RECEIVE : ['tb1qsecond'];
+        await verify.click();
+        await destCheck.shows(server, server.addresses, `${where}, then replaced`);
+        same(await destCheck.picked('#verify-hw-device'), [], `${where}, then replaced: no device is kept`);
+      }
+      // D172: a multisig on a Trezor, which the server drives. Its answer names the address the
+      // device derived; only the address on the card is a match.
+      if (job.checkVerifyTrezor && screen === 'wallets') {
+        const { server, routes, trezor } = job.checkVerifyTrezor, { verify, said, group, show } = destCheck, where = 'verify a multisig on a Trezor';
+        const toasts = page.locator('#toasts .toast');
+        const answers = (index, body) => { trezor.answer = body || { index, expected: MS_RECEIVE[index], device: MS_RECEIVE[index], matches: true, cosigner_fingerprint: 'aaaaaaaa', cosigner_path: "m/48'/1'/0'/2'", ordering: 'lexicographic', firmware: '2.8.7' }; };
+        const press = async (index, words, status, label) => {
+          await page.evaluate(() => document.getElementById('toasts').replaceChildren());
+          await show.nth(index + 1).click();
+          await page.locator(`.ms-verify-${index}`).getByText(words, { exact: true }).waitFor({ timeout: 5000 }).catch(async () => { throw new Failure(`${where}: ${label}: "${await page.locator(`.ms-verify-${index}`).innerText()}"`); });
+          eq(await said.innerText(), status, `${where}: the status line after ${label}`);
+        };
+        const differs = { status: 409, body: { error: 'the device derived a DIFFERENT address' } };
+        await destCheck.reload(); server.asks.length = 0;
+        await verify.click(); await destCheck.shows(server, MS_RECEIVE, where);
+        await group.getByRole('radio', { name: 'Trezor', exact: true }).check();
+        answers(0); await press(0, 'device matches', 'checked on Trezor', 'a match');
+        check(/cosigner aaaaaaaa at m\/48'\/1'\/0'\/2' · firmware 2\.8\.7 · lexicographic key order/.test(await page.locator('.ms-verify-0').innerText()), `${where}: the match says which cosigner: "${await page.locator('.ms-verify-0').innerText()}"`);
+        answers(0, { status: 400, body: { error: 'no Trezor found' } }); await press(0, 'not checked', 'checked on Trezor', 'a check that could not be made');
+        answers(0, differs); await press(0, 'address mismatch', 'not checked on a device', 'a 409');
+        eq(await toasts.getByText('Trezor did NOT confirm the address — do not migrate to this destination').count(), 1, `${where}: the 409 is said in a toast`);
+        answers(1); await press(1, 'device matches', 'not checked on a device', 'a match on address 1 with address 0 a mismatch');
+        answers(0); await press(0, 'device matches', 'checked on Trezor', 'a match on address 0 itself');
+        // Another tab replaced the destination: the server checks that one, and says a match.
+        answers(0, { index: 0, expected: 'tb1qothertab', device: 'tb1qothertab', matches: true, cosigner_fingerprint: 'aaaaaaaa', cosigner_path: "m/48'/1'/0'/2'", ordering: 'lexicographic', firmware: '2.8.7' });
+        await press(0, 'address mismatch', 'not checked on a device', 'a match of an address that is not on the card');
+        eq(await toasts.getByText('Trezor showed a DIFFERENT address — do not migrate to this destination').count(), 1, `${where}: the other address is said in a toast`);
+        // Late answers, about a destination that was replaced.
+        const first = routes['/api/wallets'], second = first.map(w => (w.role === 'new' ? { ...w, id: 9, descriptor: w.descriptor.replace('msfixtr', 'msother') } : w));
+        for (const [rows, label, late] of [[second, 'a late match', null], [first, 'a late 409', differs]]) {
+          let go; trezor.hold = new Promise(done => { go = done; }); answers(0, late);
+          await show.nth(1).click();
+          await page.locator('.ms-verify-0').getByText(/^connecting/).waitFor({ timeout: 5000 });
+          routes['/api/wallets'] = rows; await destCheck.redraw();
+          await page.evaluate(() => document.getElementById('toasts').replaceChildren()); // the scan's own
+          const answered = page.waitForResponse(a => new URL(a.url()).pathname === '/api/wallets/new/verify-address');
+          trezor.hold = null; go(); await answered; await page.waitForTimeout(200); server.asks.length = 0;
+          await destCheck.closed(server, `${where}, ${label}`);
+          eq(await toasts.count(), 0, `${where}, ${label}: no toast about the old destination`);
+          await verify.click(); await destCheck.shows(server, MS_RECEIVE, `${where}, ${label}`);
+          eq(await page.locator('.ms-verify-0').textContent(), '', `${where}, ${label}: no result on the new card`);
+          await group.getByRole('radio', { name: 'Trezor', exact: true }).check();
+        }
+      }
+      // D172: answers that come late, a request that fails, and the other pickers.
+      if (job.checkVerifyLate && screen === 'wallets') {
+        const { server, routes } = job.checkVerifyLate, { verify, said, group, show } = destCheck;
+        const hold = () => { let go; server.hold = new Promise(done => { go = () => { server.hold = null; done(); }; }); return go; };
+        const settle = () => page.waitForTimeout(200);
+        const wallets = routes['/api/wallets'], second = wallets.map(w => (w.role === 'new' ? { ...w, id: 9, descriptor: w.descriptor.replace('a1b2c3d4', 'd4c3b2a1') } : w));
+        const pressed = async () => { server.asks.length = 0; await verify.click(); };
+        let where = 'verify, a late answer';
+        await destCheck.reload();
+        // Into a closed check.
+        let go = hold(); await pressed(); await page.getByText('deriving…', { exact: true }).waitFor({ timeout: 3000 });
+        await verify.click(); go(); await settle(); server.asks.length = 0;
+        await destCheck.closed(server, `${where}, closed meanwhile`);
+        await pressed(); await destCheck.shows(server, [FIRST_RECEIVE], `${where}, opened again`);
+        await verify.click();
+        // The first of two presses answers last and is not drawn.
+        routes['/api/wallets'] = second; await destCheck.redraw();
+        go = hold(); await pressed(); server.addresses = ['tb1qsecond'];
+        await verify.click(); server.hold = null; await pressed();
+        await destCheck.shows(server, ['tb1qsecond'], `${where}, a second press`);
+        go(); await settle();
+        same(await destCheck.listed(), ['tb1qsecond'], `${where}: the first press's answer is not drawn over the second's`);
+        await verify.click();
+        // Into another destination.
+        routes['/api/wallets'] = wallets; await destCheck.redraw();
+        go = hold(); await pressed(); routes['/api/wallets'] = second; await destCheck.redraw();
+        go(); await settle(); server.asks.length = 0;
+        await destCheck.closed(server, `${where}, another destination meanwhile`);
+        // A failed request says so and can be tried again, in place and by closing the check.
+        where = 'verify, a failed request'; server.fails = true;
+        await pressed();
+        await page.getByText('could not derive it: the vault is busy', { exact: true }).waitFor({ timeout: 3000 });
+        await group.getByRole('radio', { name: 'Trezor', exact: true }).check();
+        eq(await show.isDisabled(), true, `${where}: nothing to compare with, so nothing to check`);
+        await layoutInvariants(page, where); await shot('verify-failed', 1440);
+        await verify.click(); await verify.click();
+        await page.getByText('could not derive it: the vault is busy', { exact: true }).waitFor({ timeout: 3000 });
+        server.fails = false; server.asks.length = 0;
+        await page.locator('#new-verify-addrs').getByRole('button', { name: 'Try again', exact: true }).click();
+        await destCheck.shows(server, ['tb1qsecond'], where);
+        eq(await page.evaluate(() => document.activeElement.textContent.trim()), 'Verify on hardware wallet', `${where}: the focus is not lost with "Try again"`);
+        // The device answers after the destination was replaced: nothing is claimed for the new one.
+        where = 'verify, a late device';
+        const deviceHolds = () => page.evaluate(() => { window.__shows = 'tb1qsecond'; window.__held = new Promise(done => { window.__go = done; }); });
+        await deviceHolds(); await show.click();
+        await page.locator('#new-verify-device-msg').getByText(/^confirm address/).waitFor({ timeout: 5000 });
+        routes['/api/wallets'] = wallets; await destCheck.redraw();
+        // The new destination can be checked while the old one's device is still asked.
+        const usable = async label => same([await show.innerText(), await show.isEnabled(), await show.getAttribute('aria-busy')], ['Show the address on my Trezor', true, null], `${where}: ${label}`);
+        await pressed(); await destCheck.shows(server, [server.addresses[0]], where);
+        same([await show.innerText(), await show.isDisabled()], ['Show the address on my device', true], `${where}: the new destination's button names no device yet`);
+        await group.getByRole('radio', { name: 'Trezor', exact: true }).check();
+        await usable('the button before the old device answers');
+        await page.evaluate(() => { document.getElementById('toasts').replaceChildren(); window.__go(); }); await settle();
+        await usable('the button after the old device answered');
+        eq(await said.innerText(), 'not checked on a device', `${where}: nothing is claimed for the new destination`);
+        same([await page.locator('#new-verify-device-msg').textContent(), await page.locator('#toasts .toast').count()], ['', 0], `${where}: no result and no toast about the old destination`);
+        // The other pickers: opening this one with nothing checked leaves them alone, and a
+        // device picked there is not picked here.
+        where = 'verify and the other pickers';
+        routes['/api/wallets'] = second; await destCheck.redraw();
+        await pressed();
+        same([await destCheck.picked('#verify-hw-device'), await destCheck.picked('#old-hw-device'), await destCheck.picked('#sign-hw-device')], [[], ['trezor'], ['trezor']], `${where}: before a choice`);
+        await page.locator('#old-replace-btn').click();
+        await page.locator('#old-method-device').click();
+        await page.locator('#old-hw-device').getByRole('radio', { name: 'Ledger', exact: true }).check();
+        same([await destCheck.picked('#verify-hw-device'), await destCheck.picked('#old-hw-device'), await destCheck.picked('#sign-hw-device'), await show.innerText(), await show.isDisabled()], [[], ['ledger'], ['ledger'], 'Show the address on my device', true], `${where}: a device picked for the source`);
+        await group.getByRole('radio', { name: 'Trezor', exact: true }).check();
+        await page.locator('#old-hw-device').getByRole('radio', { name: 'Jade', exact: true }).check();
+        same([await destCheck.picked('#verify-hw-device'), await show.innerText()], [['trezor'], 'Show the address on my Trezor'], `${where}: this check keeps its own choice`);
+        await page.locator('#old-import-cancel').click();
+        // Another vault opened in this page, with the first one's answer still on its way.
+        where = 'verify, another vault';
+        await page.evaluate(() => { window.__held = null; window.__shows = undefined; });
+        server.addresses = [FIRST_RECEIVE]; await verify.click(); await destCheck.redraw(); // closed, still the same destination
+        routes['/api/wallets'] = second; await destCheck.redraw(); routes['/api/wallets'] = wallets; await destCheck.redraw();
+        await pressed(); await group.getByRole('radio', { name: 'Trezor', exact: true }).check(); await show.click();
+        await said.getByText('checked on Trezor', { exact: true }).waitFor({ timeout: 5000 });
+        const reopen = async () => {
+          const was = routes['/api/setup/status'];
+          routes['/api/setup/status'] = { status: 423, body: { error: 'vault locked' } }; unlocked = false;
+          await page.locator('#nav button.nv[data-s="dash"]').click();
+          await page.waitForSelector('#welcome:not(.hidden)', { timeout: 5000 });
+          routes['/api/setup/status'] = was;
+          await page.locator('.vault-item').first().click();
+          await page.locator('#open-pass').fill('synthetic-password');
+          await page.locator('#open-vault-btn').click();
+          await page.waitForFunction(() => !document.body.classList.contains('vault-gated'), null, { timeout: 5000 });
+          await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+          await page.locator('#new-status-pill').getByText('stored in this vault').waitFor({ timeout: 5000 });
+        };
+        await reopen(); server.asks.length = 0;
+        await destCheck.closed(server, `${where}: the check starts again`);
+        go = hold(); await pressed(); await reopen(); go(); await settle(); server.asks.length = 0;
+        await destCheck.closed(server, `${where}, a late answer`);
+        await pressed(); await destCheck.shows(server, [FIRST_RECEIVE], where);
+        same(await destCheck.picked('#verify-hw-device'), [], `${where}: no device is kept`);
       }
       // first-box-run 07: a hardware wallet import says what it is doing. Before the click, the
       // list of what the device will ask; a failed key read leaves a red step and the form open;
       // with the scan held open, the card already shows the key and the list has the scan as
       // its current step; when the scan answers, the pill and one line say what was found.
+      // paste-key-account 02: a pasted key names its own account, so the paste form has no
+      // "Account number" field. What is left in the row still lines up: three fields on the
+      // source card, two on the destination card, at both desktop widths.
+      if (job.checkPasteCard && screen === 'wallets') {
+        const { theme, form } = job.checkPasteCard;
+        const read = role => page.evaluate(role => {
+          const grid = document.querySelector(`#${role}-single .wza-fields`), g = grid.getBoundingClientRect();
+          const fields = [...grid.children].filter(el => el.getClientRects().length).map(el => {
+            const c = el.querySelector('input,select').getBoundingClientRect(), l = el.querySelector('label').getBoundingClientRect();
+            return { name: el.querySelector('label').firstChild.textContent.trim(), left: Math.round(c.left - g.left), top: Math.round(c.top - g.top), labelTop: Math.round(l.top - g.top), inGrid: c.right <= g.right + 0.5 };
+          });
+          const shown = id => document.getElementById(id).getClientRects().length > 0;
+          return { fields, why: shown(role + '-acct-why'), intro: shown(role + '-key-intro'), key: shown(role + '-xpub'), overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+        }, role);
+        // Columns across, then rows down: [column, row] of each field left in the grid.
+        const PLACES = {
+          pair: { old: [[0, 0], [1, 0], [0, 1]], new: [[0, 0], [1, 0]] },
+          replace: { old: [[0, 0], [1, 0], [2, 0]], new: [[0, 0], [1, 0]] },
+        }[form];
+        for (const role of ['old', 'new']) {
+          if (form === 'replace') await page.locator(`#${role}-replace-btn`).click();
+          await page.locator(`#${role}-method-key`).click();
+          for (const w of [1440, 1024]) {
+            await page.setViewportSize({ width: w, height: 1000 });
+            await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+            const where = `paste card, ${role} (${form}, ${theme} @ ${w}px)`, m = await read(role);
+            same([m.intro, m.key], [true, true], `${where}: the paste intro and the key field are on screen`);
+            same(m.fields.map(f => f.name), role === 'old' ? ['Address type', 'Label', 'Master fingerprint'] : ['Address type', 'Label'], `${where}: the fields in the row, with no Account number`);
+            eq(m.why, false, `${where}: no "why" for the account`);
+            check(m.overflow <= 1, `${where}: the page scrolls sideways (${m.overflow}px)`);
+            const lefts = [...new Set(m.fields.map(f => f.left))].sort((a, b) => a - b), tops = [...new Set(m.fields.map(f => f.top))].sort((a, b) => a - b);
+            same(m.fields.map(f => [lefts.indexOf(f.left), tops.indexOf(f.top)]), PLACES[role], `${where}: each field sits in its column and row, controls on one line per row (${JSON.stringify(m.fields)})`);
+            // A label alone in its row may wrap ("Master fingerprint · for signing" at 1024 px); labels that share a row start on one line.
+            same(m.fields.map(f => f.labelTop), m.fields.map(f => m.fields.find(o => o.top === f.top).labelTop), `${where}: labels that share a row start on one line (${JSON.stringify(m.fields)})`);
+            check(m.fields.every(f => f.inGrid), `${where}: a field runs past the row (${JSON.stringify(m.fields)})`);
+            await layoutInvariants(page, where);
+            await shot(`paste-card-${form}-${role}-${theme}`, w);
+          }
+          await page.setViewportSize({ width: 1440, height: 1000 });
+          if (form === 'replace') await page.locator(`#${role}-import-cancel`).click();
+        }
+      }
+      // Key exposure 10: the question before a Taproot destination is imported, for a pasted key
+      // and for a device, and what is said of another account of the source's seed.
+      if (job.checkTaprootDestination && screen === 'wallets') {
+        const { theme, imports, reset } = job.checkTaprootDestination;
+        reset();
+        const press = name => page.locator('#modal-root').getByRole('button', { name, exact: true }).click();
+        const asked = async (where, name) => {
+          await page.waitForSelector('#dlg-title', { timeout: 5000 }).catch(() => { throw new Failure(`${where}: a Taproot destination was not asked about`); });
+          for (const w of [1440, 1024, 390]) {
+            await page.setViewportSize({ width: w, height: 900 });
+            eq(await text(page, '#dlg-title'), 'Import a Taproot destination?', `${where} @ ${w}px: the question`);
+            eq(await text(page, '#dlg-body'), 'Taproot shows the public key as soon as coins arrive. Native SegWit keeps it hidden until you spend.', `${where} @ ${w}px: the warning`);
+            same(await page.locator('#modal-root button').allTextContents(), ['Cancel', 'Import Taproot'], `${where} @ ${w}px: the two answers`);
+            eq(await page.evaluate(() => document.activeElement.id), 'dlg-no', `${where} @ ${w}px: Cancel has the focus`);
+            const over = await page.evaluate(() => { const c = document.querySelector('#modal-root .card'), r = c.getBoundingClientRect(); return [c.scrollWidth - c.clientWidth, r.left < 0, r.right > innerWidth, r.bottom > innerHeight, document.documentElement.scrollWidth > document.documentElement.clientWidth]; });
+            same(over, [0, false, false, false, false], `${where} @ ${w}px: the question fits the screen`);
+            if (SHOTS) await page.screenshot({ path: path.join(dir, `taproot-question-${name}-${theme}-${w}.png`), animations: 'disabled' });
+          }
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        };
+        const toasts = () => page.locator('#toasts .toast.warn > span').allTextContents();
+        const cleared = () => page.evaluate(() => { document.getElementById('toasts').replaceChildren(); window.__keyReads = 0; });
+        const closed = where => page.waitForSelector('#new-import.hidden', { state: 'attached', timeout: 5000 }).catch(() => { throw new Failure(`${where}: the import did not finish`); });
+
+        // A pasted key. Cancel stores nothing and leaves the form as it was.
+        let where = `Taproot destination, pasted (${theme})`;
+        await cleared();
+        await page.locator('#new-method-key').click();
+        await page.locator('#new-xpub').fill(HW_STANDIN.PUB);
+        await page.locator('#new-st').selectOption('tr');
+        await page.locator('#new-import-key').click();
+        await asked(where, 'paste');
+        await press('Cancel');
+        same(imports, [], `${where}: Cancel sends nothing`);
+        same([await page.locator('#new-xpub').inputValue(), await page.locator('#new-st').inputValue(), await visible(page, '#new-import')], [HW_STANDIN.PUB, 'tr', true], `${where}: Cancel leaves the form as it was`);
+        eq(await text(page, '#new-headline'), 'No destination yet', `${where}: Cancel stores nothing`);
+
+        // From a device: nothing is asked of it before the answer.
+        where = `Taproot destination, device (${theme})`;
+        await page.locator('#new-method-device').click();
+        await page.locator('#new-import-device').click();
+        await asked(where, 'device');
+        await press('Cancel');
+        same([imports, await page.evaluate(() => window.__keyReads)], [[], 0], `${where}: Cancel asks nothing of the device or the server`);
+        await page.locator('#new-import-device').click();
+        await page.waitForSelector('#dlg-title', { timeout: 5000 });
+        await press('Import Taproot');
+        await closed(where);
+        same([imports, await page.evaluate(() => window.__keyReads)], [['device tr'], 1], `${where}: the confirmed import reads the key once and is posted once`);
+        same(await toasts(), ['⚠ Saved. This wallet is another account of the same seed. It does not help if the seed itself was seen or stolen: use a new seed for that.'], `${where}: the same-seed line, and the Taproot warning not said twice`);
+        await layoutInvariants(page, where);
+        await shot(`taproot-stored-${theme}`, 1440);
+
+        // Another account of the same seed on Native SegWit: no question, and what it solves.
+        where = `another account of the same seed (${theme})`;
+        await cleared();
+        await page.locator('#new-replace-btn').click();
+        await page.locator('#new-method-key').click();
+        await page.locator('#new-xpub').fill(HW_STANDIN.PUB);
+        await page.locator('#new-st').selectOption('wpkh');
+        await page.locator('#new-import-key').click();
+        await closed(where);
+        same(imports, ['device tr', 'paste wpkh'], `${where}: Native SegWit is imported with no question`);
+        eq((await toasts())[0], '⚠ Saved. This wallet is another account of the same seed. It gets your coins off visible keys. It does not help if the seed itself was seen or stolen: use a new seed for that.', `${where}: what it solves and what it does not`);
+        for (const w of [1440, 390]) {
+          await page.setViewportSize({ width: w, height: 900 });
+          const fits = await page.evaluate(() => { const t = document.querySelector('#toasts .toast.warn'), r = t.getBoundingClientRect(); return [r.left >= 0, r.right <= innerWidth, r.bottom <= innerHeight, t.scrollWidth <= t.clientWidth + 1]; });
+          same(fits, [true, true, true, true], `${where} @ ${w}px: the message fits the screen`);
+          if (SHOTS) await page.screenshot({ path: path.join(dir, `same-seed-${theme}-${w}.png`), animations: 'disabled' });
+        }
+        await page.setViewportSize({ width: 1440, height: 1000 });
+      }
       if (job.checkImportReadout && screen === 'wallets') {
-        const { theme, gate } = job.checkImportReadout;
+        const { theme, gate, note, tor } = job.checkImportReadout;
         const TONE = TONES[theme];
         const read = () => page.evaluate(() => {
           const card = document.getElementById('wz-2').getBoundingClientRect(), host = document.getElementById('old-msg');
@@ -4234,9 +6605,10 @@ async function runJob(browser, job) {
           m = await read();
           same(m.steps.map(s => [s.state, s.label]), [['done', 'Connected'], ['done', 'Unlocked on the device'], ['done', 'Passphrase entered on the device'], ['done', 'Account key read'], ['done', 'Saved as the source wallet'], ['now', 'Scanning addresses for coins']],
             `${where}: five ticked steps and the scan as the current one`);
-          same(m.steps.slice(0, 5).map(s => s.tail), ['Trezor (Safe 5)', '', '', '98b6f203', ''], `${where}: the model and the fingerprint beside their steps`);
+          same(m.steps.slice(0, 5).map(s => s.tail), ['Trezor (Safe 5)', '', '', 'd34db33f', ''], `${where}: the model and the fingerprint beside their steps`);
           check(/^140 checked\d+:\d\d$/.test(m.steps[5].tail), `${where}: the scan step shows the count, then the time ("${m.steps[5].tail}")`);
-          eq(m.steps[5].note, 'Over Tor this can take a few minutes. You can unplug the device.', `${where}: the line under the scan step`);
+          eq(m.steps[5].note, note, `${where}: the line under the scan step names the read route`);
+          eq(/Tor/.test(m.steps.map(s => s.label + s.words + s.note).join(' ')), tor, `${where}: "Tor" in the step list only when reads go over Tor`);
           same(m.steps.map(s => s.waits), [0, 0, 0, 0, 0, 1], `${where}: only the current step carries the wait line`);
           check(m.steps.slice(0, 5).every(s => s.markTone === TONE.confirmed && s.labelTone === TONE.ink), `${where}: finished steps have a green tick and plain words (${JSON.stringify(m.steps.slice(0, 5).map(s => [s.markTone, s.labelTone]))})`);
           same([m.steps[5].labelTone, m.steps[5].tailTone, m.steps[5].markTone], [TONE.ink, TONE.stone, TONE.stone], `${where}: the step in flight is neutral, not green`);
@@ -4244,7 +6616,7 @@ async function runJob(browser, job) {
           eq(m.lineInStoredCard, true, `${where}: the list sits in the source card`);
           same([m.pill, m.pillWaits, m.pillTone, m.pillInCard], ['scanning for coins', 1, TONE.stone, true], `${where}: the card's pill`);
           eq(await visible(page, '#old-import'), false, `${where}: the form is closed`);
-          check((await text(page, '#old-captured')).includes('98b6f203 · imported from hardware wallet'), `${where}: the card shows the key the device gave: "${await text(page, '#old-captured')}"`);
+          check((await text(page, '#old-captured')).includes('d34db33f · imported from hardware wallet'), `${where}: the card shows the key the device gave: "${await text(page, '#old-captured')}"`);
           eq(await text(page, '#old-headline'), 'Source stored', `${where}: the headline says stored, and nothing about coins`);
           check(!/No source wallet yet|No coins found yet|not imported yet/.test(await text(page, '#wz-2')), `${where}: the card claims nothing about coins while scanning: "${await text(page, '#old-headline')}"`);
           check(m.overflow <= 1, `${where}: the page scrolls sideways (${m.overflow}px)`);
@@ -4261,6 +6633,349 @@ async function runJob(browser, job) {
           eq(m.lineTone, TONE.confirmed, `${where}: the final result is green`);
           check(m.overflow <= 1, `${where}: the page scrolls sideways (${m.overflow}px)`);
           await shot(`import-done-${theme}`, w);
+        }
+      }
+      // paste-key-account 04: a scan that is running when the page loads is shown and waited for;
+      // a source with no coins offers "Scan again" on its card; a failed scan keeps its reason and
+      // offers the button in the step; the plan step's scan shows the same step. At 1024 and 1440 px.
+      if (job.checkScanNotRecorded && (screen === 'overview' || screen === 'plan')) {
+        // vault-and-scan-follow-ups 07: the Source card's "Scan again" and the plan step's scan,
+        // each answered "not recorded". The line is the server's words and the recorded count.
+        page.once('close', job.checkScanNotRecorded.reset); // a failed job is run a second time
+        const LINE = 'This scan was not recorded: the coin list changed while it read the chain, and neither the scan nor the list is known to be the newer. Scan again for a list that is up to date. While a transaction is being watched, the migration refreshes the list itself about every minute. 5 coins are recorded.';
+        const says = (host, where) => page.waitForFunction(([host, line]) => document.querySelector(host).textContent === line, [host, LINE], { timeout: 8000 })
+          .catch(async () => { throw new Failure(`${where}: the line of a scan that was not recorded: "${await text(page, host)}"`); });
+        if (screen === 'overview') {
+          await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+          await page.waitForSelector('#wz-step-1:not(.hidden) #old-stored', { state: 'visible', timeout: 5000 });
+          await page.getByRole('button', { name: 'Scan again', exact: true }).click();
+          await says('#old-msg', 'scan not recorded, Source card');
+          eq(await page.locator('#old-msg .hw-steps li[data-state="failed"]').count(), 0, 'scan not recorded, Source card: no red step');
+          eq(await text(page, '#old-status-pill'), '5 coins · 0.01561725 BTC', 'scan not recorded, Source card: the card shows the recorded coins');
+        } else {
+          await page.getByRole('button', { name: 'Sync source wallet', exact: true }).click();
+          await says('#sync-msg', 'scan not recorded, plan step');
+          eq(await page.locator('#sync-msg .hw-steps li[data-state="failed"]').count(), 0, 'scan not recorded, plan step: no red step');
+        }
+      }
+      // key-exposure 02: the source card's one line and each coin's label and why, at the card's
+      // three answers and the two mixed ones, both themes.
+      if (job.checkKeyExposure && (screen === 'overview' || screen === 'plan')) {
+        const { theme, kind, card, again, labels, whys } = job.checkKeyExposure, TONE = TONES[theme];
+        const at = async w => { await page.setViewportSize({ width: w, height: 1000 }); await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))); };
+        const calm = async (where, sel) => {
+          const m = await page.evaluate(sel => [...document.querySelectorAll(sel)].map(el => {
+            const r = el.getBoundingClientRect(), box = el.closest('.card').getBoundingClientRect(), s = getComputedStyle(el);
+            return { text: el.textContent, color: s.color, bg: s.backgroundColor, inCard: r.height > 0 && r.left >= box.left - 0.5 && r.right <= box.right + 0.5 };
+          }), sel);
+          check(m.length > 0, `${where}: nothing at ${sel}`);
+          for (const x of m) {
+            check(![TONE.failed, TONE.needsYou].includes(x.color), `${where}: "${x.text}" is in an alarm colour (${x.color})`);
+            check(x.inCard, `${where}: "${x.text}" leaves its card`);
+          }
+          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+          check(overflow <= 1, `${where}: the page scrolls sideways (${overflow}px)`);
+        };
+        if (screen === 'overview') {
+          await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+          await page.waitForFunction(want => document.getElementById('old-exposure').textContent === want, card, { timeout: 5000 })
+            .catch(async () => { throw new Failure(`key exposure ${kind} (${theme}): the source card says "${await text(page, '#old-exposure')}", expected "${card}"`); });
+          const button = page.locator('#wz-2').getByRole('button', { name: 'Scan again', exact: true });
+          eq(await button.count(), again ? 1 : 0, `key exposure ${kind} (${theme}): "Scan again" on the source card`);
+          for (const w of [1440, 1024, 390]) {
+            await at(w);
+            await calm(`key exposure ${kind}, source card (${theme} @ ${w}px)`, '#old-exposure');
+            await shot(`key-exposure-${kind}-source-${theme}`, w);
+          }
+          await at(1440);
+        } else {
+          await page.locator('#plan-mode-cfg').click();
+          if (!(await page.locator('#coins-disclosure').evaluate(el => el.open))) await page.locator('#coins-disclosure > summary').click();
+          same(await page.locator('#utxo-list [data-key-exposure]').allTextContents(), labels, `key exposure ${kind} (${theme}): each coin's label, largest coin first`);
+          same(await page.locator('#coin-key-why p').allTextContents(), whys, `key exposure ${kind} (${theme}): why, for the labels in the list`);
+          eq(await page.locator('[data-coin-filter="flag"]').textContent(), 'Reused address2', `key exposure ${kind} (${theme}): the reused-address flag counts what it did`);
+          for (const w of [1440, 1024, 390]) {
+            await at(w);
+            if (w === 390) await page.locator('#phone-row-coins').click(); // the phone keeps the list behind this row
+            await calm(`key exposure ${kind}, coin list (${theme} @ ${w}px)`, '#coin-key-why p');
+            await calm(`key exposure ${kind}, coin list (${theme} @ ${w}px)`, '#utxo-list .c-table-wrap');
+            await shot(`key-exposure-${kind}-coins-${theme}`, w);
+            if (w === 390) await page.locator('#phone-row-coins').click();
+          }
+          await at(1440);
+          if (again) {
+            // The one action: a scan fills the labels in, and the button goes.
+            await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+            await page.locator('#wz-2').getByRole('button', { name: 'Scan again', exact: true }).click();
+            await page.waitForFunction(() => document.getElementById('old-exposure').textContent === 'No visible keys found.', null, { timeout: 8000 })
+              .catch(async () => { throw new Failure(`key exposure ${kind} (${theme}): after the scan the source card says "${await text(page, '#old-exposure')}"`); });
+            eq(await page.locator('#wz-2').getByRole('button', { name: 'Scan again', exact: true }).count(), 0, `key exposure ${kind} (${theme}): no "Scan again" once every coin is known`);
+          }
+        }
+      }
+      // key-exposure 03: the "Key visible" chip changes the view and never the selection. Coins of
+      // two accounts, largest first; the fourth is in a plan already.
+      if (job.checkKeyVisibleSelect && screen === 'plan') {
+        const { theme, previews } = job.checkKeyVisibleSelect, where = `key-visible coins (${theme})`;
+        const amounts = () => page.locator('#utxo-list tbody .coin-amt-main .num').allTextContents();
+        const headline = () => text(page, '#coins-headline');
+        const settle = () => page.waitForTimeout(700); // past the 350 ms the page waits before it asks for an estimate
+        const openList = async () => { if (!(await page.locator('#coins-disclosure').evaluate(el => el.open))) await page.locator('#coins-disclosure > summary').click(); };
+        const chip = name => page.locator('#coin-chips').getByRole('button', { name });
+        const EVERYTHING = '5 of 5 available coins selected · 0.11100000 BTC';
+        await page.locator('#plan-mode-cfg').click();
+        await openList();
+        eq(await headline(), EVERYTHING, `${where}: a fresh page has everything selected`);
+        await settle();
+        const asked = previews.length;
+        eq(await chip(/^Key visible/).textContent(), 'Key visible4', `${where}: the chip counts every key-visible coin`);
+        await chip(/^Key visible/).click();
+        same(await amounts(), ['0.05000000', '0.02000000', '0.01000000', '0.00400000'], `${where}: the chip lists the key-visible coins, the planned one too`);
+        eq(await chip(/^Key visible/).getAttribute('aria-pressed'), 'true', `${where}: the chip is marked`);
+        eq(await text(page, '#coins-count'), '4 of 6', `${where}: the list's count says it is narrowed`);
+        eq(await headline(), EVERYTHING, `${where}: the chip leaves the selection as it was`);
+        await chip(/^All/).click();
+        eq((await amounts()).length, 6, `${where}: "All" brings the list back`);
+        eq(await headline(), EVERYTHING, `${where}: so does "All"`);
+        await settle();
+        eq(previews.length, asked, `${where}: the chips ask for no new estimate`);
+        // One button selects exactly the available key-visible coins, whatever the list shows.
+        const { world } = job.checkKeyVisibleSelect;
+        const only = page.getByRole('button', { name: 'Select only key-visible coins', exact: true });
+        const ops = ns => ns.map(coinFilterOutpoint), account = n => page.locator('#plan-scope').getByRole('checkbox', { name: new RegExp(`account ${n} `) });
+        const warned = () => page.locator('#utxo-sel-warn').isVisible();
+        const estimated = async (from, want, what) => { await newEstimate(previews, from); await settle(); const got = previews.slice(from); check(got.length > 0, `${where}: ${what}: no new estimate`); for (const b of got) same([...(b.selected_outpoints || [])].sort(), ops(want), `${where}: ${what}: the coins the estimate is asked for`); };
+        eq(await warned(), false, `${where}: nothing to warn about while everything moves`);
+        const fill = b => b.evaluate(el => getComputedStyle(el).backgroundColor);
+        eq(await fill(only), await fill(page.getByRole('button', { name: 'Sync source wallet', exact: true })), `${where}: the button is a quiet one, not a second main action`);
+        await chip(/^Reused/).click(); // a filter in the way: the button does not follow it
+        await only.click();
+        eq(await headline(), '3 of 5 available coins selected · 0.07400000 BTC', `${where}: exactly the available key-visible coins`);
+        await chip(/^All/).click();
+        same(await page.locator('#utxo-list tbody input.pick:checked').evaluateAll(els => els.map(el => el.dataset.op)), ops([1, 3, 6]), `${where}: the ticked rows, of both accounts; not the planned coin, not the one not known`);
+        eq(await text(page, '#utxo-sel-bar'), 'Only key-visible coins are selected. The other 2 coins stay on the source wallet.', `${where}: the summary says what is selected`);
+        eq(await warned(), true, `${where}: the warning for a hand-picked subset`);
+        eq(await page.locator('#coin-mode-custom').getAttribute('aria-pressed'), 'true', `${where}: the mode is Choose coins`);
+        await estimated(asked, [1, 3, 6], 'after the button');
+        for (const w of [1440, 1024, 390]) {
+          await page.setViewportSize({ width: w, height: w === 390 ? 844 : 1000 });
+          if (!(await only.isVisible())) await page.locator('#phone-row-coins').click(); // the phone keeps the card behind this row
+          const g = await page.evaluate(() => {
+            const card = document.getElementById('wz-4').getBoundingClientRect(), out = [];
+            for (const el of [document.getElementById('coin-key-only'), ...document.querySelectorAll('#coin-chips button')]) { const r = el.getBoundingClientRect(); if (r.width < 1 || r.left < card.left || r.right > card.right) out.push(el.textContent); }
+            return { out, h: Math.round(document.getElementById('coin-key-only').getBoundingClientRect().height), over: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+          });
+          same(g.out, [], `${where} @ ${w}px: the button and the chips stay inside the Coins card`);
+          eq(g.h, w >= 1024 ? 32 : 44, `${where} @ ${w}px: the button's height`);
+          check(g.over <= 1, `${where} @ ${w}px: the page scrolls sideways (${g.over}px)`);
+          await buttonsCentred(page, `${where} @ ${w}px`);
+          await shot(`key-visible-selected-${theme}`, w);
+        }
+        await page.setViewportSize({ width: 1440, height: 1000 });
+        // A coin ticked by hand is a plain custom selection again.
+        await page.getByRole('checkbox', { name: `Select coin ${coinFilterOutpoint(2)}`, exact: true }).check();
+        eq(await text(page, '#utxo-sel-bar'), 'Custom selection. Hidden or filtered-out coins keep their selection state.', `${where}: the summary after a tick by hand`);
+        // A source account left out of the plan gives no coins to the button.
+        await account(1).uncheck();
+        eq(await headline(), '4 of 5 available coins selected · 0.10400000 BTC', `${where}: unticking an account selects nothing by itself`);
+        await settle();
+        const before = previews.length;
+        await only.click();
+        eq(await headline(), '2 of 5 available coins selected · 0.05400000 BTC', `${where}: only the ticked account's key-visible coins`);
+        await estimated(before, [1, 6], 'with one account unticked');
+        await account(1).check();
+        await only.click();
+        eq(await headline(), '3 of 5 available coins selected · 0.07400000 BTC', `${where}: both accounts again`);
+        // A reload starts over with everything.
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await page.waitForFunction(() => !document.body.classList.contains('vault-gated'), null, { timeout: 5000 });
+        await page.locator('#nav button.nv[data-s="wizard"][data-step="2"]').click();
+        await page.locator('#plan-mode-cfg').click();
+        await only.waitFor({ timeout: 5000 });
+        eq(await headline(), EVERYTHING, `${where}: a reload has everything selected again`);
+        eq(await page.locator('#coin-mode-all').getAttribute('aria-pressed'), 'true', `${where}: and the mode is Move everything`);
+        await shot(`key-visible-offered-${theme}`, 1440);
+        // Only account 1's coin left key-visible: the button comes and goes with that account.
+        const rescan = async (visible, planned) => {
+          world.coins = world.coins.map((c, i) => ({ ...c, key_visible: visible.includes(i + 1), planned: planned.includes(i + 1) }));
+          await page.getByRole('button', { name: 'Sync source wallet', exact: true }).click();
+          await page.waitForFunction(n => document.querySelector('#coin-chips [data-coin-filter="key"] small').textContent === String(n), visible.length, { timeout: 8000 });
+        };
+        await rescan([3], [4]);
+        eq(await only.isVisible(), true, `${where}: one available key-visible coin is enough for the button`);
+        await account(1).uncheck();
+        eq(await only.isVisible(), false, `${where}: no button when the ticked accounts have no key-visible coin`);
+        await account(1).check();
+        eq(await only.isVisible(), true, `${where}: the button is back with the account`);
+        // None at all, then only one that is in a plan already. (Each scan changes the chip's
+        // count, which is what rescan() waits for.)
+        await rescan([], [4]);
+        eq(await only.isVisible(), false, `${where}: no button without key-visible coins`);
+        await rescan([4], [4]);
+        eq(await only.isVisible(), false, `${where}: a planned coin does not bring the button`);
+      }
+      if (job.checkScanAgain && (screen === 'overview' || screen === 'plan')) {
+        const { theme, scan, reset } = job.checkScanAgain, TONE = TONES[theme];
+        page.once('close', reset); // a failed job is run a second time, from the same fixture
+        const again = page.getByRole('button', { name: 'Scan again', exact: true });
+        const at = async w => { await page.setViewportSize({ width: w, height: 1000 }); await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))); };
+        const counts = (host, want, where) => page.waitForFunction(([host, want]) => document.querySelector(host + ' .hw-step-count')?.textContent === want, [host, want], { timeout: 5000 })
+          .catch(() => { throw new Failure(`${where}: the scan step never showed "${want}"`); });
+        const posts = async (n, where) => { for (let i = 0; i < 100 && scan.posts < n; i++) await page.waitForTimeout(50); eq(scan.posts, n, `${where}: scan requests sent`); };
+        const hold = () => { let release; scan.hold = new Promise(r => { release = r; }); return () => { scan.hold = null; release(); }; };
+        const read = host => page.evaluate(host => {
+          const h = document.querySelector(host), card = h.closest('.card').getBoundingClientRect(), li = h.querySelector('.hw-steps li');
+          const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+          if (!li) return { line: h.textContent, overflow };
+          const q = n => li.querySelector('.hw-step-' + n), tone = el => (el ? getComputedStyle(el).color : null), r = li.getBoundingClientRect();
+          const btn = li.querySelector('.hw-step-act button'), br = btn && btn.getBoundingClientRect();
+          return {
+            state: li.dataset.state, label: q('label').textContent, tail: q('tail').textContent, words: q('words').textContent, note: q('note').textContent,
+            steps: h.querySelectorAll('.hw-steps li').length, waits: li.querySelectorAll('.ls-wait').length, labelTone: tone(q('label')), wordsTone: tone(q('words')),
+            inCard: r.height > 0 && r.left >= card.left - 0.5 && r.right <= card.right + 0.5, role: h.getAttribute('role'),
+            button: btn ? btn.textContent : null, buttonInCard: !!br && br.height >= 24 && br.left >= card.left - 0.5 && br.right <= card.right + 0.5 && br.top >= q('words').getBoundingClientRect().bottom - 0.5,
+            overflow,
+          };
+        }, host);
+        const running = async (host, count, where) => {
+          const m = await read(host);
+          same([m.steps, m.state, m.label, m.words, m.note, m.waits], [1, 'now', 'Scanning addresses for coins', '', 'Asking your own node.', 1], `${where}: the scan as the one current step, with the read route under it`);
+          check(new RegExp(`^${count} checked\\d+:\\d\\d$`).test(m.tail), `${where}: the count, then the time ("${m.tail}")`);
+          eq(m.labelTone, TONE.ink, `${where}: the step in flight is neutral`);
+          check(m.inCard, `${where}: the step leaves its card`);
+          check(m.overflow <= 1, `${where}: the page scrolls sideways (${m.overflow}px)`);
+        };
+        if (screen === 'overview') sourceFlow: {
+          // The Source step straight after the vault opened, before the matrix's own look at it
+          // (which expects the coins this flow ends with).
+          await page.locator('#nav button.nv[data-s="wizard"][data-step="1"]').click();
+          await page.waitForSelector('#wz-step-1:not(.hidden) #old-stored', { state: 'visible', timeout: 5000 });
+          if (job.checkScanAgain.gone) {
+            // The scan the page saw running as it loaded has ended by the time it looks again,
+            // and it failed (vault-and-scan-follow-ups 02): the card shows the failure the server
+            // kept, as if this page had started the scan, and the page starts no scan of its own.
+            const where = 'scan ended on load';
+            await page.waitForSelector('#old-msg .hw-steps li[data-state="failed"]', { timeout: 8000 })
+              .catch(async () => { throw new Failure(`${where}: a watched scan that failed left no red step: "${await text(page, '#old-msg')}"`); });
+            const m = await read('#old-msg');
+            same([m.state, m.label, m.words, m.role, m.button], ['failed', 'Scanning addresses for coins',
+              'source scan INCOMPLETE: 1 of 1 descriptor scan(s) failed (wpkh: the read server did not answer) — the wallet is saved.', 'alert', 'Scan again'], `${where}: the red step with the failure words and the button`);
+            same([m.labelTone, m.wordsTone], [TONE.failed, TONE.failed], `${where}: the failed step is red`);
+            check(m.buttonInCard && m.inCard, `${where}: the button sits under the reason, inside the card`);
+            await page.waitForTimeout(1500);
+            eq(scan.posts, 0, `${where}: a page load sends no scan request`);
+            eq(await again.count(), 1, `${where}: one "Scan again" on the screen`);
+            await again.click();
+            await page.waitForFunction(() => document.getElementById('old-msg').textContent === 'Found 5 coins on 5 addresses after checking 180 addresses.', null, { timeout: 8000 })
+              .catch(async () => { throw new Failure(`${where}: "Scan again" did not say what it found: "${await text(page, '#old-msg')}"`); });
+            eq(scan.posts, 1, `${where}: the press sends one scan request`);
+            break sourceFlow;
+          }
+          // The page was loaded while a scan runs: its progress is on the source card, and no request is sent.
+          await counts('#old-msg', '140 checked', `scan on load (${theme})`);
+          for (const w of [1024, 1440]) {
+            await at(w);
+            const where = `scan on load (${theme} @ ${w}px)`;
+            await running('#old-msg', 140, where);
+            eq(await text(page, '#old-status-pill'), 'scanning for coins', `${where}: the card's pill`);
+            eq(await again.count(), 0, `${where}: no "Scan again" while a scan runs`);
+            await shot(`scan-on-load-${theme}`, w);
+          }
+          // A watched scan that ended well, or whose outcome the server does not give (dark): the
+          // line says what is recorded.
+          if (theme === 'light') scan.last = { ok: true, ended_at: 1800000060, utxos: 0, error: null };
+          scan.progress = null;
+          await page.waitForFunction(() => document.getElementById('old-msg').textContent === 'The scan has ended. No coins are recorded.', null, { timeout: 8000 })
+            .catch(async () => { throw new Failure(`scan on load (${theme}): the watched scan never ended on the card: "${await text(page, '#old-msg')}"`); });
+          eq(scan.posts, 0, `scan on load (${theme}): a running scan is watched, no scan request is sent`);
+          // The page as it stands after a reload with a source that has no coins.
+          const whereNone = `source with no coins (${theme})`;
+          eq(await text(page, '#old-headline'), 'No coins found yet', `${whereNone}: the headline`);
+          eq(await again.count(), 1, `${whereNone}: one "Scan again"`);
+          eq(await page.locator('#old-stored .wz-card-foot').getByRole('button', { name: 'Scan again', exact: true }).count(), 1, `${whereNone}: it is on the stored source card`);
+          check(!/\bin plan\b|plan can|plan step/i.test(await page.locator('#wz-step-1').innerText()), `${whereNone}: the Source step sends the user to the plan step`);
+          // It shows progress while it runs; this scan fails.
+          let release = hold(); scan.fail = 'electrum: the server did not answer';
+          await again.click();
+          await posts(1, `${whereNone}, "Scan again"`);
+          scan.progress = { running: true, checked: 60, started_at: 1800000000 };
+          await counts('#old-msg', '60 checked', whereNone);
+          await running('#old-msg', 60, `${whereNone}, scanning again`);
+          eq(await again.count(), 0, `${whereNone}: no "Scan again" while the scan runs`);
+          scan.progress = null; release();
+          await page.waitForSelector('#old-msg .hw-steps li[data-state="failed"]', { timeout: 5000 }).catch(() => { throw new Failure(`${whereNone}: a failed scan left no red step`); });
+          await page.waitForFunction(() => !document.querySelector('#old-status-pill .ls-wait'), null, { timeout: 5000 });
+          for (const w of [1024, 1440]) {
+            await at(w);
+            const where = `scan failed (${theme} @ ${w}px)`, m = await read('#old-msg');
+            same([m.state, m.label, m.words, m.note, m.waits, m.role], ['failed', 'Scanning addresses for coins', 'electrum: the server did not answer — the wallet is saved.', '', 0, 'alert'], `${where}: the red step keeps the reason`);
+            same([m.labelTone, m.wordsTone], [TONE.failed, TONE.failed], `${where}: the failed step is red`);
+            eq(m.button, 'Scan again', `${where}: the step offers the scan again`);
+            check(m.buttonInCard && m.inCard, `${where}: the button sits under the reason, inside the card`);
+            eq(await again.count(), 1, `${where}: one "Scan again" on the screen, not a second one on the card`);
+            check(m.overflow <= 1, `${where}: the page scrolls sideways (${m.overflow}px)`);
+            await shot(`scan-failed-${theme}`, w);
+          }
+          await again.click();
+          await posts(2, `scan failed (${theme}), "Scan again"`);
+          await page.waitForFunction(() => document.getElementById('old-msg').textContent === 'Found 5 coins on 5 addresses after checking 180 addresses.', null, { timeout: 8000 })
+            .catch(async () => { throw new Failure(`scan again (${theme}): the second scan did not say what it found: "${await text(page, '#old-msg')}"`); });
+          eq(await text(page, '#old-status-pill'), '5 coins · 0.01561725 BTC', `scan again (${theme}): the card shows the coins`);
+          eq(await again.count(), 0, `scan again (${theme}): a source with coins offers no "Scan again"`);
+          await at(1440);
+        } else {
+          // The plan step, mid-scan: the same step in the coins card, beside the one button.
+          const sync = page.getByRole('button', { name: 'Sync source wallet', exact: true });
+          const before = scan.posts;
+          let release = hold(); scan.fail = 'electrum: the server did not answer';
+          await sync.click();
+          await posts(before + 1, `plan step scan (${theme})`);
+          scan.progress = { running: true, checked: 140, started_at: 1800000000 };
+          await counts('#sync-msg', '140 checked', `plan step scan (${theme})`);
+          for (const w of [1024, 1440]) {
+            await at(w);
+            const where = `plan step, scanning (${theme} @ ${w}px)`;
+            await running('#sync-msg', 140, where);
+            eq(await page.locator('#coins-sync').getAttribute('aria-busy'), 'true', `${where}: the button waits`);
+            eq(await sync.count(), 1, `${where}: one scan button`);
+            await shot(`plan-scanning-${theme}`, w);
+          }
+          scan.progress = null; release();
+          await page.waitForSelector('#sync-msg .hw-steps li[data-state="failed"]', { timeout: 5000 }).catch(() => { throw new Failure(`plan step scan (${theme}): a failed scan left no red step`); });
+          await page.evaluate(() => document.getElementById('toasts').replaceChildren());
+          for (const w of [1024, 1440]) {
+            await at(w);
+            const where = `plan step, scan failed (${theme} @ ${w}px)`, m = await read('#sync-msg');
+            same([m.state, m.label, m.words, m.waits, m.role, m.button], ['failed', 'Scanning addresses for coins', 'electrum: the server did not answer', 0, 'alert', null], `${where}: the reason stays on screen as the red step`);
+            same([m.labelTone, m.wordsTone], [TONE.failed, TONE.failed], `${where}: the failed step is red`);
+            check(m.inCard, `${where}: the step leaves the coins card`);
+            same([await page.locator('#coins-sync').isDisabled(), await page.locator('#coins-sync').getAttribute('aria-busy')], [false, null], `${where}: the button is usable again`);
+            check(m.overflow <= 1, `${where}: the page scrolls sideways (${m.overflow}px)`);
+            await shot(`plan-scan-failed-${theme}`, w);
+          }
+          await sync.click();
+          await page.waitForFunction(() => document.getElementById('sync-msg').textContent === 'Scan complete — found 5 coins totaling 0.01561725 BTC.', null, { timeout: 8000 })
+            .catch(async () => { throw new Failure(`plan step scan (${theme}): the result line: "${await text(page, '#sync-msg')}"`); });
+          eq(scan.posts, before + 2, `plan step scan (${theme}): one request per press`);
+          // vault-and-scan-follow-ups 02: a scan another page started, found running from the plan
+          // step, that fails: the same red step with the words the server kept, and no request.
+          const watched = `plan step, watched scan (${theme})`;
+          scan.progress = { running: true, checked: 70, started_at: 1800000000 };
+          await sync.click();
+          await counts('#sync-msg', '70 checked', watched);
+          scan.last = { ok: false, ended_at: 1800000060, utxos: null, error: 'source scan INCOMPLETE: 1 of 1 descriptor scan(s) failed (wpkh: the read server did not answer)' };
+          scan.progress = null;
+          await page.waitForSelector('#sync-msg .hw-steps li[data-state="failed"]', { timeout: 8000 })
+            .catch(async () => { throw new Failure(`${watched}: a watched scan that failed left no red step: "${await text(page, '#sync-msg')}"`); });
+          const lost = await read('#sync-msg');
+          same([lost.state, lost.words, lost.role, lost.button], ['failed', 'source scan INCOMPLETE: 1 of 1 descriptor scan(s) failed (wpkh: the read server did not answer)', 'alert', null], `${watched}: the failure words as the red step`);
+          eq(scan.posts, before + 2, `${watched}: a watched scan sends no request`);
+          await page.evaluate(() => document.getElementById('toasts').replaceChildren());
+          await sync.click();
+          await page.waitForFunction(() => document.getElementById('sync-msg').textContent === 'Scan complete — found 5 coins totaling 0.01561725 BTC.', null, { timeout: 8000 })
+            .catch(async () => { throw new Failure(`${watched}: the next scan's result line: "${await text(page, '#sync-msg')}"`); });
+          eq(scan.posts, before + 3, `${watched}: the next press sends one request`);
+          await at(1440);
         }
       }
       // first-box-run follow-ups 06: Tor never carries traffic. Three retries, 5, 10 and 20 s apart on the
@@ -4733,6 +7448,49 @@ async function runJob(browser, job) {
       }
       // Follow-ups 09: Prepare, then scroll away while it runs. The first prepared transaction
       // opens by itself, above what the user is looking at, and what they look at stays put.
+      if (job.checkCoinSpent && screen === 'sign') {
+        // vault-and-scan-follow-ups 08 (D157): one transaction's coin was spent elsewhere after the
+        // last scan. The page says so where the failure shows, with the way out, and does not
+        // send the user back to Prepare transactions.
+        const { theme, batch, several } = job.checkCoinSpent, where = `prepare over a spent coin (${several ? 'one of three, ' : ''}${theme})`;
+        // key-exposure 04: a transaction with three coins names the first and counts the rest.
+        const [coin, inputs, whose] = several ? ['5d1f0c3a:1 + 2 more', '3 inputs', 'one of its coins was'] : ['5d1f0c3a:1', '1 input', 'its coin was'];
+        page.once('close', () => { batch.started = false; batch.reset = false; }); // a failed job is run a second time
+        await page.setViewportSize({ width: 1440, height: 1000 });
+        await page.locator('#build-all-btn').filter({ hasText: 'Prepare transactions', visible: true }).click();
+        const failed = page.locator('#prep-list details.term-line.lvl-error');
+        await failed.waitFor({ state: 'visible', timeout: 5000 });
+        eq(await failed.count(), 1, `${where}: one line failed`);
+        eq((await failed.locator('summary').innerText()).replace(/\s+/g, ' ').trim(),
+          `0.04 s FAIL tx #2 · ${coin} This coin was spent outside this migration after the last scan: reset the plan (Edit plan…), scan the source, plan again. Coin 5d1f0c3a9b7e2468ace013579bdf02468ace13579bdf0123456789abcdef0123:1`,
+          `${where}: the failed line, the answer first`);
+        eq(await failed.evaluate(el => el.open), true, `${where}: the failed line is open, the whole sentence can be read`);
+        eq(await failed.locator('pre.term-detail').innerText(), 'This coin was spent outside this migration after the last scan: reset the plan (Edit plan…), scan the source, plan again. Coin 5d1f0c3a9b7e2468ace013579bdf02468ace13579bdf0123456789abcdef0123:1'
+          + `\n\ntx #2 · planned tx id 2 · coin ${coin} · ${inputs} → 1 output · source account Native SegWit · account 0 · scan reused · 40 ms`, `${where}: the open line, the answer first and the record under it`);
+        eq(await page.getByRole('button', { name: 'Edit plan…', exact: true }).filter({ visible: true }).count(), 1, `${where}: the action the line names is on this step`);
+        eq(await text(page, '#prep-now'), 'Done · 5 of 6 prepared in 0.24 s · 1 failed', `${where}: the count`);
+        await page.waitForFunction(() => /not prepared/.test(document.getElementById('batch-msg').textContent), null, { timeout: 5000 })
+          .catch(async () => { throw new Failure(`${where}: the line under the dock: "${await text(page, '#batch-msg')}"`); });
+        eq(await text(page, '#batch-msg'), `1 transaction was not prepared: ${whose} spent outside this migration after the last scan. Reset the plan (Edit plan…), scan the source, plan again.`,
+          `${where}: the line under the dock`);
+        eq(await page.locator('#batch-msg').evaluate(el => el.className), 'err', `${where}: it is drawn as a failure`);
+        await page.locator('#batch-msg').scrollIntoViewIfNeeded();
+        eq(await page.locator('#batch-msg').isVisible(), true, `${where}: the line under the dock can be seen`);
+        if (SHOTS) {
+          await page.evaluate(() => document.getElementById('toasts').replaceChildren());
+          fs.mkdirSync(path.join(OUT, job.id), { recursive: true });
+          await page.screenshot({ path: path.join(OUT, job.id, `08-coin-spent-sign-step-${theme}.png`), fullPage: true, animations: 'disabled' });
+          await page.locator('#prep-sec').screenshot({ path: path.join(OUT, job.id, `08-coin-spent-line-${theme}.png`), animations: 'disabled' });
+          await page.locator('#batch-msg').screenshot({ path: path.join(OUT, job.id, `08-coin-spent-dock-line-${theme}.png`), animations: 'disabled' });
+        }
+        // The way out the line names: Edit plan…, in this step's heading. With the plan gone, so is the line.
+        await page.getByRole('button', { name: 'Edit plan…', exact: true }).filter({ visible: true }).first().click();
+        await page.getByRole('button', { name: 'Discard & edit', exact: true }).click();
+        await page.waitForFunction(() => document.getElementById('prep-sec').classList.contains('hidden'), null, { timeout: 5000 })
+          .catch(() => { throw new Failure(`${where}: the Preparing readout stayed after the plan was reset`); });
+        eq(await text(page, '#batch-msg'), '', `${where}: no line after the reset`);
+        eq(await count(page, '#prep-list details'), 0, `${where}: no failed line after the reset`);
+      }
       if (job.checkPrepareScrolled && screen === 'sign') {
         const { width, height, batch } = job.checkPrepareScrolled, where = `prepare, scrolled down @ ${width}x${height}`;
         const row = n => (width === 390 ? `#sign-phone-list [data-phone-tx="${n}"]` : `#sign-list tr.c-row[data-tx="${n}"]`);
@@ -5228,6 +7986,28 @@ async function runJob(browser, job) {
         }
         await page.locator('#pace-close-btn').click();
         eq(await visible(page, '#pace-card'), false, `pace drawer (${cfg.mode}/${cfg.theme}): Close hides drawer`);
+      }
+      if (job.checkPaceOrder && screen === 'overview') {
+        const { kind, theme } = job.checkPaceOrder, where = `pace order (${kind}/${theme})`;
+        await page.locator('#dash-pace-btn').click();
+        await page.waitForFunction(() => document.getElementById('pace-v').textContent !== '—', null, { timeout: 3000 });
+        eq(await text(page, '#pace-order'), kind === 'key-first'
+          ? 'when each waiting send goes out. Key-visible coins still go first, in a shuffled order; then the rest, shuffled.'
+          : 'when each waiting send goes out, in a shuffled order.', `${where}: what a change does to the order`);
+        await page.locator('#pace-dial').press('ArrowLeft');
+        await page.waitForSelector('#pace-preview .pace-sends li', { timeout: 3000 });
+        // The later of the two sends (transaction 6) now goes first: each row names the send
+        // its new window goes to, beside that send's own window of today.
+        const rows = await page.$$eval('#pace-preview .pace-sends li', lis => lis.map(li => [li.children[0].textContent, li.querySelector('.pace-old-win').textContent]));
+        same(rows.map(r => r[0]), ['6', '5'], `${where}: the send of each row`);
+        check(rows[0][1].includes(' 17:00–') && rows[1][1].includes(' 11:00–'), `${where}: today's window is that send's own (${JSON.stringify(rows)})`);
+        for (const w of [390, 1440]) {
+          await page.setViewportSize({ width: w, height: 1000 });
+          check(await page.evaluate(() => { const c = document.getElementById('pace-card'); return c.scrollWidth <= c.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1; }), `${where}: no overflow at ${w}`);
+          await page.locator('#pace-order').scrollIntoViewIfNeeded();
+          await shot(`pace-order-${kind}-${theme}`, w);
+        }
+        await page.locator('#pace-close-btn').click();
       }
       if (job.checkTimelineInspector && screen === 'timeline') {
         const cfg = job.checkTimelineInspector;
@@ -6600,10 +9380,11 @@ async function runJob(browser, job) {
         // 1. Waiting status pills (#old-status-pill, #new-status-pill): 28px slot from frame 1 at opacity 0,
         // opacity 1 by 700ms with unchanged words x, gone with normal dot when /api/wallets arrives.
         {
+          const answer = heldAnswer();
           const { subCtx, subPage, unlock } = await openSubPage({
             label: 'wait-pills',
             scenarioName: 'empty-vault',
-            delays: { '/api/wallets': 1100 },
+            delays: { '/api/wallets': () => answer.held },
           });
           try {
             await unlock();
@@ -6626,6 +9407,7 @@ async function runJob(browser, job) {
               eq(m1.waitOpacity, 1, `wait-line (${name} t700): .ls-wait opacity is 1 after 700ms`);
               eq(m1.textLeft, m0.textLeft, `wait-line (${name} t700): words x position unchanged (${m0.textLeft} -> ${m1.textLeft})`);
             }
+            answer.letGo();
             await subPage.waitForFunction(() => !document.querySelector('#old-status-pill .ls-wait') && !document.querySelector('#new-status-pill .ls-wait'), null, { timeout: 3000 });
             const oldDone = await measureWaitEl(subPage, '#old-status-pill .s');
             const newDone = await measureWaitEl(subPage, '#new-status-pill .s');
@@ -6642,10 +9424,11 @@ async function runJob(browser, job) {
         // 2. Pre-Flight Start Route pill (#pf-route-st) while checking: 28px slot opacity 0 -> 1, words unshifted, gone with dot.
         {
           let delayRoute = false;
+          const answer = heldAnswer();
           const { subCtx, subPage, unlock } = await openSubPage({
             label: 'wait-pf-route',
             scenarioName: 'ready-to-start',
-            delays: { '/api/chain/status': () => (delayRoute ? 1050 : 0) },
+            delays: { '/api/chain/status': () => (delayRoute ? answer.held : 0) },
           });
           try {
             await unlock();
@@ -6664,6 +9447,7 @@ async function runJob(browser, job) {
             const r1 = await measureWaitEl(subPage, '#pf-route-st');
             eq(r1.waitOpacity, 1, 'wait-line (#pf-route-st t700): opacity is 1 after 700ms');
             eq(r1.textLeft, r0.textLeft, `wait-line (#pf-route-st t700): words x position unchanged (${r0.textLeft} -> ${r1.textLeft})`);
+            answer.letGo();
             await subPage.waitForFunction(() => !document.querySelector('#pf-route-st .ls-wait'), null, { timeout: 3000 });
             const rDone = await measureWaitEl(subPage, '#pf-route-st');
             eq(rDone.hasWait, false, 'wait-line (#pf-route-st done): .ls-wait gone');
@@ -6676,10 +9460,11 @@ async function runJob(browser, job) {
         // 3. Connection panel: the check in flight on #s-connection, the read side in onboarding step 1.
         {
           let delayConn = false;
+          const answer = heldAnswer();
           const { subCtx, subPage, unlock } = await openSubPage({
             label: 'wait-conn-page',
             scenarioName: 'running-mixed',
-            delays: { '/api/chain/status': () => (delayConn ? 1050 : 0) },
+            delays: { '/api/chain/status': () => (delayConn ? answer.held : 0) },
           });
           try {
             await unlock();
@@ -6703,6 +9488,7 @@ async function runJob(browser, job) {
             const c1 = await measureWaitEl(subPage, ROW);
             eq(c1.waitOpacity, 1, 'wait-line (connection check t700): opacity 1 after 700ms');
             eq(c1.textLeft, c0.textLeft, `wait-line (connection check t700): words x unchanged (${c0.textLeft} -> ${c1.textLeft})`);
+            answer.letGo();
             await subPage.waitForFunction(() => document.getElementById('connect-apply')?.dataset.state === 'ok', null, { timeout: 3000 });
             eq(await subPage.locator('#conn-checks .ls-wait').count(), 0, 'wait-line (connection check done): .ls-wait gone');
             const cDone = await measureWaitEl(subPage, '#connect-status-wrap');
@@ -6737,12 +9523,13 @@ async function runJob(browser, job) {
 
         // 4. Status lines while loading: #activity-status, Change pace card (#pace-preview), #track-sub, and #phone-coins-sub.
         {
+          const pace = heldAnswer(), events = heldAnswer();
           const { subCtx, subPage, unlock } = await openSubPage({
             label: 'wait-status-lines',
             scenarioName: 'running-mixed',
             delays: {
-              '/api/events': 1050,
-              '/api/plan/pace': 1050,
+              '/api/events': () => events.held,
+              '/api/plan/pace': () => pace.held,
             },
           });
           try {
@@ -6761,6 +9548,7 @@ async function runJob(browser, job) {
             const p1 = await measureWaitEl(subPage, '#pace-preview');
             eq(p1.waitOpacity, 1, 'wait-line (#pace-preview t700): opacity 1 after 700ms');
             eq(p1.textLeft, p0.textLeft, `wait-line (#pace-preview t700): words x unchanged (${p0.textLeft} -> ${p1.textLeft})`);
+            pace.letGo();
             await subPage.waitForFunction(() => !document.querySelector('#pace-preview .ls-wait'), null, { timeout: 3000 });
             await subPage.locator('#pace-close-btn').click();
 
@@ -6776,6 +9564,7 @@ async function runJob(browser, job) {
             const a1 = await measureWaitEl(subPage, '#activity-status');
             eq(a1.waitOpacity, 1, 'wait-line (#activity-status t700): opacity 1 after 700ms');
             eq(a1.textLeft, a0.textLeft, `wait-line (#activity-status t700): words x unchanged (${a0.textLeft} -> ${a1.textLeft})`);
+            events.letGo();
             await subPage.waitForFunction(() => !document.querySelector('#activity-status .ls-wait'), null, { timeout: 3000 });
           } finally {
             await subCtx.close();
@@ -6783,10 +9572,11 @@ async function runJob(browser, job) {
         }
         {
           // #track-sub while loading… on Start step initial load.
+          const answer = heldAnswer();
           const { subCtx, subPage, unlock } = await openSubPage({
             label: 'wait-track-sub',
             scenarioName: 'ready-to-start',
-            delays: { '/api/plan/detail': 1050 },
+            delays: { '/api/plan/detail': () => answer.held },
           });
           try {
             await unlock();
@@ -6800,6 +9590,7 @@ async function runJob(browser, job) {
             const t1 = await measureWaitEl(subPage, '#track-sub');
             eq(t1.waitOpacity, 1, 'wait-line (#track-sub t700): opacity 1 after 700ms');
             eq(t1.textLeft, t0.textLeft, `wait-line (#track-sub t700): words x unchanged (${t0.textLeft} -> ${t1.textLeft})`);
+            answer.letGo();
             await subPage.waitForFunction(() => !document.querySelector('#track-sub .ls-wait'), null, { timeout: 3000 });
           } finally {
             await subCtx.close();
@@ -6807,11 +9598,12 @@ async function runJob(browser, job) {
         }
         {
           // #phone-coins-sub at 390px phone width while loading…
+          const answer = heldAnswer();
           const { subCtx, subPage, unlock } = await openSubPage({
             label: 'wait-phone-coins',
             scenarioName: 'wallets-only',
             viewport: { width: 390, height: 844 },
-            delays: { '/api/wallets/old/utxos': 1050 },
+            delays: { '/api/wallets/old/utxos': () => answer.held },
           });
           try {
             await unlock();
@@ -6825,6 +9617,7 @@ async function runJob(browser, job) {
             const ph1 = await measureWaitEl(subPage, '#phone-coins-sub');
             eq(ph1.waitOpacity, 1, 'wait-line (#phone-coins-sub t700): opacity 1 after 700ms');
             eq(ph1.textLeft, ph0.textLeft, `wait-line (#phone-coins-sub t700): words x unchanged (${ph0.textLeft} -> ${ph1.textLeft})`);
+            answer.letGo();
             await subPage.waitForFunction(() => !document.querySelector('#phone-coins-sub .ls-wait'), null, { timeout: 3000 });
           } finally {
             await subCtx.close();
@@ -8259,6 +11052,9 @@ async function runJob(browser, job) {
     }
   }
   if (unmocked.length) results.routes = { ok: false, message: `unmocked request(s): ${[...new Set(unmocked)].slice(0, 3).join(', ')}` };
+  // In every job: the page asks no vault route while it names no vault session (ticket 06). Such
+  // a request is one the page makes at the vault list, or one made outside its request function.
+  else if (unnamed.length) results.routes = { ok: false, message: `vault route(s) asked with no vault session named: ${[...new Set(unnamed)].slice(0, 5).join(', ')}` };
   await context.close();
   return { id: job.id, results, ms: Date.now() - started };
 }
@@ -8326,6 +11122,27 @@ function buildJobs() {
     };
     jobs.push({ id: 'welcome-locked-sending', fx: fxLocked, context: { colorScheme: 'dark' }, themeExpect: 'dark', checkSurfaces: 'dark', checkWelcomeLockedSending: true, screens: ['welcome'] });
   }
+  {
+    // Code review 2, finding 6: Pause and close names the vault of the row that was pressed,
+    // and the toast says what the server did. The mock is a server that holds one vault
+    // sending in the background (`server.sending`) and pauses and closes only that one.
+    const fx = scenario('running-mixed', { now: NOW }), server = { sending: 'design-preview', posts: [] };
+    fx.routes['/api/vault/list'] = {
+      vaults: [
+        { name: 'design-preview', network: 'Signet', unstamped: false, last_opened_at: (NOW || Math.floor(Date.now() / 1000)) - 3600, sending_in_background: true, needs_you: null },
+        { name: 'older-vault', network: 'Bitcoin', unstamped: false, last_opened_at: (NOW || Math.floor(Date.now() / 1000)) - 86400 * 14, sending_in_background: false, needs_you: null },
+      ],
+    };
+    fx.routes['/api/vault/pause-close'] = (u, body) => {
+      server.posts.push(body);
+      const name = body ? body.name : undefined;
+      if (name !== server.sending) return { status: 409, body: { error: `nothing was paused or closed: "${name}" is not the vault that is sending in the background. Look at the vault list again.` } };
+      // The name in the answer is spelled apart from the row's on purpose: the toast must
+      // give the server's name, and a page that repeats the row's own would read the same.
+      return { closed: true, paused: true, name: server.sending + ' (as the server names it)', broadcast_in_flight: false };
+    };
+    jobs.push({ id: 'welcome-pause-close', fx, context: { colorScheme: 'dark' }, checkPauseClose: { server, reset: () => { server.sending = 'design-preview'; server.posts = []; } }, screens: ['welcome'] });
+  }
   // Phase 2 Ticket 05: Plan Configure (8+4 desktop dark/light with sticky Estimate rail & unclipped Coin table, plus 390px phone docked bar).
   {
     const fxPlanDark = scenario('wallets-only', { now: NOW });
@@ -8349,7 +11166,11 @@ function buildJobs() {
       r['/api/wallets/old/utxos'] = () => { scans.asked++; return scans.coins; };
       r['/api/wallets/old/sync'] = () => ({ utxos: scans.coins.length, total_sats: scans.coins.reduce((a, c) => a + c.amount_sats, 0), pruned: 0, suspicious: false, checked: 110 });
       jobs.push({ id: `coin-size-filter-${theme}`, fx, context: { colorScheme: theme }, checkCoinFilter: { theme, previews, scans }, screens: ['welcome', 'overview', 'plan'] });
-      if (theme === 'dark') jobs.push({ id: 'coin-size-filter-locked', fx: scenario('signing-in-progress', { now: NOW, coinSats: COIN_FILTER_SATS, planned: [4] }), context: { colorScheme: 'dark' }, checkCoinFilterLocked: true, screens: ['welcome', 'overview', 'plan'] });
+      if (theme === 'dark') {
+        const fx = scenario('signing-in-progress', { now: NOW, coinSats: COIN_FILTER_SATS, planned: [4] });
+        fx.routes['/api/wallets/old/utxos'][0].key_visible = true; fx.expect.coins.keyVisible = 1; // key-exposure 03
+        jobs.push({ id: 'coin-size-filter-locked', fx, context: { colorScheme: 'dark' }, checkCoinFilterLocked: true, screens: ['welcome', 'overview', 'plan'] });
+      }
     }
   }
   // first-box-run 16: Configure with a saved, locked plan. The job creates the plan as a user
@@ -8404,14 +11225,127 @@ function buildJobs() {
     // first-box-run 18: Saved review as rows, for a locked plan of 51, a draft and a finished
     // migration's record (which has no usual range), in both themes.
     for (const theme of ['dark', 'light']) {
-      jobs.push({ id: `saved-review-rows-locked-${theme}`, fx: scenario('signing-in-progress', { now: NOW, queueOf: 51 }), context: { colorScheme: theme }, checkReviewRows: { kind: 'locked', theme, usual: true, figures: ['Transactions 51 over 6d 7h', 'Amount 0.64260000 BTC in 51 coins, one coin per transaction', 'Fees 11,526 sats 0.02% of the amount', 'New coins 85 outputs · 1–2 per coin'], sentence: 'Not started · first window opens ≈ 30m 0s after Start · spread over ≈ 6d 6h, mean gap ≈ 3h 0m · the last window closes ≈ 6d 7h after Start · confirmations follow on-chain' }, screens: ['welcome', 'overview', 'plan'] });
-      jobs.push({ id: `saved-review-rows-draft-${theme}`, fx: scenario('plan-draft-not-started', { now: NOW }), context: { colorScheme: theme }, checkReviewRows: { kind: 'draft', theme, usual: true, figures: ['Transactions 4 over 6h 50m', 'Amount 0.04100000 BTC in 4 coins, one coin per transaction', 'Fees 810 sats 0.02% of the amount', 'New coins 7 outputs · 1–2 per coin'], sentence: 'Not started · first window opens ≈ 20m 0s after Start · spread over ≈ 6h 0m, mean gap ≈ 2h 0m · the last window closes ≈ 6h 50m after Start · confirmations follow on-chain' }, screens: ['welcome', 'overview', 'plan'] });
-      jobs.push({ id: `saved-review-rows-record-${theme}`, fx: scenario('completed-verified', { now: NOW }), context: { colorScheme: theme }, checkReviewRows: { kind: 'record', theme, usual: false, figures: ['Transactions 5 over 1d 8h', 'Amount 0.05150000 BTC in 5 coins, one coin per transaction', 'Fees 1,015 sats 0.02% of the amount', 'New coins 9 outputs · 1–2 per coin'] }, screens: ['welcome', 'overview', 'plan'] });
+      jobs.push({ id: `saved-review-rows-locked-${theme}`, fx: scenario('signing-in-progress', { now: NOW, queueOf: 51 }), context: { colorScheme: theme }, checkReviewRows: { kind: 'locked', theme, usual: true, figures: ['Transactions 51 over 6d 7h', 'Amount 0.64260000 BTC in 51 coins', 'Fees 11,526 sats 0.02% of the amount', 'New coins 85 outputs · 1–2 per coin'], sentence: 'Not started · first window opens ≈ 30m 0s after Start · spread over ≈ 6d 6h, mean gap ≈ 3h 0m · the last window closes ≈ 6d 7h after Start · confirmations follow on-chain' }, screens: ['welcome', 'overview', 'plan'] });
+      jobs.push({ id: `saved-review-rows-draft-${theme}`, fx: scenario('plan-draft-not-started', { now: NOW }), context: { colorScheme: theme }, checkReviewRows: { kind: 'draft', theme, usual: true, figures: ['Transactions 4 over 6h 50m', 'Amount 0.04100000 BTC in 4 coins', 'Fees 810 sats 0.02% of the amount', 'New coins 7 outputs · 1–2 per coin'], sentence: 'Not started · first window opens ≈ 20m 0s after Start · spread over ≈ 6h 0m, mean gap ≈ 2h 0m · the last window closes ≈ 6h 50m after Start · confirmations follow on-chain' }, screens: ['welcome', 'overview', 'plan'] });
+      jobs.push({ id: `saved-review-rows-record-${theme}`, fx: scenario('completed-verified', { now: NOW }), context: { colorScheme: theme }, checkReviewRows: { kind: 'record', theme, usual: false, figures: ['Transactions 5 over 1d 8h', 'Amount 0.05150000 BTC in 5 coins', 'Fees 1,015 sats 0.02% of the amount', 'New coins 9 outputs · 1–2 per coin'] }, screens: ['welcome', 'overview', 'plan'] });
     }
     // Follow-ups 10: the same rows with a price set (80,000 dollars a coin), and for a plan whose last
     // send went out 8 h after its last window opened and is still confirming.
-    jobs.push({ id: 'saved-review-rows-price', fx: scenario('plan-draft-not-started', { now: NOW, network: 'Bitcoin', priceUsd: 80000 }), context: { colorScheme: 'dark' }, planDollars: '≈ $3,280', checkReviewRows: { kind: 'price', theme: 'dark', usual: true, figures: ['Transactions 4 over 6h 50m', 'Amount 0.04100000 BTC ≈ $3,280 · in 4 coins, one coin per transaction', 'Fees 810 sats 0.02% of the amount · ≈ $0.65', 'New coins 7 outputs · 1–2 per coin'] }, screens: ['welcome', 'overview', 'plan'] });
-    jobs.push({ id: 'saved-review-rows-late', fx: scenario('all-confirmed-verifying', { now: NOW, lastStillConfirming: true }), context: { colorScheme: 'dark' }, checkReviewRows: { kind: 'late', theme: 'dark', usual: false, lateDot: 'Transaction 6, In a block', figures: ['Transactions 5 over 1d 8h', 'Amount 0.05150000 BTC in 5 coins, one coin per transaction', 'Fees 1,015 sats 0.02% of the amount', 'New coins 9 outputs · 1–2 per coin'] }, screens: ['welcome', 'overview', 'plan'] });
+    jobs.push({ id: 'saved-review-rows-price', fx: scenario('plan-draft-not-started', { now: NOW, network: 'Bitcoin', priceUsd: 80000 }), context: { colorScheme: 'dark' }, planDollars: '≈ $3,280', checkReviewRows: { kind: 'price', theme: 'dark', usual: true, figures: ['Transactions 4 over 6h 50m', 'Amount 0.04100000 BTC ≈ $3,280 · in 4 coins', 'Fees 810 sats 0.02% of the amount · ≈ $0.65', 'New coins 7 outputs · 1–2 per coin'] }, screens: ['welcome', 'overview', 'plan'] });
+    // hover-dollar-values 01: a signing queue of six on mainnet, nothing prepared yet (Leo's
+    // screenshot, 2026-12-18), row 1 with his amounts. Dollar values start off.
+    for (const theme of ['dark', 'light']) {
+      const gate = { hold: null };
+      jobs.push({ id: `hover-dollars-sign-queue-${theme}`, fx: scenario('signing-in-progress', { now: NOW, network: 'Bitcoin', queueOf: 6, toPrepare: true, txAmounts: { 1: { amount: 165940, fee: 103 } } }), context: { colorScheme: theme },
+        delays: (url, req) => url.pathname === '/api/settings/price' && req.method() === 'POST' ? gate.hold : 0, checkHoverDollars: { theme, gate }, screens: ['welcome', 'overview', 'sign'] });
+    }
+    // Every screen with a price set (80,000 dollars a coin, mainnet), in the states that show the
+    // most amounts: each amount has the dollar hover text or a dollar value beside it, never both.
+    // `planDollars` is what the Overview prints beside the plan's total.
+    const ROWS = ['review row', 'queue row', 'inspector'];
+    for (const [name, planDollars, pricedPanels] of [['wallets-only', '', []], ['plan-draft-not-started', '≈ $3,280', ROWS], ['signing-in-progress', '≈ $4,968', ROWS], ['running-mixed', '≈ $8,440', [...ROWS, 'pace drawer']], ['completed-partial', '≈ $4,120', ROWS], ['completed-verified', '≈ $4,120', ROWS]])
+      jobs.push({ id: `hover-dollars-every-screen:${name}`, fx: scenario(name, { now: NOW, network: 'Bitcoin', priceUsd: 80000 }), context: { colorScheme: 'dark' }, planDollars, pricedPanels });
+    // A price that arrives while a screen is in view: a saved plan's screens (a draft: a locked
+    // plan's review is read again on every status refresh anyway), Configure, and the start step
+    // (reached once everything is signed). The signing queue has its own job above.
+    for (const [id, name, screens] of [['hover-dollars-price-arrives', 'plan-draft-not-started', ['wallets', 'plan', 'overview', 'timeline']], ['hover-dollars-price-arrives-configure', 'wallets-only', ['wallets', 'plan']], ['hover-dollars-price-arrives-start', 'ready-to-start', ['start']]]) {
+      const gate = { hold: null }, fx = scenario(name, { now: NOW, network: 'Bitcoin' });
+      // Review 3: the saved plan left one coin out as uneconomical, so Review has a note with an amount in it.
+      if (id === 'hover-dollars-price-arrives') { const plan = fx.routes['/api/plan']; fx.routes['/api/plan'] = (u, b) => ({ ...(typeof plan === 'function' ? plan(u, b) : plan), ...PLAN_NOTES.manual, fee_warning: undefined }); }
+      // Review 5: a second source account, a multisig one. The source card then has a fold
+      // ("Show the stored descriptor") and the plan step an accounts list with its "why".
+      let folds = null;
+      if (id === 'hover-dollars-price-arrives-configure') {
+        const r = fx.routes, big = [...r['/api/wallets/old/utxos']].sort((a, b) => b.amount_sats - a.amount_sats)[0];
+        r['/api/wallets'] = [...r['/api/wallets'], { id: 3, role: 'old', active: true, script_type: 'wsh', account: 0, source: 'descriptor', path: '2-of-3 P2WSH (BIP48)', descriptor: MS_DESCRIPTOR, label: null }];
+        big.script_type = 'wsh'; big.wallet_id = 3;
+        folds = { wallets: '#old-captured details', plan: '#plan-scope details.why' };
+      }
+      jobs.push({ id, fx, context: { colorScheme: 'dark' },
+        delays: (url, req) => url.pathname === '/api/settings/price' && req.method() === 'POST' ? gate.hold : 0, checkPriceArrives: { gate, screens, folds, notes: id === 'hover-dollars-price-arrives' }, screens: ['welcome', 'overview'] });
+    }
+    // A scan on the Tools screen, with a price and on a test network.
+    for (const [id, opts] of [['hover-dollars-tools-scan', { network: 'Bitcoin', priceUsd: 80000 }], ['hover-dollars-tools-scan-test-network', { priceUsd: 80000 }]]) {
+      const fx = scenario('running-mixed', { now: NOW, ...opts });
+      fx.routes['/api/tools/xpub-scan'] = { addresses: [{ path: '0/0', address: 'bc1q' + 'k'.repeat(38), balance_sats: 123456, used: true }, { path: '0/1', address: 'bc1q' + 'm'.repeat(38), balance_sats: 0, used: false }], scanned: 2, used: 1, funded: 1, total_balance_sats: 123456 };
+      jobs.push({ id, fx, context: { colorScheme: 'dark' }, checkHoverTools: true, planDollars: fx.priced ? '≈ $8,440' : '', screens: ['welcome', 'overview', 'tools'] });
+    }
+    // Review 2, 4, 5, 7: a price change changes dollar text and nothing else. The price goes
+    // from 80,000 to 90,000 (saved in Settings, the answer held until the job is back on the
+    // screen) with something of the user's on the screen: an open row, typed text, the keyboard
+    // focus, closed accounts; or with something running: the device being asked, a scan.
+    {
+      const priceHeld = gate => (url, req) => (url.pathname === '/api/settings/price' && req.method() === 'POST' ? gate.hold : 0);
+      const queue = { now: NOW, network: 'Bitcoin', priceUsd: 80000, queueOf: 6, prepared: true, txAmounts: { 1: { amount: 165940, fee: 103 } } };
+      { const gate = { hold: null };
+        jobs.push({ id: 'hover-dollars-price-changes-queue', fx: scenario('signing-in-progress', queue), context: { colorScheme: 'dark' }, gate, delays: priceHeld(gate), checkPriceKeeps: 'queue', planDollars: '≈ $4,293', screens: ['welcome', 'overview', 'sign'] }); }
+      { const gate = { hold: null }, fx = scenario('signing-in-progress', queue), addr = c => 'bc1q' + c.repeat(38);
+        // What the device is handed for transaction 1, and a device that never answers.
+        fx.routes['/api/txs/:id/psbt'] = { id: 1, psbt: 'cHNidP8BAA-fixture-1', inputs: [{ outpoint: 'a'.repeat(64) + ':0', address: addr('p'), amount_sats: 100000 }], outputs: [{ to_address: addr('q'), amount_sats: 99851 }], fee_sats: 149, input_sats: 100000 };
+        jobs.push({ id: 'hover-dollars-price-changes-sign-panel', fx, context: { colorScheme: 'dark' }, gate, delays: priceHeld(gate), hwJs: HW_NEVER_ANSWERS, initScript: () => Object.defineProperty(navigator, 'usb', { configurable: true, value: {} }), checkPriceKeeps: 'panel', planDollars: '≈ $4,293', screens: ['welcome', 'overview', 'sign'] }); }
+      { const gate = { hold: null }, fx = scenario('running-mixed', { now: NOW, network: 'Bitcoin', priceUsd: 80000 });
+        const found = (c, sats) => ({ addresses: [{ path: '0/0', address: 'bc1q' + c.repeat(38), balance_sats: sats, used: true }], scanned: 1, used: 1, funded: 1, total_balance_sats: sats });
+        fx.routes['/api/tools/xpub-scan'] = (_url, body) => (body.xpub === 'first-public-key' ? found('k', 123456) : found('n', 654321));
+        jobs.push({ id: 'hover-dollars-price-changes-tools-scan', fx, context: { colorScheme: 'dark' }, gate, delays: url => (url.pathname === '/api/tools/xpub-scan' ? gate.hold : 0), checkPriceKeeps: 'tools-running', planDollars: '≈ $8,440', screens: ['welcome', 'overview', 'tools'] }); }
+      { const gate = { hold: null }, fx = scenario('running-mixed', { now: NOW, network: 'Bitcoin', priceUsd: 80000 });
+        const account = (script_type, path, c, sats) => ({ script_type, path, xpub: HW_STANDIN.PUB, fingerprint: HW_STANDIN.FINGERPRINT, scanned: 1, used: 1, funded: 1, total_balance_sats: sats, truncated: false, addresses: [{ path: '0/0', address: 'bc1q' + c.repeat(38), balance_sats: sats, used: true }] });
+        fx.routes['/api/tools/xpub-scan/trezor'] = { accounts: [account('wpkh', "m/84'/0'/0'", 'k', 111111), account('tr', "m/86'/0'/0'", 'm', 222222), account('sh-wpkh', "m/49'/0'/0'", 'n', 333333)] };
+        jobs.push({ id: 'hover-dollars-price-changes-tools-accounts', fx, context: { colorScheme: 'dark' }, gate, delays: priceHeld(gate), checkPriceKeeps: 'tools-folds', planDollars: '≈ $8,440', screens: ['welcome', 'overview', 'tools'] }); }
+    }
+    // signing-values-layout 01: the panel shown while a device signs, with real-length addresses,
+    // in both themes; and the same panel for a transaction that is not the plan's, for one whose
+    // details cannot be read, for one whose signing order could not be read (the answer carries
+    // no `signing_view`: the values are the plan's) and for one that spends two coins. The
+    // stand-in device never answers.
+    for (const [id, theme, kind, view, exact] of [['dark', 'dark', 'widths', SIGNING_VALUES, true], ['light', 'light', 'widths', SIGNING_VALUES, true],
+      ['outside-plan', 'dark', 'outside-plan', { ...SIGNING_VALUES, matches_plan: false }, true], ['unreadable', 'dark', 'unreadable', { ...SIGNING_VALUES, inputs: [], outputs: [] }, true],
+      ['plan-order', 'dark', 'plan-order', SIGNING_VALUES, false], ['two-inputs', 'dark', 'two-inputs', SIGNING_TWO_INPUTS, true]]) {
+      const fx = scenario('signing-in-progress', { now: NOW, network: 'Bitcoin', queueOf: 6, prepared: true, txAmounts: { 1: { amount: view.input_sats, fee: view.fee_sats } } });
+      fx.routes['/api/txs/:id/psbt'] = { id: 1, psbt: 'cHNidP8BAA-fixture-1', inputs: view.inputs, outputs: view.outputs, fee_sats: view.fee_sats, input_sats: view.input_sats, ...(exact ? { signing_view: view } : {}) };
+      jobs.push({ id: `signing-values-${id}`, fx, context: { colorScheme: theme }, hwJs: HW_NEVER_ANSWERS, initScript: () => Object.defineProperty(navigator, 'usb', { configurable: true, value: {} }), checkSigningValues: { kind }, screens: ['welcome', 'overview', 'sign'] });
+    }
+    // vault-and-scan-follow-ups 01: a closed vault leaves nothing on the page.
+    { const ms = name => () => multisigScenario(name).fx;
+      // The vault's Tools answer a key with one funded address.
+      const scanned = fx => { fx.routes['/api/tools/xpub-scan'] = { addresses: [{ path: '0/0', address: 'bc1q' + 'k'.repeat(38), balance_sats: 123456, used: true }], scanned: 1, used: 1, funded: 1, total_balance_sats: 123456 }; return fx; };
+      for (const [id, first] of [
+        // D153: the two vaults that draw the gap limit (Overview's row; the finish step's line) carry one.
+        ['running', () => scenario('running-mixed', { now: NOW, network: 'Bitcoin', priceUsd: 80000, gapLimit: 137 })],
+        ['draft', () => scenario('plan-draft-not-started', { now: NOW, network: 'Bitcoin', priceUsd: 80000 })],
+        ['signing', () => scenario('signing-in-progress', { now: NOW, network: 'Bitcoin', priceUsd: 80000, queueOf: 6, prepared: true, held: [1, 2] })],
+        ['completed', () => scenario('completed-partial', { now: NOW, network: 'Bitcoin', priceUsd: 80000, gapLimit: 137 })],
+        ['previous-and-draft', () => scenario('previous-migration-plus-draft', { now: NOW, network: 'Bitcoin', priceUsd: 80000 })],
+        ['multisig', ms('ms-mixed-plan')],
+      ]) {
+        jobs.push({ id: `closed-vault-leaves-nothing-${id}`, fx: scenario('empty-vault', { now: NOW }), context: { colorScheme: 'dark' }, closedVault: { kind: 'sweep', first: () => scanned(first()) }, screens: ['welcome'] });
+        if (id === 'running' || id === 'signing') jobs.push({ id: `closed-vault-next-waits-${id}`, fx: scenario('empty-vault', { now: NOW }), context: { colorScheme: 'dark' }, closedVault: { kind: 'next-waits', first: () => scanned(first()) }, screens: ['welcome'] });
+      }
+      for (const kind of ['plan-step', 'held-values', 'late-answer', 'dialog', 'watched-scan', 'listeners']) jobs.push({ id: `closed-vault-${kind}`, fx: scenario('empty-vault', { now: NOW }), context: { colorScheme: 'dark' }, closedVault: { kind, first: () => scanned(scenario('running-mixed', { now: NOW, network: 'Bitcoin' })) }, screens: ['welcome'] });
+    }
+    // Ticket 06: the vault swapped under the page with no refused read in between.
+    jobs.push({ id: 'closed-vault-swapped-start', fx: scenario('empty-vault', { now: NOW }), context: { colorScheme: 'dark' }, screens: ['welcome'],
+      closedVault: { kind: 'swapped-start' } });
+    jobs.push({ id: 'closed-vault-swapped-visible', fx: scenario('empty-vault', { now: NOW }), context: { colorScheme: 'dark' }, screens: ['welcome'],
+      closedVault: { kind: 'swapped-visible', initScript: () => { window.tabHidden = false; Object.defineProperty(document, 'hidden', { configurable: true, get: () => window.tabHidden }); Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (window.tabHidden ? 'hidden' : 'visible') }); } } });
+    // review 2: a device call answered after its vault closed. The stand-in holds the
+    // fingerprint read and the signature until the job lets each answer.
+    { const hwJs = HW_STANDIN.MODULE.replace('passphrase_protection:true', 'passphrase_protection:false')
+        .replace('let keyReads = 0;', "let keyReads = 0;\n  const heldCalls = {};\n  const hold = name => new Promise(go => { heldCalls[name] = go; });\n  globalThis.standinDeviceHolds = name => !!heldCalls[name];\n  globalThis.standinDeviceAnswers = name => { const go = heldCalls[name]; delete heldCalls[name]; if (go) go(); return !!go; };")
+        .replace(/if\(keyReads\+\+ === 0\) throw new Error\('[^']*'\); /, '') // every key read answers
+        .replace('async get_master_fingerprint(){ return', "async get_master_fingerprint(){ await hold('fingerprint'); return")
+        .replace('free(){}', "async sign_psbt(){ await hold('sign'); return 'cHNidP8BAA-signed-for-the-first-vault'; }\n    free(){}");
+      check(hwJs.includes("await hold('fingerprint')") && hwJs.includes("await hold('sign')") && hwJs.includes('standinDeviceAnswers') && !hwJs.includes('throw new Error'), 'the held stand-in device was not built: scripts/fixtures/hw-standin.cjs changed');
+      jobs.push({ id: 'closed-vault-device-wait', fx: scenario('empty-vault', { now: NOW }), context: { colorScheme: 'dark' }, hwJs,
+        closedVault: { kind: 'device-wait', initScript: () => Object.defineProperty(navigator, 'usb', { configurable: true, value: {} }) }, screens: ['welcome'] }); }
+    // review 2: a download and a file read answered after the vault closed. Every file read in
+    // the page waits until the job lets it go on (a slow disk).
+    jobs.push({ id: 'closed-vault-export-and-file', fx: scenario('empty-vault', { now: NOW }), context: { colorScheme: 'dark' }, screens: ['welcome'],
+      closedVault: { kind: 'export-and-file', initScript: () => { const read = Blob.prototype.arrayBuffer; window.heldFileReads = []; Blob.prototype.arrayBuffer = function () { return new Promise(done => window.heldFileReads.push(() => done(read.call(this)))); }; } } });
+    // Review 1: two vaults opened one after the other in one page.
+    jobs.push({ id: 'hover-dollars-two-vaults', fx: scenario('signing-in-progress', { now: NOW }), context: { colorScheme: 'dark' }, checkTwoVaults: true, screens: ['welcome'] });
+    // The same queue on a test network with a price saved: the server answers no price there.
+    jobs.push({ id: 'hover-dollars-test-network', fx: scenario('signing-in-progress', { now: NOW, priceUsd: 80000, queueOf: 6, toPrepare: true, txAmounts: { 1: { amount: 165940, fee: 103 } } }), context: { colorScheme: 'dark' }, checkHoverDollars: { testNetwork: true }, screens: ['welcome', 'overview', 'sign'] });
+    jobs.push({ id: 'saved-review-rows-late', fx: scenario('all-confirmed-verifying', { now: NOW, lastStillConfirming: true }), context: { colorScheme: 'dark' }, checkReviewRows: { kind: 'late', theme: 'dark', usual: false, lateDot: 'Transaction 6, In a block', figures: ['Transactions 5 over 1d 8h', 'Amount 0.05150000 BTC in 5 coins', 'Fees 1,015 sats 0.02% of the amount', 'New coins 9 outputs · 1–2 per coin'] }, screens: ['welcome', 'overview', 'plan'] });
     jobs.push({ id: 'plan-review-usual-dark', fx: scenario('signing-in-progress', { now: NOW }), context: { colorScheme: 'dark' }, themeExpect: 'dark', checkSurfaces: 'dark', checkPlanReview: { theme: 'dark', pace: 'usual', redraw: false }, screens: ['welcome', 'overview', 'plan'] });
     jobs.push({ id: 'plan-review-usual-light', fx: scenario('signing-in-progress', { now: NOW }), context: { colorScheme: 'light' }, themeExpect: 'light', checkSurfaces: 'light', checkPlanReview: { theme: 'light', pace: 'usual', redraw: false }, screens: ['welcome', 'overview', 'plan'] });
     jobs.push({ id: 'plan-review-outside-dark', fx: scenario('signing-in-progress', { now: NOW, paceDraw: 'longer', paceRedraw: 'available' }), context: { colorScheme: 'dark' }, themeExpect: 'dark', checkSurfaces: 'dark', checkPlanReview: { theme: 'dark', pace: 'longer', redraw: true }, screens: ['welcome', 'overview', 'plan'] });
@@ -8436,6 +11370,62 @@ function buildJobs() {
     // Follow-ups 09: a job that starts with the hardware API on, as Chrome on localhost has it.
     jobs.push({ id: 'sign-row-psbt-with-device', fx: scenario('signing-in-progress', { now: NOW, queueOf: 51, prepared: true }), context: { colorScheme: 'dark' }, checkRowPsbtWithDevice: true, hwJs: HW_STANDIN.MODULE,
       initScript: () => Object.defineProperty(navigator, 'usb', { configurable: true, value: {} }), screens: ['welcome', 'overview', 'sign'] });
+    // D174: the note is about who may sign the source: a Ledger, or a device nobody recorded.
+    { const ABOUT = 'An app older than 2.6.0 (Nano S: 2.2.10) makes Taproot signatures that leak the private key: a few dozen are enough to work it out, and fewer may be. If this account ever sent with an older app, Ledger says to move its coins the same day; a schedule of weeks is not that. longship reads the app’s version when it signs on a Ledger in this page. It cannot check the app with External PSBT, and it cannot see what the account signed before.';
+      const LEDGER = `Update the Ledger Bitcoin app before you sign this Taproot source. ${ABOUT}`, UNKNOWN = `If this Taproot source is on a Ledger, update its Bitcoin app before you sign. ${ABOUT}`;
+      const tr = { script_type: 'tr', path: "m/86'/1'/0'", descriptor: `tr([d34db33f/86'/1'/0']${HW_STANDIN.PUB}/<0;1>/*)` };
+      // The coin each transaction not yet signed (3 to 6) spends, where a kind does not say: a Taproot one.
+      const TAPROOT = 'tb1p' + 'q'.repeat(58), SEGWIT = 'tb1q' + 'q'.repeat(38), NESTED = '2N' + 'q'.repeat(33);
+      for (const [kind, row, source, sign = source, state = 'signing-in-progress', unsigned = [TAPROOT, TAPROOT, TAPROOT, TAPROOT]] of [
+        ['ledger', { ...tr, source: 'hw-browser', device: 'ledger' }, LEDGER],
+        ['pasted', { ...tr, source: 'xpub', device: null }, UNKNOWN],
+        ['unnamed-device', { ...tr, source: 'trezor-browser', device: null }, UNKNOWN],
+        ['trezor', { ...tr, source: 'hw-browser', device: 'trezor' }, null],
+        ['trezor-usb', { ...tr, source: 'trezor-usb', device: null }, null],
+        ['segwit-ledger', { source: 'hw-browser', device: 'ledger' }, null],
+        ['all-signed', { ...tr, source: 'hw-browser', device: 'ledger' }, LEDGER, null, 'ready-to-start'],
+        // Only what is still to be signed counts, and an address nobody knows may be Taproot.
+        ['taproot-part-signed', { ...tr, source: 'hw-browser', device: 'ledger' }, LEDGER, null, 'signing-in-progress', [SEGWIT, SEGWIT, NESTED, SEGWIT]],
+        ['one-taproot-left', { ...tr, source: 'hw-browser', device: 'ledger' }, LEDGER, LEDGER, 'signing-in-progress', [SEGWIT, SEGWIT, SEGWIT, TAPROOT]],
+        ['address-not-known', { ...tr, source: 'hw-browser', device: 'ledger' }, LEDGER, LEDGER, 'signing-in-progress', [SEGWIT, SEGWIT, null, SEGWIT]],
+        ['coins-not-known', { ...tr, source: 'hw-browser', device: 'ledger' }, LEDGER, LEDGER, 'signing-in-progress', [SEGWIT, SEGWIT, undefined, SEGWIT]],
+      ]) {
+        const fx = scenario(state, { now: NOW }), r = fx.routes;
+        r['/api/wallets'] = r['/api/wallets'].map(w => (w.role === 'old' ? { ...w, ...row } : w));
+        for (const route of ['/api/plan/detail', '/api/plan/journey']) for (const t of r[route].txs.filter(t => t.id > 2)) {
+          const address = unsigned[t.id - 3];
+          t.inputs = address === undefined ? [] : t.inputs.map(i => ({ ...i, address }));
+        }
+        jobs.push({ id: `taproot-note-${kind}`, fx, context: { colorScheme: kind === 'pasted' ? 'light' : 'dark' }, checkTaprootNote: { kind, source, sign }, screens: ['welcome', 'overview', 'wallets', 'sign', 'start'] });
+      } }
+    // D173: transactions 3 and 4 are prepared; each names the source wallet its coin belongs to.
+    { const wpkh = { script_type: 'wpkh', descriptor: `wpkh([d34db33f/84'/1'/0']${HW_STANDIN.PUB}/<0;1>/*)` }, tr = { script_type: 'tr', descriptor: `tr([d34db33f/86'/1'/0']${HW_STANDIN.PUB}/<0;1>/*)` };
+      const pkh = { script_type: 'pkh', descriptor: `pkh([d34db33f/44'/1'/0']${HW_STANDIN.PUB}/<0;1>/*)` }, nested = { script_type: 'sh-wpkh', descriptor: `sh(wpkh([d34db33f/49'/1'/0']${HW_STANDIN.PUB}/<0;1>/*))` };
+      const signs = (n, w) => [`cHNidP8BAA-fixture-${n}`, '', w.descriptor, null], HELD = ['/api/txs/3/submit-signed', '/api/txs/4/submit-signed'];
+      // D174: a Taproot source is signed only with a fixed app. 2.2.x is the Nano S line, fixed in 2.2.10.
+      const old = v => `The Bitcoin app on this Ledger is ${v}. Signing a Taproot source needs 2.6.0 or newer (Nano S: 2.2.10). Update the app, then sign again.`;
+      const UNREAD = 'longship could not read the version of the Ledger’s Bitcoin app, which it needs to sign a Taproot source. Open the Bitcoin app on the Ledger, then sign again.';
+      const refused = (app, says) => ({ app, says, asked: ['connect'], submitted: [] });
+      const signed = app => ({ app, says: 'Ledger batch: 2 signed & held', asked: ['connect', signs(3, tr), signs(4, tr)], submitted: HELD });
+      const mixed = (app, why) => ({ app, says: `Ledger batch: 1 signed & held · 1 transaction not sent to the Ledger: ${why}`, asked: ['connect', signs(3, wpkh)], submitted: [HELD[0]] });
+      for (const [kind, sources, says, asked = [], submitted = []] of [
+        // The unread app comes right after a fixed one: the version of the session before does not count.
+        ['taproot', [tr, tr], [refused(['Bitcoin', '2.5.1'], old('2.5.1')), signed(['Bitcoin', '2.6.0']), refused(null, UNREAD), refused(['Bitcoin', '2.2.9'], old('2.2.9')), signed(['Bitcoin', '2.2.10']),
+          refused(['BOLOS', '1.7.2'], UNREAD), signed(['Bitcoin Test', '2.10.0']), refused(['Bitcoin', 'x'], UNREAD), refused(['Bitcoin', '1.6.5'], old('1.6.5')), signed(['Bitcoin', '3.0.0']), refused(['BOLOS', '2.8.2'], UNREAD)]],
+        ['taproot-beside-segwit', [wpkh, tr], [mixed(['Bitcoin', '2.5.1'], old('2.5.1')), mixed(null, UNREAD),
+          { app: ['Bitcoin', '2.6.0'], says: 'Ledger batch: 2 signed & held', asked: ['connect', signs(3, wpkh), signs(4, tr)], submitted: HELD }]],
+        ['segwit-old-app', [wpkh, wpkh], [{ app: ['Bitcoin', '2.5.1'], says: 'Ledger batch: 2 signed & held', asked: ['connect', signs(3, wpkh), signs(4, wpkh)], submitted: HELD }]],
+        // The two other names the vault stores for a single-key type.
+        ['legacy-and-nested', [pkh, nested], 'Ledger batch: 2 signed & held', ['connect', signs(3, pkh), signs(4, nested)], HELD],
+        ['no-fingerprint', [1, 2].map(() => ({ script_type: 'wpkh', descriptor: `wpkh(${HW_STANDIN.PUB}/<0;1>/*)` })), 'This source was imported without its master fingerprint, so a Ledger cannot tell that the coins are its own. Reset the plan (Edit plan…), import the source again from the Ledger, then plan again.', [], []],
+        ['account-101', [1, 2].map(() => ({ script_type: 'wpkh', descriptor: `wpkh([d34db33f/84'/1'/101']${HW_STANDIN.PUB}/<0;1>/*)` })), 'This source is account 101. A Ledger signs accounts above 100 only for a wallet registered on it, which longship does not do. Sign it through External PSBT.', [], []],
+        ['unlisted-coin', [null, null], 'longship cannot tell which source wallet this coin belongs to. Scan the source, then try again.', [], []],
+      ]) {
+        const fx = scenario('signing-in-progress', { now: NOW }), r = fx.routes, submits = [];
+        r['/api/txs/awaiting'] = { count: 2, items: r['/api/txs/awaiting'].items.map((it, i) => ({ ...it, signing: 'device', signatures: null, source: sources[i] })) };
+        for (const id of [3, 4]) r[`/api/txs/${id}/submit-signed`] = url => { submits.push(url.pathname); return { id, state: 'signed', held: 'held', expected_txid: 'e'.repeat(64) }; };
+        jobs.push({ id: `sign-ledger-${kind}`, fx, submits, context: { colorScheme: 'dark' }, checkLedgerSource: { kind, rounds: Array.isArray(says) ? says : [{ app: ['Bitcoin', '2.6.0'], says, asked, submitted }] }, hwJs: HW_LEDGER_SIGNS, initScript: HW_VERIFIES_INIT, screens: ['welcome', 'overview', 'sign'] });
+      } }
     // Follow-ups 09: 51 transactions to prepare; the job moves the batch on (0, 20, all 51).
     for (const [width, height] of [[1440, 844], [900, 844], [900, 500], [390, 844]]) {
       const queue = opts => scenario('signing-in-progress', { now: NOW, queueOf: 51, ...opts }).routes;
@@ -8452,6 +11442,25 @@ function buildJobs() {
       };
       r['/api/txs/build-all'] = (_url, body) => { if (body) { batch.started = true; return { started: true, batch: progress() }; } return { batch: batch.started ? progress() : null }; };
       jobs.push({ id: `sign-prepare-scrolled-${width}x${height}`, fx, context: { colorScheme: 'dark' }, checkPrepareScrolled: { width, height, batch }, screens: ['welcome', 'overview', 'sign'] });
+    }
+    // vault-and-scan-follow-ups 08 (D157): Prepare transactions over a plan of six where the coin
+    // of transaction 2 was spent elsewhere after the last scan. Five are prepared; the batch's
+    // line for the sixth carries the server's words and the cause.
+    for (const several of [false, true]) for (const theme of ['dark', 'light']) {
+      const fx = scenario('signing-in-progress', { now: NOW, queueOf: 6, toPrepare: true }), r = fx.routes, batch = { started: false, reset: false };
+      const todo = { ...r }, all = scenario('signing-in-progress', { now: NOW, queueOf: 6, prepared: true }).routes, none = scenario('wallets-only', { now: NOW, coins: 6 }).routes;
+      const SPENT = 'This coin was spent outside this migration after the last scan: reset the plan (Edit plan…), scan the source, plan again. Coin 5d1f0c3a9b7e2468ace013579bdf02468ace13579bdf0123456789abcdef0123:1';
+      const mixed = k => (k === '/api/txs' ? all[k].map((t, i) => (i === 1 ? todo[k][i] : t)) : { ...all[k], txs: all[k].txs.map((t, i) => (i === 1 ? todo[k].txs[i] : t)) });
+      for (const k of ['/api/txs', '/api/plan/detail']) r[k] = () => (batch.reset ? none[k] : batch.started ? mixed(k) : todo[k]);
+      r['/api/txs/awaiting'] = () => (batch.started && !batch.reset ? { count: 5, items: all['/api/txs/awaiting'].items.filter((_, i) => i !== 1) } : { count: 0, items: [] });
+      for (const k of ['/api/setup/status', '/api/engine/status', '/api/plan', '/api/plan/journey', '/api/wallets/old/utxos']) r[k] = () => (batch.reset ? none[k] : todo[k]);
+      const progress = () => ({ batch_id: 1, plan_id: 1, running: false, phase: { kind: 'done' }, total: 6, done: 6, built: 5, failed: 1, skipped: 0,
+        items: [1, 2, 3, 4, 5, 6].map(n => ({ id: n, seq: n - 1, coin: n === 2 ? (several ? '5d1f0c3a:1 + 2 more' : '5d1f0c3a:1') : `c0ffee0${n}:0`, inputs: n === 2 && several ? 3 : 1, outputs: 1, source: 'Native SegWit · account 0', ms: 40, scan: n === 1 ? 'ran' : 'reused',
+          ...(n === 2 ? { status: 'failed', reason: SPENT, cause: 'coin_spent' } : { status: 'built', reason: null }) })),
+        scans: 1, sources: 1, scan_ms: 100, build_ms: 100, elapsed_ms: 240, started_at: NOW, finished_at: NOW });
+      r['/api/txs/build-all'] = (_url, body) => { if (body) { batch.started = true; return { started: true, batch: progress() }; } return { batch: batch.started && !batch.reset ? progress() : null }; };
+      r['/api/plan/reset'] = () => { batch.reset = true; return { reset: true, released: [] }; };
+      jobs.push({ id: several ? `several-coins-one-spent-${theme}` : `sign-prepare-coin-spent-${theme}`, fx, context: { colorScheme: theme }, checkCoinSpent: { theme, batch, several }, screens: ['welcome', 'overview', 'sign'] });
     }
     // A queue of 51 prepared transactions that takes signed files as the server does: "signed
     // fixture transaction N" is held as transaction N, anything else is refused with a reason.
@@ -8485,10 +11494,16 @@ function buildJobs() {
     for (const theme of ['dark', 'light']) {
       jobs.push({ id: `device-picker-forms-${theme}`, fx: scenario('wallets-only', { now: NOW }), context: { colorScheme: theme }, checkDevicePicker: theme, screens: ['welcome', 'overview', 'wallets', 'tools'] });
       jobs.push({ id: `device-picker-first-import-${theme}`, fx: scenario('empty-vault', { now: NOW }), context: { colorScheme: theme }, checkDevicePicker: theme, screens: ['welcome', 'overview', 'wallets'] });
+      // paste-key-account 02: the paste form without the account field, as the first import
+      // (two cards side by side) and as the replace form (full width).
+      jobs.push({ id: `paste-card-first-import-${theme}`, fx: scenario('empty-vault', { now: NOW }), context: { colorScheme: theme }, checkPasteCard: { theme, form: 'pair' }, screens: ['welcome', 'overview', 'wallets'] });
+      jobs.push({ id: `paste-card-replace-${theme}`, fx: scenario('wallets-only', { now: NOW }), context: { colorScheme: theme }, checkPasteCard: { theme, form: 'replace' }, screens: ['welcome', 'overview', 'wallets'] });
       // first-box-run 07: the first import into an empty vault, from a Trezor, with the scan held
       // open by the job. The wallet exists once the import answered, its coins once the scan did.
       {
-        const fx = scenario('empty-vault', { now: NOW }), full = scenario('wallets-only', { now: NOW }).routes, gate = { hold: null }, r = fx.routes;
+        // paste-key-account 03: dark reads from the user's own node, light from a server over Tor.
+        const tor = theme === 'light', note = tor ? 'Over Tor this can take a few minutes. You can unplug the device.' : 'Asking your own node. You can unplug the device.';
+        const fx = scenario('empty-vault', { now: NOW, ...(tor ? { chain: 'tor-unverified' } : {}) }), full = scenario('wallets-only', { now: NOW }).routes, gate = { hold: null }, r = fx.routes;
         const coins = full['/api/wallets/old/utxos'], descriptor = `wpkh([${HW_STANDIN.FINGERPRINT}/84'/1'/0']${HW_STANDIN.PUB}/<0;1>/*)`;
         const stored = { ...full['/api/wallets'][0], source: 'trezor-browser', descriptor };
         r['/api/wallets/old/import-device'] = () => {
@@ -8500,27 +11515,278 @@ function buildJobs() {
           return { utxos: coins.length, total_sats: coins.reduce((a, c) => a + c.amount_sats, 0), pruned: 0, suspicious: false, checked: 180 };
         };
         r['/api/wallets/old/sync/progress'] = { running: true, checked: 140, started_at: NOW || 1800000000 };
-        jobs.push({ id: `import-readout-${theme}`, fx, context: { colorScheme: theme }, checkImportReadout: { theme, gate }, hwJs: HW_STANDIN.MODULE,
+        jobs.push({ id: `import-readout-${theme}`, fx, context: { colorScheme: theme }, checkImportReadout: { theme, gate, note, tor }, hwJs: HW_STANDIN.MODULE,
           initScript: () => Object.defineProperty(navigator, 'usb', { configurable: true, value: {} }),
           delays: url => (url.pathname === '/api/wallets/old/sync' ? gate.hold : 0), screens: ['welcome', 'overview', 'wallets'] });
       }
-      // first-box-run 12: the destination's address check, by where the key came from.
-      // 'device' is a row from before the vault recorded the device; 'ledger' is one with it.
-      for (const src of ['device', 'ledger', 'pasted', 'multisig']) {
-        const fx = scenario('wallets-only', { now: NOW }), r = fx.routes;
-        if (src === 'ledger') r['/api/wallets'] = r['/api/wallets'].map(w => (w.role === 'new' ? { ...w, device: 'ledger' } : w));
-        if (src === 'multisig') {
-          r['/api/wallets'] = r['/api/wallets'].map(w => (w.role === 'new' ? { ...w, source: 'multisig', device: null, script_type: 'wsh', path: '2-of-3 P2WSH (BIP48)', descriptor: MS_DESCRIPTOR } : w));
-          r['/api/wallets/new/addresses'] = { script_type: 'wsh', start: 0, addresses: ['a', 'b', 'c'].map(c => 'tb1q' + c.repeat(58)) };
-        }
-        if (src === 'pasted') r['/api/wallets'] = r['/api/wallets'].map(w => (w.role === 'new' ? { ...w, source: 'key', descriptor: `wpkh(${HW_STANDIN.PUB}/<0;1>/*)` } : w));
-        jobs.push({ id: `verify-row-${src}-${theme}`, fx, context: { colorScheme: theme }, checkVerifyRow: { theme, source: src }, hwJs: HW_STANDIN.MODULE,
+      // Key exposure 10: a vault with no destination yet; the mocked server stores what is
+      // imported and answers as the real one does for a destination on the source's seed.
+      {
+        const fx = scenario('empty-vault', { now: NOW }), r = fx.routes, imports = [], empty = r['/api/wallets'];
+        const stores = (how, type) => {
+          const path = `m/${type === 'tr' ? 86 : 84}'/1'/0'`, descriptor = `${type}([${HW_STANDIN.FINGERPRINT}${path.slice(1)}]${HW_STANDIN.PUB}/<0;1>/*)`;
+          imports.push(`${how} ${type}`);
+          r['/api/wallets'] = [{ id: 2, role: 'new', active: true, script_type: type, account: 0, source: how === 'device' ? 'trezor-browser' : 'xpub', path, descriptor, label: null }];
+          r['/api/setup/status'] = { ...r['/api/setup/status'], destination_wallet: true };
+          return { path, descriptor, warning: `Saved. This wallet is another account of the same seed. ${type === 'tr' ? '' : 'It gets your coins off visible keys. '}It does not help if the seed itself was seen or stolen: use a new seed for that.`,
+            ...(type === 'tr' ? { taproot_warning: 'Taproot shows the public key as soon as coins arrive. Native SegWit keeps it hidden until you spend.' } : {}) };
+        };
+        r['/api/wallets/new/import'] = (_url, body) => { const { path, warning, taproot_warning } = stores('paste', body.script_type); return { wallet_id: 2, role: 'new', descriptors: 1, replaced: 0, account: 0, path, warning, taproot_warning }; };
+        r['/api/wallets/new/import-device'] = (_url, body) => {
+          const type = body.accounts[0].script_type, { path, descriptor, warning, taproot_warning } = stores('device', type);
+          return { wallet_id: 2, role: 'new', descriptors: 1, replaced: 0, warning, taproot_warning, captured: [{ script_type: type, account: 0, path, xpub: HW_STANDIN.PUB, fingerprint: HW_STANDIN.FINGERPRINT, descriptor }] };
+        };
+        const noDestination = r['/api/setup/status'];
+        const reset = () => { imports.length = 0; r['/api/wallets'] = empty; r['/api/setup/status'] = noDestination; };
+        // This stand-in's first key read answers, and the page counts the reads.
+        const hwJs = HW_STANDIN.MODULE.replace('if(keyReads++ === 0)', 'window.__keyReads++; if(false)');
+        jobs.push({ id: `taproot-destination-${theme}`, fx, context: { colorScheme: theme }, hwJs, checkTaprootDestination: { theme, imports, reset },
           initScript: () => Object.defineProperty(navigator, 'usb', { configurable: true, value: {} }), screens: ['welcome', 'overview', 'wallets'] });
+      }
+      // paste-key-account 04: a stored source with no coins, loaded while a scan runs. The job
+      // counts the scan requests the page sends and holds or fails them. `gone`: the scan ends
+      // right after the page saw it running (one job, dark).
+      for (const gone of theme === 'dark' ? [false, true] : [false]) {
+        const fx = scenario('wallets-only', { now: NOW }), r = fx.routes, coins = r['/api/wallets/old/utxos'], scan = {};
+        // vault-and-scan-follow-ups 02: `last` is how the server says the last scan ended, given
+        // when none runs. The scan of `gone` failed; the page only watched it.
+        const reset = () => Object.assign(scan, { posts: 0, hold: null, fail: null, coins: [], progress: { running: true, checked: 140, started_at: NOW || 1800000000 },
+          last: gone ? { ok: false, ended_at: 1800000060, utxos: null, error: 'source scan INCOMPLETE: 1 of 1 descriptor scan(s) failed (wpkh: the read server did not answer)' } : null });
+        reset();
+        r['/api/wallets/old/utxos'] = () => scan.coins;
+        r['/api/wallets/old/sync'] = () => {
+          if (scan.fail) { const error = scan.fail; scan.fail = null; return { status: 502, body: { error } }; }
+          scan.coins = coins;
+          return { utxos: coins.length, total_sats: coins.reduce((a, c) => a + c.amount_sats, 0), pruned: 0, suspicious: false, checked: 180 };
+        };
+        r['/api/wallets/old/sync/progress'] = () => { const p = scan.progress; if (gone) scan.progress = null; return p || { running: false, checked: 0, started_at: null, second_try: false, last: scan.last }; };
+        jobs.push({ id: gone ? 'scan-ended-on-load' : `scan-again-${theme}`, fx, context: { colorScheme: theme }, checkScanAgain: { theme, scan, reset, gone },
+          delays: (url, req) => (url.pathname === '/api/wallets/old/sync' && req.method() === 'POST' ? (scan.posts++, scan.hold) : 0), screens: gone ? ['welcome', 'overview'] : ['welcome', 'overview', 'plan'] });
+      }
+      // key-exposure 02: five coins, largest first; `v` is each one's answer from the server
+      // (true Key visible, false Key hidden, null Not known: a vault from before v18).
+      {
+        const V = 'Key visible', H = 'Key hidden', N = 'Key exposure not known';
+        const VWHY = 'Key visible: This address has been spent from before, or it is Taproot, so its public key is on the chain.';
+        const HWHY = 'Key hidden: No spend from this address was found. The check does not see forks such as Bitcoin Cash, or an xpub you shared.';
+        const NWHY = 'Key exposure not known: The exposure check did not finish for this coin. Scan again to check.';
+        for (const [kind, v, card, again, labels, whys] of [
+          ['some', [false, true, false, true, false], 'Key visible: 2 of 5 coins, 0.0062469 BTC.', false, [H, V, H, V, H], [VWHY, HWHY]],
+          ['none', [false, false, false, false, false], 'No visible keys found.', false, [H, H, H, H, H], [HWHY]],
+          ['unknown', [null, null, null, null, null], 'Key exposure not known. Scan again to check.', true, [N, N, N, N, N], [NWHY]],
+          ['some-unknown', [true, null, false, false, null], 'Key visible: 1 of 5 coins, 0.00512345 BTC. Not known: 2 coins. Scan again to check.', true, [V, N, H, H, N], [VWHY, HWHY, NWHY]],
+          ['none-unknown', [false, null, false, false, false], 'Key exposure not known for 1 of 5 coins. Scan again to check.', true, [H, N, H, H, H], [HWHY, NWHY]],
+        ]) {
+          const fx = scenario('wallets-only', { now: NOW }), r = fx.routes, coins = r['/api/wallets/old/utxos'], known = coins.map(c => ({ ...c, key_visible: false }));
+          const labelled = coins.map((c, i) => ({ ...c, key_visible: v[i] })), world = { coins: labelled };
+          r['/api/wallets/old/utxos'] = () => world.coins;
+          r['/api/wallets/old/sync'] = () => { world.coins = known; return { utxos: 5, total_sats: 1561725, pruned: 0, suspicious: false, checked: 180 }; };
+          fx.expect.coins.keyVisible = { some: 2, 'some-unknown': 1 }[kind]; // the other three: none
+          jobs.push({ id: `key-exposure-${kind}-${theme}`, fx, context: { colorScheme: theme }, checkKeyExposure: { theme, kind, card, again, labels, whys }, screens: ['welcome', 'overview', 'plan'] });
+        }
+      }
+      // key-exposure 03: six coins of two accounts, the fourth already planned; one of each answer
+      // among the available ones, and key-visible coins in both accounts.
+      {
+        const fx = scenario('wallets-only', { now: NOW, coinSats: [5000000, 3000000, 2000000, 1000000, 700000, 400000], planned: [3] }), r = fx.routes, previews = [], answer = r['/api/plan/preview'];
+        r['/api/wallets'] = [...r['/api/wallets'], { ...r['/api/wallets'].find(w => w.role === 'old'), id: 3, account: 1, path: "m/84'/1'/1'" }];
+        const world = { coins: r['/api/wallets/old/utxos'].map((c, i) => ({ ...c, key_visible: [true, false, true, true, null, true][i], ...([2, 4].includes(i) ? { wallet_id: 3, account: 1 } : {}) })) };
+        r['/api/wallets/old/utxos'] = () => world.coins;
+        r['/api/wallets/old/sync'] = () => ({ utxos: world.coins.length, total_sats: 12100000, pruned: 0, suspicious: false, checked: 180 });
+        r['/api/plan/preview'] = (url, body) => { previews.push(body); return answer(url, body); };
+        fx.expect.coins.keyVisible = 4;
+        jobs.push({ id: `key-visible-select-${theme}`, fx, context: { colorScheme: theme }, checkKeyVisibleSelect: { theme, world, previews }, screens: ['welcome', 'overview', 'plan'] });
+      }
+      // vault-and-scan-follow-ups 07: a scan whose list the server did not record, because the
+      // coin list changed while it read. The answer carries the server's words and the recorded
+      // list's numbers; the page says the words and what is recorded, and shows no failure.
+      if (theme === 'dark') {
+        const fx = scenario('wallets-only', { now: NOW }), r = fx.routes, coins = r['/api/wallets/old/utxos'], scan = { coins: [] };
+        r['/api/wallets/old/utxos'] = () => scan.coins;
+        r['/api/wallets/old/sync'] = () => {
+          scan.coins = coins;
+          return { utxos: 5, total_sats: 1561725, pruned: 0, suspicious: false, checked: 180,
+            not_recorded: 'This scan was not recorded: the coin list changed while it read the chain, and neither the scan nor the list is known to be the newer. Scan again for a list that is up to date. While a transaction is being watched, the migration refreshes the list itself about every minute.' };
+        };
+        jobs.push({ id: 'scan-not-recorded', fx, context: { colorScheme: theme }, checkScanNotRecorded: { reset: () => { scan.coins = []; } }, screens: ['welcome', 'overview', 'plan'] });
+      }
+      // D172: the destination's address check, by where the key came from. 'ledger' is a row
+      // that records its device; 'unnamed' is a device import from before the vault recorded it.
+      for (const source of ['ledger', 'unnamed', 'pasted', 'multisig']) {
+        const fx = scenario('wallets-only', { now: NOW }), r = fx.routes, multi = source === 'multisig', server = addressServer(r, multi ? MS_RECEIVE : [FIRST_RECEIVE]);
+        const row = {
+          ledger: { source: 'hw-browser', device: 'ledger' }, unnamed: { source: 'hw-browser', device: null }, pasted: { source: 'xpub', descriptor: `wpkh(${HW_STANDIN.PUB}/<0;1>/*)` },
+          multisig: { source: 'multisig', script_type: 'wsh', path: '2-of-3 P2WSH (BIP48)', descriptor: MS_DESCRIPTOR },
+        }[source];
+        r['/api/wallets'] = r['/api/wallets'].map(w => (w.role === 'new' ? { ...w, ...row } : w));
+        jobs.push({ id: `verify-row-${source}-${theme}`, fx, context: { colorScheme: theme }, checkVerifyRow: { theme, source, server }, hwJs: HW_VERIFIES, initScript: HW_VERIFIES_INIT, screens: ['welcome', 'overview', 'wallets'] });
+      }
+      for (const kind of ['multisig', 'pasted', 'device']) {
+        const fx = scenario('empty-vault', { now: NOW }), r = fx.routes, server = addressServer(r, kind === 'multisig' ? MS_RECEIVE : [FIRST_RECEIVE]);
+        let id = 1; // every import is a new row, as on the server
+        const stores = row => { r['/api/wallets'] = [{ id: ++id, role: 'new', active: true, script_type: 'wpkh', account: 0, path: "m/84'/1'/0'", label: null, device: null, ...row }]; r['/api/setup/status'] = { ...r['/api/setup/status'], destination_wallet: true }; return { wallet_id: id, role: 'new', descriptors: 1, replaced: 0 }; };
+        const descriptor = `wpkh([${HW_STANDIN.FINGERPRINT}/84'/1'/0']${HW_STANDIN.PUB}/<0;1>/*)`;
+        r['/api/wallets/new/import'] = () => ({ ...stores({ source: 'xpub', descriptor: `wpkh(${HW_STANDIN.PUB}/<0;1>/*)` }), account: 0, path: "m/84'/1'/0'" });
+        r['/api/wallets/new/import-device'] = () => ({ ...stores({ source: 'hw-browser', device: 'ledger', descriptor }), captured: [{ script_type: 'wpkh', account: 0, path: "m/84'/1'/0'", xpub: HW_STANDIN.PUB, fingerprint: HW_STANDIN.FINGERPRINT, descriptor }] });
+        r['/api/wallets/new/import-multisig'] = () => ({ ...stores({ source: 'multisig', script_type: 'wsh', path: '2-of-3 P2WSH (BIP48)', descriptor: MS_DESCRIPTOR }),
+          multisig: { label: '2-of-3', descriptor: MS_DESCRIPTOR, first_addresses: MS_RECEIVE, cosigners: ['aaaaaaaa', 'bbbbbbbb', 'cccccccc'].map((fingerprint, i) => ({ position: i + 1, fingerprint, path: "m/48'/1'/0'/2'", xpub: 'tpubD6NzVbkrYhZ4' + String(i + 1).repeat(95) })) } });
+        jobs.push({ id: `verify-import-${kind}-${theme}`, fx, context: { colorScheme: theme }, checkVerifyImport: { theme, kind, server }, hwJs: HW_VERIFIES, initScript: HW_VERIFIES_INIT, screens: ['welcome', 'overview', 'wallets'] });
+      }
+      if (theme === 'dark') {
+        const fx = scenario('wallets-only', { now: NOW }), r = fx.routes, server = addressServer(r, MS_RECEIVE), trezor = { answer: null, hold: null };
+        r['/api/wallets'] = r['/api/wallets'].map(w => (w.role === 'new' ? { ...w, source: 'multisig', script_type: 'wsh', path: '2-of-3 P2WSH (BIP48)', descriptor: MS_DESCRIPTOR } : w));
+        r['/api/wallets/new/verify-address'] = () => trezor.answer;
+        jobs.push({ id: 'verify-trezor-multisig', fx, context: { colorScheme: theme }, checkVerifyTrezor: { server, routes: r, trezor }, delays: url => (url.pathname === '/api/wallets/new/verify-address' && trezor.hold ? trezor.hold : 0), screens: ['welcome', 'overview', 'wallets'] });
+      }
+      if (theme === 'dark') {
+        const fx = scenario('wallets-only', { now: NOW }), server = addressServer(fx.routes, [FIRST_RECEIVE]);
+        jobs.push({ id: 'verify-late-answers', fx, context: { colorScheme: theme }, checkVerifyLate: { server, routes: fx.routes }, delays: server.delays, hwJs: HW_VERIFIES, initScript: HW_VERIFIES_INIT, screens: ['welcome', 'overview', 'wallets'] });
       }
       jobs.push({ id: `device-picker-sign-dock-${theme}`, fx: scenario('signing-in-progress', { now: NOW }), context: { colorScheme: theme }, checkDevicePicker: theme, screens: ['welcome', 'overview', 'sign'] });
     }
     jobs.push({ id: 'sign-workstation-phone-390', fx: scenario('signing-in-progress', { now: NOW }), context: { colorScheme: 'dark' }, checkSignPhone: true, screens: ['welcome', 'overview', 'sign'] });
   }
+  // D153 (vault-and-scan-follow-ups 03): the gap limit to set, from the plan the server gives.
+  // 137 is no count of anything in these plans (5 and 10 transactions): the page prints the
+  // server's number. Shown on Overview while the plan runs or is finished and on the finish
+  // step; not before Start, not without a number, not without a plan.
+  {
+    const OV = 'gap limit at least 137 or its wallet software can show fewer coins than have arrived · Sparrow: Settings tab → Advanced (default 20)';
+    const FIN = 'Set its gap limit to at least 137, or it can show fewer coins than were sent. Sparrow: Settings tab → Advanced (default 20).';
+    for (const theme of ['dark', 'light']) {
+      jobs.push({ id: `gap-limit-finished-${theme}`, fx: scenario('completed-verified', { now: NOW, gapLimit: 137 }), context: { colorScheme: theme }, checkGapLimit: { overview: OV, finish: FIN }, screens: ['welcome', 'overview', 'start'] });
+      jobs.push({ id: `gap-limit-running-${theme}`, fx: scenario('running-mixed', { now: NOW, gapLimit: 137 }), context: { colorScheme: theme }, checkGapLimit: { overview: OV, finish: null }, screens: ['welcome', 'overview', 'start'] });
+    }
+    jobs.push({ id: 'gap-limit-before-start', fx: scenario('ready-to-start', { now: NOW, gapLimit: 137 }), context: { colorScheme: 'dark' }, checkGapLimit: { overview: null, finish: null }, screens: ['welcome', 'overview', 'start'] });
+    jobs.push({ id: 'gap-limit-no-number', fx: scenario('completed-verified', { now: NOW }), context: { colorScheme: 'dark' }, checkGapLimit: { overview: null, finish: null }, screens: ['welcome', 'overview', 'start'] });
+    jobs.push({ id: 'gap-limit-no-plan', fx: scenario('wallets-only', { now: NOW }), context: { colorScheme: 'dark' }, checkGapLimit: { overview: null, finish: null }, screens: ['welcome', 'overview', 'start'] });
+    jobs.push({ id: 'gap-limit-status-unread', fx: scenario('running-mixed', { now: NOW, gapLimit: 137, fail: '/api/setup/status' }), context: { colorScheme: 'dark' }, checkGapLimit: { overview: null, finish: null }, screens: ['welcome', 'overview', 'start'] });
+  }
+  // key-exposure 04 (ADR 0001): a send that holds three coins of one address, in both themes.
+  for (const theme of ['dark', 'light']) {
+    const context = { colorScheme: theme };
+    jobs.push({ id: `several-coins-plan-${theme}`, fx: holdsThreeCoins(scenario('plan-draft-not-started', { now: NOW })), context, checkSeveralCoins: 'group', screens: ['welcome', 'overview', 'plan'] });
+    const fx = scenario('signing-in-progress', { now: NOW, network: 'Bitcoin', queueOf: 6, prepared: true, txAmounts: { 1: { amount: 165940, fee: 103 } } });
+    fx.routes['/api/txs/:id/psbt'] = { id: 1, psbt: 'cHNidP8BAA-fixture-1', inputs: SIGNING_THREE_COINS.inputs, outputs: SIGNING_THREE_COINS.outputs, fee_sats: 103, input_sats: 165940, signing_view: SIGNING_THREE_COINS };
+    jobs.push({ id: `several-coins-signing-${theme}`, fx, context, hwJs: HW_NEVER_ANSWERS, initScript: () => Object.defineProperty(navigator, 'usb', { configurable: true, value: {} }), checkSeveralCoins: 'signing', screens: ['welcome', 'overview', 'sign'] });
+    const stopped = addressUsedScenario({ id: `several-coins-stopped-${theme}`, extra: { context, glowExpect: { mood: 'failed', color: theme === 'dark' ? 'rgb(42, 39, 36)' : 'rgb(221, 216, 206)', wordRe: /stopped/i } } });
+    holdsThreeCoins(stopped.fx, stopped.fx.expect.addressUsed.id);
+    jobs.push({ ...stopped, checkSeveralCoins: 'stopped', screens: ['welcome', 'overview', 'timeline'] });
+    jobs.push({ id: `several-coins-start-${theme}`, fx: holdsThreeCoins(scenario('ready-to-start', { now: NOW })), context, checkSeveralCoins: 'group', screens: ['welcome', 'overview', 'plan', 'start'] });
+  }
+  jobs.push({ id: 'several-coins-mixed-addresses', fx: holdsThreeCoins(scenario('plan-draft-not-started', { now: NOW }), 2, true), context: { colorScheme: 'dark' }, checkSeveralCoins: 'mixed', screens: ['welcome', 'overview', 'plan'] });
+  // key-exposure 07: "Send key-visible coins first", before and after a plan exists.
+  for (const theme of ['dark', 'light']) {
+    const context = { colorScheme: theme };
+    const configure = (kind, keys, second = [], destination = 'wpkh') => {
+      const fx = scenario('wallets-only', { now: NOW }), r = fx.routes, asked = { preview: [], generate: [] }, answer = r['/api/plan/preview'];
+      r['/api/wallets/old/utxos'] = r['/api/wallets/old/utxos'].map((c, i) => ({ ...c, key_visible: keys[i], ...(second.includes(i) ? { wallet_id: 3, account: 1 } : {}) }));
+      if (second.length) r['/api/wallets'] = [...r['/api/wallets'], { ...r['/api/wallets'].find(w => w.role === 'old'), id: 3, account: 1, path: "m/84'/1'/1'" }];
+      if (destination === 'tr') r['/api/wallets'] = r['/api/wallets'].map(w => w.role === 'new' ? { ...w, script_type: 'tr', path: "m/86'/1'/0'" } : w);
+      fx.expect.coins.keyVisible = keys.filter(k => k === true).length;
+      r['/api/plan/preview'] = (u, b) => { asked.preview.push(b); return { ...(typeof answer === 'function' ? answer(u, b) : answer), key_visible_first: !!b.key_visible_first }; };
+      r['/api/plan/generate'] = (u, b) => { asked.generate.push(b); return { status: 409, body: { error: 'not in this test' } }; };
+      jobs.push({ id: `key-first-${kind}-${theme}`, fx, context, checkKeyFirst: { kind, theme, asked }, screens: ['welcome', 'overview', 'plan'] });
+    };
+    configure('choose', [true, false, null, false, false]);
+    configure('taproot', [true, false, null, false, false], [], 'tr');
+    if (theme === 'dark') { configure('none', [false, false, false, false, false]); configure('accounts', [false, true, false, false, false], [1]); }
+    const saved = (kind, first, record) => {
+      const fx = scenario('ready-to-start', { now: NOW }), d = fx.routes['/api/plan/detail'];
+      d.key_visible_first = first;
+      d.txs.forEach((t, i) => { t.key_exposure = record ? (i === 0 ? 'visible' : i === 1 ? 'not_known' : 'hidden') : null; });
+      jobs.push({ id: `key-first-${kind}-${theme}`, fx, context, checkKeyFirst: { kind, theme }, screens: ['welcome', 'overview', 'plan'] });
+    };
+    saved('saved-on', true, true);
+    if (theme === 'dark') { saved('saved-off', false, true); saved('saved-older', false, false); }
+  }
+  // key-exposure 09: when the last key-visible coin leaves, and the result.
+  for (const theme of ['dark', 'light']) {
+    const context = { colorScheme: theme }, H = 3600;
+    const fx = scenario('wallets-only', { now: NOW }), r = fx.routes, answer = r['/api/plan/preview'];
+    r['/api/wallets/old/utxos'] = r['/api/wallets/old/utxos'].map((c, i) => ({ ...c, key_visible: i === 0 }));
+    fx.expect.coins.keyVisible = 1;
+    const first = r['/api/wallets/old/utxos'][0].outpoint;
+    r['/api/plan/preview'] = (u, b) => {
+      const p = typeof answer === 'function' ? answer(u, b) : answer, held = !b.selected_outpoints || b.selected_outpoints.includes(first);
+      return { ...p, key_visible_first: !!b.key_visible_first, dials: p.dials.map(d => ({ ...d, last_key_visible_secs: held ? d.dial * (b.key_visible_first ? 2 : 5) * H : null })) };
+    };
+    jobs.push({ id: `key-leaves-choose-${theme}`, fx, context, checkKeyLeaves: { kind: 'choose', theme }, screens: ['welcome', 'overview', 'plan'] });
+    const saved = (kind, secs) => {
+      const s = scenario('ready-to-start', { now: NOW });
+      if (secs !== undefined) s.routes['/api/plan/detail'].pace_spread.last_key_visible_secs = secs;
+      jobs.push({ id: `key-leaves-${kind}-${theme}`, fx: s, context, checkKeyLeaves: { kind, theme }, screens: ['welcome', 'overview', 'plan'] });
+    };
+    saved('saved', 3000);
+    if (theme === 'dark') saved('saved-none', null);
+    const coin = (n, amount_sats, reason) => ({ outpoint: String(n).repeat(64) + ':' + n, amount_sats, reason });
+    const result = (kind, key_visible, want, base = 'completed-verified') => {
+      const s = scenario(base, { now: NOW });
+      const status = s.routes['/api/setup/status'];
+      const add = v => ({ ...v, plan: { ...v.plan, verification: { ...v.plan.verification, key_visible } } });
+      s.routes['/api/setup/status'] = typeof status === 'function' ? (...a) => add(status(...a)) : add(status);
+      jobs.push({ id: `key-result-${kind}-${theme}`, fx: s, context, checkKeyResult: { kind, theme, want }, screens: ['welcome', 'overview', 'start'] });
+    };
+    const three = [coin(1, 200000, 'not_in_plan'), coin(2, 60000, 'unconfirmed'), coin(3, 300, 'uneconomical')];
+    const named = [[coin(1).outpoint, '0.002 BTC · not in this plan: not selected, or arrived later'], [coin(2).outpoint, '0.0006 BTC · not yet confirmed when the plan was made'], [coin(3).outpoint, '0.000003 BTC · too small for its fee when the plan was made']];
+    result('all', { moved_sats: 42000000, destination_taproot: false, remaining: [] }, { says: ['0.42 BTC moved off visible keys. 0 coins with visible keys remain in the old wallet.'], coins: [] });
+    result('some', { moved_sats: 42000000, destination_taproot: false, remaining: three }, { says: ['0.42 BTC moved off visible keys. 3 coins with visible keys remain in the old wallet.'], coins: named });
+    result('taproot', { moved_sats: 42000000, destination_taproot: true, remaining: [] }, { says: ['0.42 BTC moved from old addresses with visible keys. The new coins are on Taproot, so their public keys are visible. 0 coins with visible keys remain in the old wallet.'], coins: [] });
+    result('partial', { moved_sats: 1000000, destination_taproot: false, remaining: [coin(4, 5000000, 'not_sent')] }, { says: ['0.01 BTC moved off visible keys. 1 coin with a visible key remains in the old wallet.'], coins: [[coin(4).outpoint, '0.05 BTC · its transaction did not go through']] }, 'completed-partial');
+    if (theme === 'dark') {
+      result('none', null, null);
+      result('older', undefined, null);
+      result('amount-unknown', { moved_sats: null, destination_taproot: false, remaining: [] }, { says: ['Coins moved off visible keys; their total is not known. 0 coins with visible keys remain in the old wallet.'], coins: [] });
+      const many = Array.from({ length: 7 }, (_, i) => coin(i + 1, 1000 * (9 - i), 'uneconomical'));
+      result('many', { moved_sats: 42000000, destination_taproot: false, remaining: many }, { says: ['0.42 BTC moved off visible keys. 7 coins with visible keys remain in the old wallet.'], coins: many.map((c, i) => [c.outpoint, `${['0.00009', '0.00008', '0.00007', '0.00006', '0.00005', '0.00004', '0.00003'][i]} BTC · too small for its fee when the plan was made`]) });
+    }
+  }
+  // key-exposure 05 (ADR 0001): the coins of one address move together, in both themes.
+  for (const theme of ['dark', 'light']) {
+    const context = { colorScheme: theme };
+    const cfg = scenario('wallets-only', { now: NOW }), coins = cfg.routes['/api/wallets/old/utxos'];
+    coins.slice(1, 3).forEach(c => { c.address = 'tb1qgroupaddress' + 's'.repeat(26); c.coins_on_address = 2; });
+    cfg.expect.pace = { ...cfg.expect.pace, sends: coins.length - 1 };
+    const preview = cfg.routes['/api/plan/preview'];
+    cfg.routes['/api/plan/preview'] = (u, b) => {
+      const p = typeof preview === 'function' ? preview(u, b) : preview, sends = coins.length - 1;
+      return { ...p, dials: p.dials.map(d => ({ ...d, tx_count: sends, total_outputs: sends * 2, outputs_per_tx_range: [1, 4] })) };
+    };
+    jobs.push({ id: `address-groups-configure-${theme}`, fx: cfg, context, checkAddressGroups: 'configure', screens: ['welcome', 'overview', 'plan', 'help'] });
+    const kept = scenario('plan-draft-not-started', { now: NOW }), plan = kept.routes['/api/plan'];
+    kept.routes['/api/plan'] = (u, b) => ({ ...(typeof plan === 'function' ? plan(u, b) : plan), ...PLAN_NOTES.sharedAddress });
+    jobs.push({ id: `address-groups-notes-${theme}`, fx: kept, context, checkAddressGroups: 'notes', screens: ['welcome', 'overview', 'plan'] });
+  }
+  const twoSends = (fx, address_apart) => {
+    const d = fx.routes['/api/plan/detail'];
+    for (const t of d.txs.slice(0, 2)) t.inputs = t.inputs.map(i => ({ ...i, address: 'tb1qgroupaddress' + 's'.repeat(26) }));
+    d.address_apart = address_apart;
+    if (address_apart) fx.expect.review.apart = true;
+    return fx;
+  };
+  // The dark one's draw is outside the usual range, where the Usual range card has a Redraw of its own.
+  for (const [theme, draw] of [['dark', 'longer'], ['light', undefined]]) jobs.push({ id: `address-groups-older-plan-${theme}`, fx: twoSends(scenario('plan-draft-not-started', { now: NOW, paceDraw: draw }), true), context: { colorScheme: theme }, checkAddressGroups: 'apart', screens: ['welcome', 'overview', 'plan'] });
+  jobs.push({ id: 'address-groups-older-plan-manual-fee', fx: twoSends(scenario('plan-draft-not-started', { now: NOW, paceDraw: 'longer', paceRedraw: 'manual_fee' }), true), context: { colorScheme: 'dark' }, checkAddressGroups: 'apart-manual', screens: ['welcome', 'overview', 'plan'] });
+  jobs.push({ id: 'address-groups-older-plan-started', fx: twoSends(scenario('running-mixed', { now: NOW }), false), context: { colorScheme: 'dark' }, checkAddressGroups: 'apart-started', screens: ['welcome', 'overview', 'plan'] });
+  jobs.push({ id: 'address-groups-split-for-size', fx: twoSends(scenario('plan-draft-not-started', { now: NOW }), false), context: { colorScheme: 'dark' }, checkAddressGroups: 'split', screens: ['welcome', 'overview', 'plan'] });
+  // key-exposure 06: ticking by address, and a send of many coins.
+  for (const theme of ['dark', 'light']) {
+    const fx = scenario('wallets-only', { now: NOW, coinSats: [5000000, 3000000, 2000000, 1000000, 700000, 400000], planned: [3] }), r = fx.routes, previews = [], answer = r['/api/plan/preview'];
+    const world = { coins: r['/api/wallets/old/utxos'].map((c, i) => ({ ...c, key_visible: false, ...([0, 2, 3, 5].includes(i) ? { address: 'tb1qgroupaddress' + 's'.repeat(26), coins_on_address: 4, key_visible: true } : {}) })) };
+    r['/api/wallets/old/utxos'] = () => world.coins;
+    r['/api/wallets/old/sync'] = () => ({ utxos: world.coins.length, total_sats: 12600000, pruned: 0, suspicious: false, checked: 180 });
+    r['/api/plan/preview'] = (url, body) => { previews.push(body); return answer(url, body); };
+    Object.assign(fx.expect.coins, { keyVisible: 4, flagged: 4 });
+    jobs.push({ id: `tick-together-${theme}`, fx, context: { colorScheme: theme }, checkTickTogether: { theme, world, previews }, screens: ['welcome', 'overview', 'plan'] });
+  }
+  for (const [n, theme, note] of [[60, 'dark', true], [60, 'light', true], [19, 'dark', false]]) {
+    const inputs = Array.from({ length: n }, (_, i) => ({ outpoint: String(i).padStart(2, '0').repeat(32) + ':' + i, amount_sats: i ? 2000 : 165940 - 2000 * (n - 1), address: SIGNING_VALUES.inputs[0].address }));
+    const fx = scenario('signing-in-progress', { now: NOW, network: 'Bitcoin', queueOf: 6, prepared: true, txAmounts: { 1: { amount: 165940, fee: 103 } } });
+    fx.routes['/api/plan/detail'].txs.find(t => t.id === 1).inputs = inputs;
+    fx.routes['/api/txs/:id/psbt'] = { id: 1, psbt: 'cHNidP8BAA-fixture-1', inputs, outputs: SIGNING_VALUES.outputs, fee_sats: 103, input_sats: 165940, signing_view: { ...SIGNING_VALUES, inputs } };
+    jobs.push({ id: `large-group-${n}-${theme}`, fx, context: { colorScheme: theme }, hwJs: HW_NEVER_ANSWERS, initScript: () => Object.defineProperty(navigator, 'usb', { configurable: true, value: {} }), checkLargeGroup: { coins: n, note }, screens: ['welcome', 'overview', 'sign'] });
+  }
+  jobs.push({ id: 'address-groups-start', fx: scenario('ready-to-start', { now: NOW }), context: { colorScheme: 'dark' }, checkAddressGroups: 'notes', screens: ['welcome', 'overview', 'start'] });
   // Phase 3 Ticket 08: Pre-flight Start (2×2 with live Route health & single primary button) + Verified Completion (8+4, settled, settling, archived) in dark & light.
   {
     jobs.push({ id: 'start-preflight-dark', fx: scenario('ready-to-start', { now: NOW }), context: { colorScheme: 'dark' }, themeExpect: 'dark', checkSurfaces: 'dark', checkStartPreflight: 'dark', screens: ['welcome', 'overview', 'start'] });
@@ -8539,6 +11805,18 @@ function buildJobs() {
     jobs.push({ id: 'overview-bento-phone-390', fx: scenario('running-mixed', { now: NOW }), context: { colorScheme: 'dark' }, checkOverviewPhone: true, screens: ['welcome', 'overview'] });
     jobs.push({ id: 'pace-drawer-inside-dark', fx: scenario('running-mixed', { now: NOW }), context: { colorScheme: 'dark' }, themeExpect: 'dark', checkPaceDrawer: { mode: 'inside', theme: 'dark' }, screens: ['welcome', 'overview'] });
     jobs.push({ id: 'pace-drawer-inside-light', fx: scenario('running-mixed', { now: NOW }), context: { colorScheme: 'light' }, themeExpect: 'light', checkPaceDrawer: { mode: 'inside', theme: 'light' }, screens: ['welcome', 'overview'] });
+  }
+  // key-exposure 08: a schedule that keeps key-visible coins first, in which the two waiting
+  // sends change places; and the same schedule for a plan without the switch. The clock stands
+  // at 15 January 2027, 08:00 UTC: today transaction 5 opens at 11:00 and transaction 6 at 17:00.
+  for (const [kind, order] of [['key-first', 'key_visible_first'], ['shuffled', 'shuffled']]) for (const theme of ['dark', 'light']) {
+    const clock = 1800000000, fx = scenario('running-clean', { now: clock }), answer = fx.routes['/api/plan/pace'];
+    fx.routes['/api/plan/pace'] = (u, b) => {
+      const r = answer(u, b);
+      if (r.draw) { const ids = r.draw.sends.map(s => s.id).reverse(); r.draw.sends.forEach((s, i) => { s.id = ids[i]; }); }
+      return 'waiting' in r ? { ...r, order } : r;
+    };
+    jobs.push({ id: `pace-order-${kind}-${theme}`, fx, clock, context: { colorScheme: theme, timezoneId: 'UTC' }, checkPaceOrder: { kind, theme }, screens: ['welcome', 'overview'] });
   }
   // Phase 4 Ticket 10: Lean Timeline, 540px Transaction Inspector (Failed + interactive flow switch), phone 100% drawer, and D124 Stopped Inspector in dark & light.
   {
@@ -8700,6 +11978,22 @@ function buildJobs() {
       }
       jobs.push({ id: 'detect-elsewhere-fold-one-dark', fx: scenario('running-mixed', { now: NOW, chain: 'tor-unverified', detectCandidates: [umbrel], detectTried: fiveMissed.slice(0, 2) }), delays: slow,
         context: { colorScheme: 'dark' }, checkDetectE: { kind: 'elsewhere-fold-one' }, screens: ['welcome', 'overview', 'connection'] });
+      // The Docker version: this computer by its Docker name, and nothing else.
+      const here = { kind: 'electrum', preset: 'localhost', label: 'This computer', url: 'tcp://host.docker.internal:50001', local: true, note: 'electrs/0.12.1' };
+      const hereMempool = { kind: 'explorer', preset: 'localhost', label: 'Mempool on this computer', url: 'http://host.docker.internal:3006', local: true, note: 'block 927,114', link_url: 'http://localhost:3006' };
+      const hereTried = answered => [{ kind: 'electrum', preset: 'localhost', label: 'This computer', address: 'host.docker.internal:50001', answered },
+        { kind: 'explorer', preset: 'localhost', label: 'Mempool on this computer', address: 'host.docker.internal:3006', answered }, miss('explorer', 'localhost', 'Mempool on this computer', 'host.docker.internal:4080')];
+      for (const [network, theme] of [['Bitcoin', 'dark'], ['Signet', 'light']]) {
+        jobs.push({ id: `detect-docker-found-${network.toLowerCase()}-${theme}`, fx: scenario('running-mixed', { now: NOW, network, docker: true, chain: 'tor-unverified', detectCandidates: [here, hereMempool], detectTried: hereTried(true) }), delays: slow,
+          context: { colorScheme: theme }, checkDetectE: { kind: 'docker-found' }, screens: ['welcome', 'overview', 'connection'] });
+      }
+      const fxPriceRefused = scenario('running-mixed', { now: NOW, network: 'Bitcoin', docker: true, chain: 'tor-unverified', detectCandidates: [here, hereMempool], detectTried: hereTried(true) });
+      const answerPrice = fxPriceRefused.routes['/api/settings/price'];
+      fxPriceRefused.routes['/api/settings/price'] = (url, body) => body?.mode ? { status: 400, body: { error: 'price refused by test' } } : answerPrice(url, body);
+      jobs.push({ id: 'detect-docker-price-refused-dark', fx: fxPriceRefused, delays: slow,
+        context: { colorScheme: 'dark' }, checkDetectE: { kind: 'docker-price-refused' }, screens: ['welcome', 'overview', 'connection'] });
+      jobs.push({ id: 'detect-docker-none-light', fx: scenario('running-mixed', { now: NOW, docker: true, chain: 'tor-unverified', detectTried: hereTried(false) }), delays: slow,
+        context: { colorScheme: 'light' }, checkDetectE: { kind: 'docker-none' }, screens: ['welcome', 'overview', 'connection'] });
       // Nothing answered: the places stay listed. On StartOS the list is the saved node.
       const noneTried = [miss('electrum', 'localhost', 'This machine', '127.0.0.1:50001'), miss('electrum', 'umbrel', 'Umbrel', 'umbrel.local:50001'),
         miss('explorer', 'umbrel', 'Umbrel mempool', 'umbrel.local:3006'), miss('explorer', 'localhost', 'Local mempool', '127.0.0.1:3006'), miss('explorer', 'localhost', 'Local mempool', '127.0.0.1:4080')];
@@ -8750,6 +12044,23 @@ function buildJobs() {
           context: { colorScheme: flow === 'skip' ? 'light' : 'dark' }, checkOnboarding: { mode: 'startos-mempool', flow, link: l }, screens: ['welcome', 'onboarding'] });
       }
     }
+    for (const [network, theme, detail] of [
+      ['Bitcoin', 'dark', 'Step 1 of 2 · Press Detect my node, or pick one with Choose a Tor server. Longship contacts nothing until you do.'],
+      ['Signet', 'light', "Step 1 of 2 · Press Detect my node, or type a server's address below. Longship contacts nothing until you do."],
+    ]) {
+      const here = { kind: 'electrum', preset: 'localhost', label: 'This computer', url: 'tcp://host.docker.internal:50001', local: true, note: 'electrs/0.12.1' };
+      const fx = scenario('empty-vault', { now: NOW, network, docker: true, chain: 'no-server', recoverOnSave: true, onboardingCompleted: false, detectCandidates: [here], detectTried: [] });
+      const status = fx.routes['/api/chain/status'], asked = [];
+      fx.routes['/api/chain/status'] = url => { if (url) asked.push(url.search); return status(); };
+      jobs.push({ id: `onboarding-docker-no-server-${network.toLowerCase()}`, fx, context: { colorScheme: theme }, checkOnboarding: { mode: 'docker-no-server', detail, theme, asked }, screens: ['welcome', 'onboarding'] });
+    }
+    // The same vault past setup, such as one restored from a longship started with --electrum.
+    jobs.push({ id: 'docker-no-server-past-setup', fx: scenario('ready-to-start', { now: NOW, docker: true, chain: 'no-server' }), checkNoServer: true, screens: ['welcome', 'overview', 'wallets', 'start', 'connection'] });
+    for (const flow of ['found', 'none', 'row', 'typed']) {
+      const mempool = { kind: 'explorer', preset: 'localhost', label: 'Mempool on this computer', url: 'http://host.docker.internal:3006', local: true, note: 'block 927,114', link_url: 'http://localhost:3006' };
+      jobs.push({ id: `onboarding-docker-mempool-${flow}`, fx: scenario('empty-vault', { now: NOW, network: 'Bitcoin', docker: true, onboardingCompleted: false, detectCandidates: flow === 'none' ? [] : [mempool], detectTried: [] }),
+        context: { colorScheme: flow === 'none' ? 'light' : 'dark' }, checkOnboarding: { mode: 'docker-mempool', flow }, screens: ['welcome', 'onboarding'] });
+    }
     jobs.push({ id: 'onboarding-mainnet-custom-skip', fx: scenario('empty-vault', { now: NOW, network: 'Bitcoin', chain: 'node-down', recoverOnSave: true, onboardingCompleted: false, detectCandidates: obCandidates }), context: { colorScheme: 'dark' }, checkOnboarding: { mode: 'mainnet-custom-skip' }, screens: ['welcome', 'onboarding'] });
     jobs.push({ id: 'onboarding-signet', fx: scenario('empty-vault', { now: NOW, network: 'Signet', onboardingCompleted: false, detectCandidates: obCandidates }), context: { colorScheme: 'dark' }, checkOnboarding: { mode: 'signet' }, screens: ['welcome', 'onboarding'] });
     jobs.push({ id: 'onboarding-existing-vault-skip', fx: scenario('wallets-only', { now: NOW, onboardingCompleted: true }), context: { colorScheme: 'dark' }, checkOnboarding: { mode: 'existing' }, screens: ['welcome', 'onboarding'] });
@@ -8757,6 +12068,10 @@ function buildJobs() {
   // Ticket 11: one sentence per screen, no limits banner, full limits at plan review / Start / Help, keyboard "why" toggles.
   jobs.push({ id: 'text-pass-headings-and-banner', fx: scenario('running-mixed', { now: NOW }), checkTextPass: true, screens: ['welcome', 'overview', 'wallets', 'plan', 'sign', 'start', 'timeline', 'activity', 'connection', 'tools', 'settings', 'help'] });
   jobs.push({ id: 'text-pass-limits-decision-points', fx: scenario('ready-to-start', { now: NOW }), checkLimitsDecision: true, screens: ['welcome', 'overview', 'plan', 'start', 'help'] });
+  for (const [id, place, continues] of [['docker', 'docker', false], ['docker-continues', 'docker', true], ['startos', 'startos', true], ['plain', 'plain', false]]) {
+    jobs.push({ id: `place-texts-${id}`, fx: scenario('ready-to-start', { now: NOW, docker: place === 'docker', startos: place === 'startos', automaticContinue: continues }), checkPlaceTexts: { place, continues },
+      initScript: () => Object.defineProperty(navigator, 'usb', { configurable: true, value: undefined }), screens: ['welcome', 'overview', 'wallets', 'start', 'settings', 'help'] });
+  }
   jobs.push({ id: 'text-pass-why-keyboard', fx: scenario('running-mixed', { now: NOW }), checkWhyKeyboard: true, screens: ['welcome', 'overview', 'wallets', 'tools'] });
   // Ticket 09 / D140: subtle state glow at bottom 40% (neutral mist on failed, no reddish wash).
   jobs.push({ id: 'glow-ember', fx: scenario('running-mixed', { now: NOW }), context: { colorScheme: 'dark' }, glowExpect: { mood: 'failed', color: 'rgb(42, 39, 36)', opacity: '0.12', wordRe: /failed|conflicted/i }, screens: ['welcome', 'overview', 'timeline'] });
@@ -8805,8 +12120,11 @@ function buildJobs() {
     for (let i = 0; i < done.length && !process.env.UI_STATES_NO_RETRY; i++) {
       if (!failed(done[i])) continue;
       const first = Object.entries(done[i].results).find(([, x]) => !x.ok && !x.known);
-      const again = await runOne(jobs.find(j => j.id === done[i].id));
-      if (!failed(again)) again.retried = `${first[0]}: ${first[1].message}`;
+      // A fixture remembers what its first run did (a plan made, requests counted), so the
+      // second run gets a job built anew. The first failure is kept whatever the second says.
+      const again = await runOne(buildJobs().find(j => j.id === done[i].id));
+      again.firstRun = `${first[0]}: ${first[1].message}`;
+      again.retried = !failed(again);
       done[i] = again;
     }
   } finally { await browser.close(); }
@@ -8819,7 +12137,7 @@ function buildJobs() {
   for (const d of done) {
     const first = cols.map(c => d.results[c]).find(r => r && !r.ok) || Object.values(d.results).find(r => !r.ok) || cols.map(c => d.results[c]).find(r => r && r.known);
     if (first && !first.known) failures++;
-    console.log(d.id.padEnd(w) + cols.map(c => cell(d.results[c])).join('') + '  ' + (first ? `${Object.keys(d.results).find(k => d.results[k] === first)}: ${first.message}` : `(${(d.ms / 1000).toFixed(1)}s)${d.retried ? ` passed alone on a second run; first run: ${d.retried}` : ''}`));
+    console.log(d.id.padEnd(w) + cols.map(c => cell(d.results[c])).join('') + '  ' + (first && !first.known ? `${Object.keys(d.results).find(k => d.results[k] === first)}: ${first.message}${d.firstRun ? ` · failed again on a second run alone; first run: ${d.firstRun}` : ''}` : first ? `${Object.keys(d.results).find(k => d.results[k] === first)}: ${first.message}` : `(${(d.ms / 1000).toFixed(1)}s)${d.retried ? ` passed alone on a second run; first run: ${d.firstRun}` : ''}`));
   }
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
   fs.writeFileSync(path.join(OUT, 'report.json'), JSON.stringify({ at: new Date().toISOString(), seconds: +secs, now: NOW || null, jobs: done }, null, 1));

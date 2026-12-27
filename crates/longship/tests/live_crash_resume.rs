@@ -116,12 +116,21 @@ struct Api {
 }
 
 impl Api {
+    /// The vault session open in the server now: every vault route wants it named
+    /// (vault-and-scan-follow-ups 06). Read for each request, so a restart is followed.
+    async fn vault(&self) -> String {
+        let status: serde_json::Value = self.client.get(format!("{}/api/vault/status", self.base)).header("x-longship-token", &self.tok)
+            .send().await.unwrap().json().await.unwrap();
+        status["generation"].as_u64().unwrap().to_string()
+    }
     async fn get(&self, path: &str) -> serde_json::Value {
         self.client.get(format!("{}/api/{path}", self.base)).header("x-longship-token", &self.tok)
+            .header("x-longship-vault", self.vault().await)
             .send().await.unwrap().json().await.unwrap()
     }
     async fn post(&self, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
         let r = self.client.post(format!("{}/api/{path}", self.base)).header("x-longship-token", &self.tok)
+            .header("x-longship-vault", self.vault().await)
             .json(&body).send().await.unwrap();
         let status = r.status().as_u16();
         (status, r.json().await.unwrap_or(serde_json::json!(null)))

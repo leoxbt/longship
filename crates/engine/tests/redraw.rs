@@ -45,7 +45,9 @@ fn dest(i: i64) -> String {
 /// handout it consumed.
 fn make(coins: &[String], pace: u8, cursor: i64, seed: u64) -> NewPlan {
     let utxos: Vec<InputUtxo> = coins.iter().map(|o| InputUtxo {
+        address: None,
         outpoint: o.clone(), amount_sats: 2_000_000, script_type: ScriptType::Wpkh, confirmations: 10,
+        key_exposure: Default::default(),
     }).collect();
     let mut addrs = VecAddressSource::new((cursor + 1..cursor + 1 + 40).map(dest).collect());
     let fee = FeeContext { market_sat_per_vb: 5.0, now_unix: NOW };
@@ -83,7 +85,7 @@ fn notes(rate: f64, left_out: &[&str]) -> PlanNotes {
         fee_note: Some("electrum fee estimate unavailable (refused)".into()),
         fee_warning: None,
         skipped_coins: SkippedCoins {
-            unconfirmed: SkippedGroup { sats: 300_000, outpoints: left_out.iter().map(|o| o.to_string()).collect() },
+            unconfirmed: SkippedGroup { sats: 300_000, outpoints: left_out.iter().map(|o| o.to_string()).collect(), ..Default::default() },
             ..Default::default()
         },
         address_freshness: "unchecked".into(),

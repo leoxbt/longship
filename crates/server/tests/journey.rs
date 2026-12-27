@@ -21,6 +21,8 @@
 //! Run: `cargo test -p server --test journey` (each test is a fraction of a second; the
 //! timed fold prints its time with `--nocapture`).
 
+mod common;
+
 use std::sync::Arc;
 
 use server::AppState;
@@ -74,7 +76,7 @@ async fn start_locked() -> (String, String, tempfile::TempDir) {
 }
 
 async fn serve(state: Arc<AppState>) -> String {
-    let app = server::build_router(state);
+    let app = common::router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1287,6 +1289,47 @@ async fn dollar_values_from_the_startos_mempool_are_saved_by_name_and_resolved_a
     assert!(p["usd"].is_null(), "{p}");
     assert_eq!(p["error"], "the StartOS Mempool is not available: this app was not started with --startos-mempool");
     let _ = chain::take_contacts();
+}
+
+/// In the Docker version a Mempool on the user's computer is asked by Docker's name for it,
+/// directly. A loopback address would be the container's own, so it is refused with what to
+/// type, and a vault that saved one elsewhere says why it has no price.
+#[tokio::test]
+async fn in_the_docker_version_dollar_values_come_from_this_computer_by_its_docker_name() {
+    let (base, tok, state, _dir) = start_offline_on(Network::Bitcoin).await;
+    let save = |source: &str| api_post_unlocked(&base, &tok, "settings/price", serde_json::json!({"mode": "fetch", "source": source}));
+    let name = "http://host.docker.internal:3006/";
+
+    // Not the Docker version: loopback is this computer.
+    let (st, v) = save("http://localhost:4080").await;
+    assert_eq!(st, 200, "{v}");
+
+    // That vault opened here.
+    state.set_docker(true);
+    let (st, p) = api_get_unlocked(&base, &tok, "price").await;
+    assert_eq!((st, p["error"].as_str()), (200, Some("In the Docker version, localhost is not this computer. For a Mempool on this computer, type http://host.docker.internal:4080/")), "{p}");
+    for (typed, said) in [
+        ("http://127.0.0.1:3006", "In the Docker version, 127.0.0.1 is not this computer. For a Mempool on this computer, type http://host.docker.internal:3006/"),
+        ("http://[::1]:3006/", "In the Docker version, ::1 is not this computer. For a Mempool on this computer, type http://host.docker.internal:3006/"),
+        ("https://LocalHost:4443/", "In the Docker version, localhost is not this computer. For a Mempool on this computer, type http://host.docker.internal:3006/"),
+    ] {
+        let (st, v) = save(typed).await;
+        assert_eq!((st, v["error"].as_str()), (400, Some(said)), "{typed}");
+    }
+
+    // Asked directly, not over Tor. The price is put in the cache first, so the test looks the
+    // name up nowhere.
+    let (st, v) = save(name).await;
+    assert_eq!((st, v["source"].as_str()), (200, Some(name)), "{v}");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    state.set_cached_price(Some((name.into(), 82700.0, now)));
+    let (_, p) = api_get_unlocked(&base, &tok, "price").await;
+    assert_eq!((p["usd"].as_f64(), p["over_tor"].as_bool()), (Some(82700.0), Some(false)), "{p}");
+
+    // Elsewhere the name is any other name: over Tor, as before.
+    state.set_docker(false);
+    let (_, p) = api_get_unlocked(&base, &tok, "price").await;
+    assert_eq!((p["usd"].as_f64(), p["over_tor"].as_bool()), (Some(82700.0), Some(true)), "{p}");
 }
 
 /// A fake mempool price endpoint on loopback: answers `GET …/api/v1/prices` with `usd` and

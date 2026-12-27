@@ -1,0 +1,79 @@
+# longship with its own Tor, for Docker on your own computer.
+#
+#   docker compose up -d                          start
+#   docker compose exec longship longship link    print the private link that opens the page
+#   docker compose stop                           stop
+#
+# The page opens on this computer only. Your vaults are in the Docker volume "longship_vaults":
+# they stay through restarts, updates and moving this file to another folder.
+# `docker compose down -v` deletes them.
+#
+# To put a downloaded backup back, also while longship runs, copy it beside this file and type
+# (with your backup's file name in place of BACKUP.zip):
+#
+#   docker compose run --rm --no-deps -v "./BACKUP.zip:/backup.zip:ro" longship restore /backup.zip
+
+# Another program on port 8734? Change the number here, in this one line,
+# and start again.
+x-port: &port "8734"
+
+# Keep this name: Docker finds your vaults by it.
+name: longship
+
+services:
+  longship:
+    image: ghcr.io/leoxbt/longship
+    command:
+      - --docker
+      # Every address of the container. "ports" below opens it to this computer only.
+      - --bind
+      - 0.0.0.0
+      - --port
+      - *port
+      - --network
+      - bitcoin
+      # Reads and sends go over Tor until you choose otherwise in the page.
+      - --tor
+      - --tor-socks5
+      - tor:9050
+      - --vault-dir
+      - /data/vaults
+      - --token-file
+      - &token-file /data/.token
+      # Automatic continue: off, a running plan waits for your password after a restart. To let it go
+      # on by itself, remove the "# " before the option below and run `docker compose up -d`.
+      # The risk: while a plan sends, the vault's key is then saved beside the vault. Whoever takes
+      # this computer or its disk can open that vault, read it, and send the signed transactions
+      # that still wait, all at once. They cannot move your coins anywhere else.
+      # - --keep-sending-after-restart
+    environment:
+      # What `longship link` needs to know: the port above and where the token is.
+      LONGSHIP_PORT: *port
+      LONGSHIP_TOKEN_FILE: *token-file
+    ports:
+      # Keep 127.0.0.1: without it, everyone on your network could open the page.
+      - host_ip: 127.0.0.1
+        published: *port
+        target: *port
+    volumes:
+      - vaults:/data
+    # `restore` looks for the folder "vaults" here: the same one as --vault-dir above.
+    working_dir: /data
+    extra_hosts:
+      # Docker Desktop has this name for your computer already; Docker on Linux needs the line.
+      - host.docker.internal:host-gateway
+    depends_on:
+      - tor
+    init: true
+    restart: unless-stopped
+
+  tor:
+    image: ghcr.io/leoxbt/longship-tor
+    volumes:
+      - tor:/data
+    init: true
+    restart: unless-stopped
+
+volumes:
+  vaults:
+  tor:

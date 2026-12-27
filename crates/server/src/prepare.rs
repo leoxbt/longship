@@ -62,7 +62,7 @@ pub(crate) struct BatchItem {
     pub id: i64,
     /// The plan's order, 0-based (the page shows `seq + 1`).
     pub seq: i64,
-    /// The first coin it spends, `<txid 8>:<vout>`.
+    /// The coins it spends, in short ([`short_coins`]).
     pub coin: String,
     pub inputs: usize,
     pub outputs: usize,
@@ -71,6 +71,10 @@ pub(crate) struct BatchItem {
     pub status: ItemStatus,
     /// Why it was skipped or failed — the route's own message.
     pub reason: Option<String>,
+    /// The failure's cause when it is one the page acts on: `coin_spent` (D157), a coin
+    /// the plan claims that this build's scan saw spent by a transaction not of this vault.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<&'static str>,
     /// How long its build took, its account's scan included when it ran one.
     pub ms: Option<u64>,
     pub scan: Option<ScanUse>,
@@ -92,12 +96,24 @@ pub(crate) enum Phase {
 /// The POST answer of a finished batch (PSBTs included) for the callers waiting on it.
 pub(crate) type BatchAnswer = Option<Arc<serde_json::Value>>;
 
+/// Which plan a batch prepares. A plan's number does not name it: numbers are reused (the
+/// plan made after a reset is plan 1 again). Its first transaction's id does, because a
+/// transaction id is never given twice in a vault (`planned_txs.id` is AUTOINCREMENT), so
+/// two plans of one vault never share it. `None` only for a plan with no transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlanIdentity {
+    pub plan_id: i64,
+    pub first_tx: Option<i64>,
+}
+
 /// One batch: who it belongs to, where it is, and how its callers learn it ended.
 pub(crate) struct BuildBatch {
     pub batch_id: u64,
     pub generation: u64,
     pub vault_uuid: String,
-    pub plan_id: i64,
+    /// The plan it prepares. A batch is shown for, and joined from, that plan only: a plan
+    /// discarded while its batch runs (a reset, a redraw) leaves a batch that is nobody's.
+    pub plan: PlanIdentity,
     pub started_at: u64,
     pub finished_at: Option<u64>,
     pub phase: Phase,
@@ -126,7 +142,7 @@ impl BuildBatch {
         let done = self.items.iter().filter(|i| i.status.finished()).count();
         serde_json::json!({
             "batch_id": self.batch_id,
-            "plan_id": self.plan_id,
+            "plan_id": self.plan.plan_id,
             "running": self.running(),
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -151,6 +167,16 @@ pub(crate) fn short_coin(outpoint: &str) -> String {
     match outpoint.rsplit_once(':') {
         Some((txid, vout)) => format!("{}:{vout}", txid.get(..8).unwrap_or(txid)),
         None => outpoint.get(..8).unwrap_or(outpoint).to_string(),
+    }
+}
+
+/// The coins of one send in one short name: the coin, or the first one and how many more
+/// share its address and its send: `4f3ae1c2:1 + 2 more`.
+pub(crate) fn short_coins(outpoints: &[&str]) -> String {
+    match outpoints {
+        [] => String::new(),
+        [one] => short_coin(one),
+        [first, more @ ..] => format!("{} + {} more", short_coin(first), more.len()),
     }
 }
 

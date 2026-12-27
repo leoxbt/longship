@@ -6,7 +6,7 @@
 //! signatures. User interaction is abstracted behind [`InteractionHandler`] so the UI (M7)
 //! supplies PIN/passphrase and tests can stub it.
 
-use bitcoin::bip32::{DerivationPath, Xpub};
+use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, Xpub};
 use bitcoin::psbt::Psbt;
 use bitcoin::Network;
 use trezor_client::client::{Trezor, TrezorResponse};
@@ -105,10 +105,9 @@ pub(crate) fn device_network(network: Network) -> Network {
 
 /// The script type a BIP44-style path's purpose implies — what the device checks the path
 /// against when it shows the key: 44' legacy, 49' nested SegWit, 84' native SegWit, 86'
-/// Taproot. Anything else (the `m/0'` fingerprint probe) is sent as legacy, the device's
-/// own default.
+/// Taproot. Anything else (the old-firmware `m/0'` fingerprint fallback) is sent as legacy,
+/// the device's own default.
 pub(crate) fn script_type_for(path: &DerivationPath) -> InputScriptType {
-    use bitcoin::bip32::ChildNumber;
     match path.as_ref().first() {
         Some(ChildNumber::Hardened { index: 49 }) => InputScriptType::SPENDP2SHWITNESS,
         Some(ChildNumber::Hardened { index: 84 }) => InputScriptType::SPENDWITNESS,
@@ -210,7 +209,6 @@ pub(crate) fn multisig_get_address(
     network: Network,
     show_display: bool,
 ) -> Result<protos::GetAddress> {
-    use bitcoin::bip32::ChildNumber;
     let n = display.cosigner_xpubs.len();
     if n < 2 || display.threshold == 0 || display.threshold as usize > n {
         return Err(Error::Unsupported(format!(
@@ -259,6 +257,90 @@ pub(crate) fn multisig_get_address(
     Ok(req)
 }
 
+/// What this crate reads from a device's `PublicKey` answer: the key at the path asked for,
+/// and the master fingerprint the device sends along with a key at any path
+/// (`root_fingerprint`; `None` from firmware too old to send it).
+#[derive(Debug, Clone)]
+pub(crate) struct KeyAnswer {
+    pub(crate) xpub: Xpub,
+    pub(crate) root_fingerprint: Option<u32>,
+}
+
+/// One `GetPublicKey` round trip: the path, and whether the device shows the key.
+pub(crate) type AskKey<'a> = dyn FnMut(&DerivationPath, bool) -> Result<KeyAnswer> + 'a;
+
+/// The account path asked for when only the master fingerprint is wanted and no account
+/// key has been asked for yet: `m/84'/coin'/0'` of the network in use, the first native
+/// segwit account. Three hardened levels, so firmware 2.13.1's warning on a key export
+/// (paths shorter than two levels, outside its allowed purposes) does not apply.
+pub(crate) fn fingerprint_account_path(network: Network) -> DerivationPath {
+    let coin = if matches!(device_network(network), Network::Bitcoin) { 0 } else { 1 };
+    DerivationPath::from(vec![
+        ChildNumber::Hardened { index: 84 },
+        ChildNumber::Hardened { index: coin },
+        ChildNumber::Hardened { index: 0 },
+    ])
+}
+
+/// The **master key fingerprint**, as 8 lowercase hex characters.
+///
+/// Read from the `root_fingerprint` of `seen`, an answer the caller already has; with no
+/// answer yet, from one request at [`fingerprint_account_path`]. Only when the device sent
+/// no `root_fingerprint` (old firmware) is the depth-1 key at `m/0'` asked for and its
+/// `parent_fingerprint` read, which is the master's (pinned by
+/// `master_fingerprint_is_parent_of_depth1`). It is never `fingerprint()` of a derived
+/// key: that is the child's own identifier.
+pub(crate) fn master_fingerprint(seen: Option<&KeyAnswer>, network: Network, ask: &mut AskKey) -> Result<String> {
+    let root_fingerprint = match seen {
+        Some(answer) => answer.root_fingerprint,
+        None => ask(&fingerprint_account_path(network), false)?.root_fingerprint,
+    };
+    if let Some(root) = root_fingerprint {
+        // The fingerprint's four bytes as one big-endian number.
+        return Ok(Fingerprint::from(root.to_be_bytes()).to_string());
+    }
+    let depth1 = DerivationPath::from(vec![ChildNumber::Hardened { index: 0 }]);
+    Ok(ask(&depth1, false)?.xpub.parent_fingerprint.to_string())
+}
+
+/// The account key at `path` and the master fingerprint, from that one answer where the
+/// device sends `root_fingerprint`.
+pub(crate) fn xpub_with_fingerprint(
+    path: &DerivationPath,
+    network: Network,
+    show_display: bool,
+    ask: &mut AskKey,
+) -> Result<(Xpub, String)> {
+    let account = ask(path, show_display)?;
+    // A fallback request skips the display prompt: the user confirmed the account key above.
+    let fingerprint = master_fingerprint(Some(&account), network, ask)?;
+    Ok((account.xpub, fingerprint))
+}
+
+/// Probe `candidates` in order until `is_cosigner` accepts the key at one of them. Returns
+/// the master fingerprint (from the first candidate's answer) and the path and key that
+/// matched, if any.
+pub(crate) fn locate_cosigner(
+    candidates: &[DerivationPath],
+    is_cosigner: &dyn Fn(&Xpub) -> bool,
+    network: Network,
+    ask: &mut AskKey,
+) -> Result<(String, Option<(DerivationPath, Xpub)>)> {
+    let mut first: Option<KeyAnswer> = None;
+    let mut found: Option<(DerivationPath, Xpub)> = None;
+    for path in candidates {
+        let answer = ask(path, false)?;
+        let xpub = answer.xpub;
+        first.get_or_insert(answer);
+        if is_cosigner(&xpub) {
+            found = Some((path.clone(), xpub));
+            break;
+        }
+    }
+    let fingerprint = master_fingerprint(first.as_ref(), network, ask)?;
+    Ok((fingerprint, found))
+}
+
 /// `GetPublicKey` with the script type the path implies, so the device's on-screen check
 /// agrees with the path instead of warning "Wrong derivation path for selected account"
 /// (`trezor-client`'s own `get_public_key` sends no script type, i.e. legacy, for every
@@ -268,14 +350,21 @@ fn get_public_key<'a>(
     path: &DerivationPath,
     network: Network,
     show_display: bool,
-) -> Result<TrezorResponse<'a, Xpub, protos::PublicKey>> {
+) -> Result<TrezorResponse<'a, KeyAnswer, protos::PublicKey>> {
     let mut req = protos::GetPublicKey::new();
     req.address_n = trezor_client::utils::convert_path(path);
     req.set_show_display(show_display);
     req.set_coin_name(trezor_client::utils::coin_name(device_network(network))?);
     req.set_script_type(script_type_for(path));
     req.set_ignore_xpub_magic(true);
-    Ok(device.call(req, Box::new(|_, m: protos::PublicKey| Ok(m.xpub().parse()?)))?)
+    Ok(device.call(
+        req,
+        // The field itself, not `root_fingerprint()`: that accessor answers 0 for a missing
+        // value, which would read as the fingerprint 00000000.
+        Box::new(|_, m: protos::PublicKey| {
+            Ok(KeyAnswer { xpub: m.xpub().parse()?, root_fingerprint: m.root_fingerprint })
+        }),
+    )?)
 }
 
 /// How the service resolves device interactions (PIN, passphrase, button confirms).
@@ -472,18 +561,17 @@ impl TrezorService {
     ) -> Result<String> {
         let mut device = self.connect()?;
         let resp = get_public_key(&mut device, path, network, show_display)?;
-        let xpub = self.resolve(resp, handler)?;
-        Ok(xpub.to_string())
+        let answer = self.resolve(resp, handler)?;
+        Ok(answer.xpub.to_string())
     }
 
     /// Fetch the account xpub at `path` together with the **master key fingerprint**.
     ///
     /// The master fingerprint is the BIP32 identifier of the key at `m/` — what descriptor
-    /// origins `[fingerprint/path]` and every external tool (Sparrow, Specter) expect. It
-    /// is NOT `fingerprint()` of a derived key (that's the child's own identifier): we
-    /// fetch the depth-1 key at `m/0'` and read its `parent_fingerprint`, which is the
-    /// master's. Import embeds it so the device later recognizes its own keys in PSBTs
-    /// ("Forbidden key path" otherwise). Pinned by `master_fingerprint_is_parent_of_depth1`.
+    /// origins `[fingerprint/path]` and every external tool (Sparrow, Specter) expect.
+    /// Import embeds it so the device later recognizes its own keys in PSBTs ("Forbidden
+    /// key path" otherwise). It comes with the account key's own answer, one request; see
+    /// [`master_fingerprint`] for the rule and the old-firmware fallback.
     pub fn get_xpub_with_fingerprint(
         &self,
         path: &DerivationPath,
@@ -492,18 +580,11 @@ impl TrezorService {
         handler: &mut dyn InteractionHandler,
     ) -> Result<(String, String)> {
         let mut device = self.connect()?;
-        let resp = get_public_key(&mut device, path, network, show_display)?;
-        let xpub = self.resolve(resp, handler)?;
-
-        // Master fingerprint via the depth-1 key at m/0': its parent IS the master key.
-        // Skip the display prompt — the user already confirmed the account xpub above.
-        let fp_path: DerivationPath = "m/0'"
-            .parse()
-            .map_err(|e| Error::Unsupported(format!("bad m/0' path: {e}")))?;
-        let resp = get_public_key(&mut device, &fp_path, network, false)?;
-        let child: Xpub = self.resolve(resp, handler)?;
-        let fingerprint = child.parent_fingerprint.to_string();
-
+        let mut ask = |path: &DerivationPath, show: bool| {
+            let resp = get_public_key(&mut device, path, network, show)?;
+            self.resolve(resp, handler)
+        };
+        let (xpub, fingerprint) = xpub_with_fingerprint(path, network, show_display, &mut ask)?;
         Ok((xpub.to_string(), fingerprint))
     }
 
@@ -546,7 +627,7 @@ impl TrezorService {
     /// probe `candidates` (BIP48 account paths, in order) until the key at one of them
     /// satisfies `is_cosigner`, then ask for — and with `show_display`, show — the
     /// multisig address at `index` signed for by that key. Returns the device's master
-    /// fingerprint (from `m/0'`, one call) and, when a cosigner key was found, the
+    /// fingerprint (read from the first candidate's answer) and, when a cosigner key was found, the
     /// located path/key and the device's address; `None` when no candidate matched, so
     /// the caller can say which seed the device holds.
     #[allow(clippy::too_many_arguments)]
@@ -565,22 +646,13 @@ impl TrezorService {
             .features()
             .map(|f| (f.major_version(), f.minor_version(), f.patch_version()))
             .ok_or_else(|| Error::Unsupported("the device reported no firmware version".into()))?;
-        let fp_path: DerivationPath = "m/0'"
-            .parse()
-            .map_err(|e| Error::Unsupported(format!("bad m/0' path: {e}")))?;
-        let resp = get_public_key(&mut device, &fp_path, network, false)?;
-        let child: Xpub = self.resolve(resp, handler)?;
-        let fingerprint = child.parent_fingerprint.to_string();
-
-        let mut found: Option<(DerivationPath, Xpub)> = None;
-        for path in candidates {
-            let resp = get_public_key(&mut device, path, network, false)?;
-            let xpub: Xpub = self.resolve(resp, handler)?;
-            if is_cosigner(&xpub) {
-                found = Some((path.clone(), xpub));
-                break;
-            }
-        }
+        let (fingerprint, found) = {
+            let mut ask = |path: &DerivationPath, show: bool| {
+                let resp = get_public_key(&mut device, path, network, show)?;
+                self.resolve(resp, handler)
+            };
+            locate_cosigner(candidates, is_cosigner, network, &mut ask)?
+        };
         let Some((own_path, own_xpub)) = found else {
             return Ok((fingerprint, None));
         };
@@ -911,5 +983,159 @@ mod tests {
     #[test]
     fn usb_precheck_leaves_utxo_less_inputs_to_the_device_flow() {
         check_usb_signable(&psbt_spending(None)).unwrap();
+    }
+
+    /// A pretend device for the fingerprint rules: answers a key request at any path from
+    /// one seed, with or without `root_fingerprint`, and keeps the requests it was sent.
+    struct PretendDevice {
+        master: bitcoin::bip32::Xpriv,
+        root_fingerprint: Option<u32>,
+        asked: Vec<(String, bool)>,
+    }
+
+    impl PretendDevice {
+        /// BIP32 test vector 1 (seed `000102…0f`), whose master fingerprint is `3442193e`.
+        fn test_vector_1(root_fingerprint: Option<u32>) -> Self {
+            let seed: Vec<u8> = (0u8..16).collect();
+            Self::from_seed(&seed, root_fingerprint)
+        }
+
+        fn from_seed(seed: &[u8], root_fingerprint: Option<u32>) -> Self {
+            let master = bitcoin::bip32::Xpriv::new_master(Network::Testnet, seed).unwrap();
+            Self { master, root_fingerprint, asked: Vec::new() }
+        }
+
+        fn answer(&mut self, path: &DerivationPath, show_display: bool) -> Result<KeyAnswer> {
+            self.asked.push((format!("m/{path}"), show_display));
+            let secp = bitcoin::secp256k1::Secp256k1::new();
+            let xpub = Xpub::from_priv(&secp, &self.master.derive_priv(&secp, path).unwrap());
+            Ok(KeyAnswer { xpub, root_fingerprint: self.root_fingerprint })
+        }
+    }
+
+    fn asked(paths: &[(&str, bool)]) -> Vec<(String, bool)> {
+        paths.iter().map(|(p, show)| (p.to_string(), *show)).collect()
+    }
+
+    fn path(s: &str) -> DerivationPath {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn an_import_reads_the_fingerprint_from_the_account_answer_and_asks_nothing_else() {
+        let mut device = PretendDevice::test_vector_1(Some(0x3442_193e));
+        let (xpub, fingerprint) =
+            xpub_with_fingerprint(&path("m/84'/1'/0'"), Network::Testnet, true, &mut |p, show| device.answer(p, show))
+                .unwrap();
+        assert_eq!(fingerprint, "3442193e");
+        assert_eq!(xpub.depth, 3, "the key returned is the account key");
+        assert_eq!(device.asked, asked(&[("m/84'/1'/0'", true)]));
+    }
+
+    #[test]
+    fn an_import_from_old_firmware_falls_back_to_the_depth_1_key() {
+        let mut device = PretendDevice::test_vector_1(None);
+        let (_, fingerprint) =
+            xpub_with_fingerprint(&path("m/84'/1'/0'"), Network::Testnet, true, &mut |p, show| device.answer(p, show))
+                .unwrap();
+        assert_eq!(fingerprint, "3442193e", "the parent of m/0' is the master key");
+        assert_eq!(device.asked, asked(&[("m/84'/1'/0'", true), ("m/0'", false)]));
+    }
+
+    #[test]
+    fn a_cosigner_search_reads_the_fingerprint_from_its_first_candidate() {
+        let mut device = PretendDevice::test_vector_1(Some(0x3442_193e));
+        let candidates = [path("m/48'/1'/0'/2'"), path("m/48'/1'/1'/2'"), path("m/48'/1'/2'/2'")];
+        let (fingerprint, found) = locate_cosigner(
+            &candidates,
+            &|_: &Xpub| false,
+            Network::Testnet,
+            &mut |p, show| device.answer(p, show),
+        )
+        .unwrap();
+        assert_eq!(fingerprint, "3442193e");
+        assert!(found.is_none(), "no candidate matched, the fingerprint is still returned");
+        assert_eq!(
+            device.asked,
+            asked(&[("m/48'/1'/0'/2'", false), ("m/48'/1'/1'/2'", false), ("m/48'/1'/2'/2'", false)])
+        );
+    }
+
+    #[test]
+    fn a_cosigner_search_stops_at_the_matching_candidate() {
+        let mut device = PretendDevice::test_vector_1(Some(0x3442_193e));
+        let candidates = [path("m/48'/1'/0'/2'"), path("m/48'/1'/1'/2'"), path("m/48'/1'/2'/2'")];
+        let second = {
+            let secp = bitcoin::secp256k1::Secp256k1::new();
+            Xpub::from_priv(&secp, &device.master.derive_priv(&secp, &candidates[1]).unwrap())
+        };
+        let (fingerprint, found) =
+            locate_cosigner(&candidates, &|x: &Xpub| *x == second, Network::Testnet, &mut |p, show| {
+                device.answer(p, show)
+            })
+            .unwrap();
+        assert_eq!(fingerprint, "3442193e");
+        assert_eq!(found, Some((candidates[1].clone(), second)));
+        assert_eq!(device.asked, asked(&[("m/48'/1'/0'/2'", false), ("m/48'/1'/1'/2'", false)]));
+    }
+
+    #[test]
+    fn a_cosigner_search_on_old_firmware_falls_back_to_the_depth_1_key() {
+        let mut device = PretendDevice::test_vector_1(None);
+        let candidates = [path("m/48'/1'/0'/2'")];
+        let (fingerprint, found) =
+            locate_cosigner(&candidates, &|_: &Xpub| false, Network::Testnet, &mut |p, show| device.answer(p, show))
+                .unwrap();
+        assert_eq!(fingerprint, "3442193e");
+        assert!(found.is_none());
+        assert_eq!(device.asked, asked(&[("m/48'/1'/0'/2'", false), ("m/0'", false)]));
+    }
+
+    /// With no candidate to read it from, the fingerprint costs one request, at an account
+    /// path of the network in use: coin 0' on mainnet, 1' on the test networks (signet is
+    /// the device's "Testnet").
+    #[test]
+    fn with_no_answer_yet_the_fingerprint_is_asked_for_at_an_account_path_of_the_network() {
+        for (network, expected) in [
+            (Network::Bitcoin, "m/84'/0'/0'"),
+            (Network::Testnet, "m/84'/1'/0'"),
+            (Network::Signet, "m/84'/1'/0'"),
+            (Network::Regtest, "m/84'/1'/0'"),
+        ] {
+            let mut device = PretendDevice::test_vector_1(Some(0x3442_193e));
+            let (fingerprint, found) =
+                locate_cosigner(&[], &|_: &Xpub| true, network, &mut |p, show| device.answer(p, show)).unwrap();
+            assert_eq!(fingerprint, "3442193e");
+            assert!(found.is_none());
+            assert_eq!(device.asked, asked(&[(expected, false)]), "{network:?}");
+        }
+    }
+
+    /// `root_fingerprint` is the fingerprint's four bytes read as one big-endian number,
+    /// and the text keeps its leading zero.
+    #[test]
+    fn the_fingerprint_text_is_eight_hex_characters_most_significant_byte_first() {
+        let mut device = PretendDevice::test_vector_1(Some(0x0a2b_3c4d));
+        let (_, fingerprint) =
+            xpub_with_fingerprint(&path("m/84'/1'/0'"), Network::Testnet, false, &mut |p, show| device.answer(p, show))
+                .unwrap();
+        assert_eq!(fingerprint, "0a2b3c4d");
+    }
+
+    /// The seed `crates/trezor/tests/fingerprint.rs` uses, whose master fingerprint is
+    /// `e2867bb6`: a device that sends `root_fingerprint` and one that does not give that
+    /// same fingerprint.
+    #[test]
+    fn the_fingerprint_is_the_same_with_and_without_root_fingerprint() {
+        let seed = [7u8; 32];
+        let mut new = PretendDevice::from_seed(&seed, Some(0xe286_7bb6));
+        let mut old = PretendDevice::from_seed(&seed, None);
+        let account = path("m/84'/1'/0'");
+        let (_, from_root) =
+            xpub_with_fingerprint(&account, Network::Testnet, false, &mut |p, show| new.answer(p, show)).unwrap();
+        let (_, from_depth_1) =
+            xpub_with_fingerprint(&account, Network::Testnet, false, &mut |p, show| old.answer(p, show)).unwrap();
+        assert_eq!(from_root, "e2867bb6");
+        assert_eq!(from_depth_1, "e2867bb6");
     }
 }

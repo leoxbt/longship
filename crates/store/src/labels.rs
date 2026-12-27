@@ -1,9 +1,11 @@
 //! BIP-329 wallet-label export for a plan's destination side (D66, D114).
 //!
-//! The planner never co-spends two old coins, which is what breaks the common-input-ownership
-//! heuristic — and nothing stops the user's *destination* wallet from co-spending two of the
-//! outputs it produced, re-linking both old coins (and the new wallet) in one transaction.
-//! This module labels every destination transaction, address, and output with the old coin it
+//! The planner never co-spends old coins of two addresses, which is what breaks the
+//! common-input-ownership heuristic (coins on ONE address are linked already, and a send may
+//! hold all of them: ADR 0001) — and nothing stops the user's *destination* wallet from
+//! co-spending two of the outputs it produced, re-linking their old coins (and the new
+//! wallet) in one transaction.
+//! This module labels every destination transaction, address, and output with the old coins it
 //! came from, so a wallet that imports the file shows which outputs may be spent together.
 //!
 //! D114 (Leo, 2026-10-16: "better naming and better formatting for tags" in the file he
@@ -12,7 +14,8 @@
 //! - **source wallet**: the label typed when that wallet was imported, else its address type
 //!   and account (`Native SegWit #1`); `source wallet` when the vault cannot tell;
 //! - **old coin**: the first 8 characters of the old coin's txid and its output number,
-//!   widened for the whole plan when two coins would read the same;
+//!   widened for the whole plan when two coins would read the same. A send that holds
+//!   several old coins names each: `4f3ae1c2:1 + 9b0c1d2e:0`;
 //! - **part**: `1/3` (by output index) or `whole`. The tx record reads
 //!   `<wallet> · <coin> · <amount> BTC → 3 parts`.
 //!
@@ -86,7 +89,8 @@ pub(crate) fn plan_labels(conn: &Connection, plan_id: i64) -> Result<Vec<LabelEn
         .collect::<std::result::Result<_, _>>()?;
 
     struct Coin {
-        source: String,
+        /// Every old coin the transaction spends, in the plan's order.
+        sources: Vec<String>,
         wallet: String,
         input_sats: Option<u64>,
         txid: String,
@@ -124,25 +128,26 @@ pub(crate) fn plan_labels(conn: &Connection, plan_id: i64) -> Result<Vec<LabelEn
             outputs.push((address.to_string(), vout as u32, sats));
         }
         outputs.sort_by_key(|(_, vout, _)| *vout);
-        let source = inputs.join(",");
+        let sources = inputs.iter().map(|s| s.to_string()).collect();
+        // The coins of one send share an address (ADR 0001), so one wallet owns them all.
         let wallet = source_wallet_name(conn, id, inputs[0])?.unwrap_or_else(|| UNKNOWN_WALLET.to_string());
-        coins.push(Coin { source, wallet, input_sats: input_sats.map(|s| s as u64), txid, outputs });
+        coins.push(Coin { sources, wallet, input_sats: input_sats.map(|s| s as u64), txid, outputs });
     }
     if coins.is_empty() {
         return Ok(Vec::new());
     }
 
-    let width = coin_width(&coins.iter().map(|c| c.source.as_str()).collect::<Vec<_>>());
+    let width = coin_width(&coins.iter().flat_map(|c| c.sources.iter().map(String::as_str)).collect::<Vec<_>>());
     // Keyed (wallet, old coin, part, record) so one coin's records sit together: the tx
     // first, then each part's address and output. The file's order says nothing about the
     // plan's schedule.
     let mut keyed: Vec<((String, String, usize, u8), LabelEntry)> = Vec::new();
     for coin in &coins {
-        let name = format!("{} · {}", coin.wallet, coin_name(&coin.source, width));
+        let name = format!("{} · {}", coin.wallet, coin_names(&coin.sources, width));
         let n = coin.outputs.len();
         let amount = coin.input_sats.map(|s| format!(" · {} BTC", btc(s))).unwrap_or_default();
         let shape = if n == 1 { "whole".to_string() } else { format!("{n} parts") };
-        let key = |part: usize, record: u8| (coin.wallet.clone(), coin.source.clone(), part, record);
+        let key = |part: usize, record: u8| (coin.wallet.clone(), coin.sources.join(","), part, record);
         keyed.push((
             key(0, 0),
             LabelEntry { kind: "tx", reference: coin.txid.clone(), label: format!("{name}{amount} → {shape}"), value: None },
@@ -309,6 +314,12 @@ fn coin_name(outpoint: &str, width: usize) -> String {
         Some((txid, vout)) => format!("{}:{vout}", txid.get(..width).unwrap_or(txid)),
         None => outpoint.to_string(),
     }
+}
+
+/// Every old coin of one send, each by its own name: `4f3ae1c2:1 + 9b0c1d2e:0`. A new coin
+/// that carries several old ones names them all, however many.
+fn coin_names(outpoints: &[String], width: usize) -> String {
+    outpoints.iter().map(|o| coin_name(o, width)).collect::<Vec<_>>().join(" + ")
 }
 
 /// The shortest txid width at which no two different old coins of the plan read the same.
@@ -536,6 +547,54 @@ mod tests {
         let entries = store.plan_labels(1).unwrap();
         assert_eq!(label_of(&entries, &format!("{txid}:0")), label_of(&entries, &a1));
         assert_eq!(label_of(&entries, &format!("{txid}:1")), label_of(&entries, &a2));
+    }
+
+    /// A send that holds several coins of one address (ADR 0001): its new coins name ALL the
+    /// old ones, each by its own txid and output number, on the tx, address and output.
+    #[test]
+    fn a_send_with_several_coins_names_every_old_coin() {
+        let (store, _d) = open();
+        let (a1, s1) = addr(0x11);
+        let (a2, s2) = addr(0x22);
+        let coins = [old(0xaa, 3), old(0xbb, 0), old(0xcc, 12)];
+        let mut tx = tx_paying(&coins[2], &[(s1, 60_000), (s2, 40_000)], true);
+        // On chain the inputs stand in another order than in the plan.
+        for c in &coins[..2] {
+            let mut more = tx.input[0].clone();
+            more.previous_output = OutPoint::from_str(c).unwrap();
+            tx.input.push(more);
+        }
+        let txid = tx.compute_txid().to_string();
+        let mut plan: serde_json::Value = serde_json::from_str(&spec(&coins[0], &[(a1.clone(), 60_000), (a2.clone(), 40_000)])).unwrap();
+        plan["inputs"] = serde_json::json!(coins);
+        let id = insert_tx(&store, 0, "confirmed", Some(&txid), &plan.to_string());
+        store.conn().execute("UPDATE planned_txs SET input_sats = 101000 WHERE id = ?1", [id]).unwrap();
+        insert_blob(&store, id, "signed", &bitcoin::consensus::encode::serialize_hex(&tx));
+        let entries = store.plan_labels(1).unwrap();
+        assert_eq!(label_of(&entries, &txid), "source wallet · aaaaaaaa:3 + bbbbbbbb:0 + cccccccc:12 · 0.00101000 BTC → 2 parts");
+        assert_eq!(label_of(&entries, &a1), "source wallet · aaaaaaaa:3 + bbbbbbbb:0 + cccccccc:12 · 1/2");
+        assert_eq!(label_of(&entries, &format!("{txid}:1")), "source wallet · aaaaaaaa:3 + bbbbbbbb:0 + cccccccc:12 · 2/2");
+    }
+
+    /// Two coins of one send whose txids start with the same 8 characters are told apart, as
+    /// two sends' coins are: the whole plan's names widen.
+    #[test]
+    fn coins_of_one_send_that_read_the_same_widen_the_names() {
+        let (store, _d) = open();
+        let (a1, s1) = addr(0x11);
+        let one = format!("{}{}:0", "aa".repeat(4), "11".repeat(28));
+        let two = format!("{}{}:0", "aa".repeat(4), "22".repeat(28));
+        let mut tx = tx_paying(&one, &[(s1, 60_000)], true);
+        let mut more = tx.input[0].clone();
+        more.previous_output = OutPoint::from_str(&two).unwrap();
+        tx.input.push(more);
+        let txid = tx.compute_txid().to_string();
+        let mut plan: serde_json::Value = serde_json::from_str(&spec(&one, &[(a1.clone(), 60_000)])).unwrap();
+        plan["inputs"] = serde_json::json!([one, two]);
+        let id = insert_tx(&store, 0, "confirmed", Some(&txid), &plan.to_string());
+        insert_blob(&store, id, "signed", &bitcoin::consensus::encode::serialize_hex(&tx));
+        let entries = store.plan_labels(1).unwrap();
+        assert_eq!(label_of(&entries, &a1), "source wallet · aaaaaaaa11111111:0 + aaaaaaaa22222222:0 · whole");
     }
 
     /// A P2WSH (multisig) destination exports the same way: the address parses, the

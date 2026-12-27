@@ -1,5 +1,5 @@
-//! Redraw (D125, D130): a new plan from the saved plan's coins, pace, output shape and
-//! smallest output, in place of the current one, before Start — all or nothing.
+//! Redraw (D125, D130): a new plan from the saved plan's coins, pace, output shape,
+//! smallest output and order, in place of the current one, before Start — all or nothing.
 //!
 //! The work outside the store (the destination address pool and its freshness check, the
 //! fee estimate) cannot run under the store lock, so a Redraw is two engine calls:
@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use planner::{MigrationPlan, OutputShape};
+use planner::{MigrationPlan, OutputShape, SendOrder};
 use rusqlite::OptionalExtension;
 
 use crate::engine::Engine;
@@ -42,6 +42,8 @@ pub struct RedrawBasis {
     pub shape: OutputShape,
     /// Its smallest output (D109); `None` = the default.
     pub min_output_sats: Option<u64>,
+    /// The order its sends leave in: key-visible coins first, or one full shuffle.
+    pub order: SendOrder,
     /// The coins it spends, in plan order.
     pub coins: Vec<String>,
     /// Each planned tx's id and identity nonce: a row rebuilt or replaced since the read
@@ -71,14 +73,19 @@ pub struct NewPlan {
     pub notes: Option<store::PlanNotes>,
 }
 
-/// One transaction released with proof that it is dead (reset's acknowledged release): its
-/// inputs are deleted, not un-claimed, and its outputs' addresses stay burned.
+/// One transaction released with proof that it is dead (reset's acknowledged release): the
+/// inputs a competitor spent are deleted, not un-claimed, and its outputs' addresses stay
+/// burned.
 #[derive(Debug, Clone)]
 pub struct ReleasedTx {
     /// The planned tx.
     pub id: i64,
     /// The addresses its outputs pay.
     pub outputs: Vec<String>,
+    /// The inputs of it that no confirmed competing transaction is proven to spend: one spent
+    /// coin is enough to kill a send with several. They are un-claimed like a live tx's;
+    /// every input not named here is deleted.
+    pub unspent_inputs: Vec<String>,
 }
 
 /// What discarding a plan released.
@@ -86,6 +93,9 @@ pub struct ReleasedTx {
 pub struct Discarded {
     /// Coins un-claimed or (for released transactions) deleted.
     pub inputs_released: usize,
+    /// Of those, the coin rows that were deleted: the caller tells whoever orders the
+    /// writes of the coin list (the server's `CoinList`) that rows left it outside a scan.
+    pub inputs_deleted: usize,
     /// Destination address rows reclaimed (their indices are drawn again).
     pub addresses_reclaimed: usize,
     /// Destination address rows kept because a released or archived transaction pays them.
@@ -203,10 +213,10 @@ impl Engine<'_> {
         if let Verdict::Refused(reason) = self.plan_gate(plan_id)?.redraw() {
             return Err(Error::RedrawRefused { plan_id, reason });
         }
-        let (created_at, dial, shape, min_output): (i64, u8, String, Option<i64>) = self.store().conn().query_row(
-            "SELECT created_at, dial, output_shape, min_output_sats FROM plans WHERE id = ?1",
+        let (created_at, dial, shape, min_output, visible_first): (i64, u8, String, Option<i64>, bool) = self.store().conn().query_row(
+            "SELECT created_at, dial, output_shape, min_output_sats, key_visible_first FROM plans WHERE id = ?1",
             [plan_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         let identities = {
             let mut stmt = self.store().conn().prepare("SELECT id, identity FROM planned_txs WHERE plan_id = ?1 ORDER BY id")?;
@@ -219,6 +229,7 @@ impl Engine<'_> {
             pace: planner::Dial::new(dial)?,
             shape: if shape == "whole" { OutputShape::Whole } else { OutputShape::Split },
             min_output_sats: min_output.map(|m| m.max(0) as u64),
+            order: SendOrder::from_switch(visible_first),
             coins: self.plan_coins(plan_id)?,
             identities,
         })
@@ -246,8 +257,8 @@ impl Engine<'_> {
     /// before Start; fail closed all the same); `make`'s own error, returned as it is; a
     /// handout drawn above a cursor that is not the one the discard leaves. Then the old
     /// plan is discarded (its coins released, its addresses reclaimed, its signatures
-    /// gone) and the new plan written with the old one's output shape and smallest output
-    /// (the default for a plan saved without one); any failure in there (a coin the new
+    /// gone) and the new plan written with the old one's output shape, smallest output
+    /// (the default for a plan saved without one) and order; any failure in there (a coin the new
     /// plan claims that the vault does not hold) rolls the whole step back.
     pub fn redraw_plan<E: From<Error>>(
         &self,
@@ -283,11 +294,12 @@ impl Engine<'_> {
         self.store()
             .conn()
             .execute(
-                "UPDATE plans SET output_shape = ?1, min_output_sats = ?2 WHERE id = ?3",
+                "UPDATE plans SET output_shape = ?1, min_output_sats = ?2, key_visible_first = ?4 WHERE id = ?3",
                 rusqlite::params![
                     basis.shape.as_str(),
                     basis.min_output_sats.unwrap_or(planner::FeeContext::DEFAULT_MIN_OUTPUT_SATS) as i64,
-                    new_id
+                    new_id,
+                    basis.order.is_key_visible_first()
                 ],
             )
             .map_err(Error::from)?;
@@ -318,8 +330,8 @@ impl Engine<'_> {
     }
 
     /// Discard `plan_id` inside the caller's transaction (the caller commits): release its
-    /// coins — un-claim them, or delete the coins of `released` transactions (proven spent
-    /// by a confirmed competing transaction) — reclaim its destination addresses, and
+    /// coins — un-claim them, or delete the coins of `released` transactions that are proven
+    /// spent by a confirmed competing transaction — reclaim its destination addresses, and
     /// delete its PSBTs, its planned transactions and the plan row.
     ///
     /// Address reclaim (audit §7 note 3): rows are reclaimed per wallet ABOVE the highest
@@ -335,16 +347,15 @@ impl Engine<'_> {
             let mut stmt = conn.prepare("SELECT id, spec FROM planned_txs WHERE plan_id = ?1")?;
             let specs: Vec<(i64, String)> =
                 stmt.query_map([plan_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            let released_ids: HashSet<i64> = released.iter().map(|c| c.id).collect();
+            let unspent: HashMap<i64, HashSet<&str>> =
+                released.iter().map(|c| (c.id, c.unspent_inputs.iter().map(String::as_str).collect())).collect();
             let mut dead = Vec::new();
             let mut live = Vec::new();
             for (id, s) in &specs {
                 let Ok(ins) = spec_inputs(s) else { continue };
-                let ins = ins.iter().filter_map(|i| i.as_str().map(String::from));
-                if released_ids.contains(id) {
-                    dead.extend(ins)
-                } else {
-                    live.extend(ins)
+                for op in ins.iter().filter_map(|i| i.as_str()) {
+                    let is_spent = unspent.get(id).is_some_and(|u| !u.contains(op));
+                    if is_spent { &mut dead } else { &mut live }.push(op.to_string());
                 }
             }
             (dead, live)
@@ -352,16 +363,18 @@ impl Engine<'_> {
         let released_outputs: HashSet<String> = released.iter().flat_map(|c| c.outputs.iter().cloned()).collect();
         let fates = self.address_fates(plan_id, &released_outputs)?;
 
-        // A released tx's inputs are provably spent by the confirmed foreign tx — delete
-        // their rows outright so the next plan can never draw a dead coin. Everything else
-        // was never broadcast: just un-claim.
+        // The inputs a confirmed foreign tx provably spent: delete their rows outright so the
+        // next plan can never draw a dead coin. Everything else is unspent as far as anyone
+        // proved (never broadcast, or beside a spent coin in a dead tx): just un-claim.
+        let mut inputs_deleted = 0;
         for op in &released_inputs {
-            conn.execute("DELETE FROM utxos WHERE outpoint = ?1", [op])?;
+            inputs_deleted += conn.execute("DELETE FROM utxos WHERE outpoint = ?1", [op])?;
         }
         for op in &live_inputs {
             conn.execute("UPDATE utxos SET spent_in_plan = 0 WHERE outpoint = ?1", [op])?;
         }
-        let mut discarded = Discarded { inputs_released: released_inputs.len() + live_inputs.len(), ..Default::default() };
+        let mut discarded =
+            Discarded { inputs_released: released_inputs.len() + live_inputs.len(), inputs_deleted, ..Default::default() };
         for a in &fates {
             match a.fate {
                 Fate::Survives => {}

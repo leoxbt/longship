@@ -6,6 +6,8 @@
 //! tests (`state_machine.rs`, `current_pace.rs`); the card's rules are `pace_card`'s; the
 //! ranges are the planner's.
 
+mod common;
+
 use std::sync::Arc;
 
 use planner::{Dial, FeeContext, InputUtxo, ScriptType as PlanScriptType, VecAddressSource};
@@ -29,7 +31,7 @@ async fn started_plan() -> (Arc<AppState>, String, String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let tok = AppState::fresh_token();
     let state = Arc::new(AppState::locked(Network::Regtest, tok.clone(), server::ChainSettings::default(), dir.path().join("vaults")));
-    let app = server::build_router(state.clone());
+    let app = common::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -47,7 +49,8 @@ async fn started_plan() -> (Arc<AppState>, String, String, tempfile::TempDir) {
                  VALUES (?1, 1, 'addr', 'wpkh', 300000, 10)", [op]).unwrap();
         }
         let utxos: Vec<InputUtxo> = ops.iter().map(|o| InputUtxo {
-            outpoint: o.clone(), amount_sats: 300_000, script_type: PlanScriptType::Wpkh, confirmations: 10 }).collect();
+            address: None,
+            outpoint: o.clone(), amount_sats: 300_000, script_type: PlanScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() }).collect();
         let mut addrs = VecAddressSource::new((0..40).map(|i| format!("bc1qdst{i}")).collect());
         let fee = FeeContext { market_sat_per_vb: 5.0, now_unix: now() as u64 - 7200 };
         let eng = engine::Engine::new(&s);

@@ -32,7 +32,7 @@ fn started_plan(n: usize) -> (tempfile::TempDir, Store, i64, Vec<i64>) {
     }
     let engine = Engine::new(&store);
     let utxos: Vec<InputUtxo> = outpoints.iter()
-        .map(|o| InputUtxo { outpoint: o.clone(), amount_sats: 150_000, script_type: ScriptType::Wpkh, confirmations: 10 })
+        .map(|o| InputUtxo { address: None, outpoint: o.clone(), amount_sats: 150_000, script_type: ScriptType::Wpkh, confirmations: 10, key_exposure: Default::default() })
         .collect();
     let mut addrs = VecAddressSource::new((0..(n * 8)).map(|i| format!("bc1qdst{i}")).collect());
     let mut rng = ChaCha8Rng::seed_from_u64(7);

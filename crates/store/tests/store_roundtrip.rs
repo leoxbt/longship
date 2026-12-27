@@ -18,11 +18,11 @@ fn create_then_reopen_with_same_passphrase() {
     let (_dir, db) = temp_db();
     {
         let s = Store::open(&db, "correct horse battery staple").expect("create");
-        assert_eq!(s.schema_version().unwrap(), 17, "fresh DB migrates to latest (v17: +plan notes)");
+        assert_eq!(s.schema_version().unwrap(), 19, "fresh DB migrates to latest (v19: +key-visible coins first)");
     }
     // Re-open with the same passphrase must succeed and be idempotent.
     let s = Store::open(&db, "correct horse battery staple").expect("reopen");
-    assert_eq!(s.schema_version().unwrap(), 17, "re-open does not re-migrate");
+    assert_eq!(s.schema_version().unwrap(), 19, "re-open does not re-migrate");
 }
 
 #[test]
@@ -330,8 +330,9 @@ fn plan_notes_are_kept_per_plan_across_a_reopen() {
         fee_note: Some("electrum fee estimate unavailable (refused)".into()),
         fee_warning: Some("fees of 1300 sats are 10.8% of the 12000 sats".into()),
         skipped_coins: SkippedCoins {
-            uneconomical: SkippedGroup { sats: 2600, outpoints: vec!["bb:0".into(), "cc:0".into()] },
-            unconfirmed: SkippedGroup { sats: 300_000, outpoints: vec!["uu:0".into()] },
+            uneconomical: SkippedGroup { sats: 2600, outpoints: vec!["bb:0".into(), "cc:0".into()], on_planned_address: vec!["cc:0".into()] },
+            unconfirmed: SkippedGroup { sats: 300_000, outpoints: vec!["uu:0".into()], ..Default::default() },
+            not_selected: SkippedGroup { sats: 40_000, outpoints: vec!["nn:0".into()], ..Default::default() },
         },
         address_freshness: "unchecked".into(),
         stale_addresses_skipped: vec!["bcrt1qused".into()],
@@ -355,4 +356,21 @@ fn plan_notes_are_kept_per_plan_across_a_reopen() {
     assert_eq!(s.plan_notes(1).unwrap(), Some(full));
     assert_eq!(s.plan_notes(2).unwrap(), Some(plain));
     assert_eq!(s.plan_notes(3).unwrap(), None, "a plan nothing was kept for");
+}
+
+/// The notes of a plan made before the coins of one address moved together (0.1.1) still
+/// read: the coins it left out, and nothing about shared addresses.
+#[test]
+fn plan_notes_kept_by_an_older_version_still_read() {
+    let (_dir, db) = temp_db();
+    let s = Store::open(&db, "pw").unwrap();
+    insert_plans(&s, 1);
+    // By SQL: no code writes the older form any more.
+    s.conn().execute(
+        r#"UPDATE plans SET fee_source = 'live', fee_sat_per_vb = 2.0, stale_addresses_skipped = '[]', address_freshness = 'checked',
+           skipped_coins = '{"uneconomical":{"sats":600,"outpoints":["bb:0"]},"unconfirmed":{"sats":0,"outpoints":[]}}'"#, []).unwrap();
+    assert_eq!(s.plan_notes(1).unwrap().unwrap().skipped_coins, SkippedCoins {
+        uneconomical: SkippedGroup { sats: 600, outpoints: vec!["bb:0".into()], ..Default::default() },
+        ..Default::default()
+    });
 }

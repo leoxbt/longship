@@ -72,9 +72,15 @@ async fn a_warning_raised_every_beat_reaches_the_vault_once_and_the_export_expla
 
     // Beats come 0.5–1.5 s apart: after 8 s at least four have failed the same way.
     tokio::time::sleep(Duration::from_secs(8)).await;
+    // A vault route wants the open vault session named (vault-and-scan-follow-ups 06).
+    let status: serde_json::Value = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/api/vault/status"))
+        .header("x-longship-token", &token)
+        .send().await.unwrap().json().await.unwrap();
     let export: serde_json::Value = reqwest::Client::new()
         .get(format!("http://127.0.0.1:{port}/api/events/export"))
         .header("x-longship-token", &token)
+        .header("x-longship-vault", status["generation"].as_u64().unwrap().to_string())
         .send().await.unwrap().json().await.unwrap();
     let events = export["events"].as_array().unwrap();
     let of = |kind: &str| -> Vec<&str> {

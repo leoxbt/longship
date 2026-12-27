@@ -10,8 +10,10 @@
 //! Beyond content equality, every input's signature must commit to ALL outputs: an ECDSA
 //! signature carrying SIGHASH_NONE/SINGLE/ANYONECANPAY (or a taproot one other than
 //! DEFAULT/ALL) matches the planned contents yet lets anyone rewrite the outputs before
-//! broadcast. Cryptographic validity is still the network's job at broadcast; the sighash
-//! *flag* is ours, because a non-ALL flag is invisible to content comparison.
+//! broadcast. Cryptographic validity is not checked here; the sighash *flag* is, because a
+//! non-ALL flag is invisible to content comparison. For one coin, validity is left to the
+//! network at broadcast; for several coins in one transaction the server also calls
+//! [`crate::prove_signed_tx`], which proves every signature before anything is recorded.
 
 use bdk_wallet::bitcoin::consensus::encode;
 use bdk_wallet::bitcoin::psbt::Psbt;
@@ -135,7 +137,7 @@ fn planned_spent_script(psbt: &Psbt, i: usize) -> Option<&Script> {
 /// multisig source). This is a security gate: anything
 /// ambiguous — unknown script type, unexpected witness/scriptSig shape, taproot annex —
 /// is rejected, never given the benefit of the doubt.
-fn verify_input_sighash(psbt: &Psbt, tx: &Transaction, i: usize) -> std::result::Result<(), VerifyError> {
+pub(crate) fn verify_input_sighash(psbt: &Psbt, tx: &Transaction, i: usize) -> std::result::Result<(), VerifyError> {
     let spk = planned_spent_script(psbt, i).ok_or(VerifyError::InputScriptUnknown { index: i })?;
     let input = &tx.input[i];
     let witness: Vec<&[u8]> = input.witness.iter().collect();

@@ -23,16 +23,17 @@
 
 use std::collections::BTreeMap;
 
-use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
+use bdk_wallet::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bdk_wallet::bitcoin::hashes::Hash;
 use bdk_wallet::bitcoin::psbt::{Input, Psbt};
 use bdk_wallet::bitcoin::secp256k1::{Message, Secp256k1, Verification, XOnlyPublicKey};
 use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, Prevouts, SighashCache, TapSighashType};
 use bdk_wallet::bitcoin::{ecdsa, taproot, Amount, PublicKey, ScriptBuf, Transaction, TxOut};
+use bdk_wallet::miniscript::interpreter::Interpreter;
 use bdk_wallet::miniscript::psbt::PsbtExt;
 
 use crate::finalize::finalize_psbt;
-use crate::verify::{parse_multisig_script, signed_tx_matches_psbt};
+use crate::verify::{parse_multisig_script, signed_tx_matches_psbt, verify_input_sighash};
 use crate::{Error, Result};
 
 /// What a merge left: the PSBT to keep, the signature count, and — once complete — the
@@ -48,6 +49,10 @@ pub struct MergeOutcome {
     pub have: usize,
     /// Signatures required (`k`; 1 for a single-sig input).
     pub need: usize,
+    /// The paste gave at least one input something the stored PSBT did not hold. With
+    /// several inputs `have` alone cannot say so: it is the smallest count, and a paste
+    /// that signs only some of them leaves it unchanged.
+    pub added: bool,
     /// The finalized, verified signed transaction, once every input is satisfied.
     pub final_tx_hex: Option<String>,
 }
@@ -104,8 +109,11 @@ pub fn merge_signed_psbt(current_b64: &str, pasted_b64: &str) -> Result<MergeOut
         let have_i = if is_final(cur) {
             k
         } else if is_final(pst) {
-            // Shape (c): only the final fields cross over. The witness is proven against
-            // the spent script below (interpreter + SIGHASH_ALL), before anything is kept.
+            // Shape (c): only the final fields cross over, and each is proven here against
+            // the spent script (interpreter + SIGHASH_ALL). It cannot wait for the last
+            // input: while another one is incomplete the merge is kept as a partial, and a
+            // bad witness kept as final could never be replaced.
+            prove_final_input(&secp, &current, &prevouts, i, pst)?;
             let m = &mut merged.inputs[i];
             m.final_script_witness = pst.final_script_witness.clone();
             m.final_script_sig = pst.final_script_sig.clone();
@@ -141,8 +149,9 @@ pub fn merge_signed_psbt(current_b64: &str, pasted_b64: &str) -> Result<MergeOut
         complete &= have_i >= k;
     }
 
+    let added = merged != current;
     if !complete {
-        return Ok(MergeOutcome { psbt_b64: merged.to_string(), have, need, final_tx_hex: None });
+        return Ok(MergeOutcome { psbt_b64: merged.to_string(), have, need, added, final_tx_hex: None });
     }
     // Shape (b) assembles the witnesses (shape (c)'s are kept: the finalizer leaves a
     // finalized input alone); `extract` then runs the interpreter over every input — each
@@ -158,7 +167,70 @@ pub fn merge_signed_psbt(current_b64: &str, pasted_b64: &str) -> Result<MergeOut
         )
     })?;
     signed_tx_matches_psbt(&current, &tx)?;
-    Ok(MergeOutcome { psbt_b64: finalized.to_string(), have: need, need, final_tx_hex: Some(serialize_hex(&tx)) })
+    Ok(MergeOutcome { psbt_b64: finalized.to_string(), have: need, need, added, final_tx_hex: Some(serialize_hex(&tx)) })
+}
+
+/// Prove a complete signed transaction (raw hex) against the PSBT this tool built: the same
+/// transaction, SIGHASH_ALL on every input, and **every input's signature valid** for the
+/// coin it spends. [`crate::verify_signed_blob`] checks the first two only and leaves
+/// validity to the network. That is not enough for a transaction with several coins: one
+/// bad signature among good ones would hold all of them until the send window, and only
+/// then fail.
+pub fn prove_signed_tx(unsigned_psbt_b64: &str, signed_tx_hex: &str) -> Result<()> {
+    let planned: Psbt = unsigned_psbt_b64
+        .trim()
+        .parse()
+        .map_err(|e| Error::Verify(format!("cannot read the stored PSBT ({e})")))?;
+    let tx: Transaction = deserialize_hex(signed_tx_hex.trim())
+        .map_err(|e| Error::Verify(format!("cannot read the signed transaction ({e})")))?;
+    signed_tx_matches_psbt(&planned, &tx)?;
+    let prevouts = (0..planned.inputs.len())
+        .map(|i| spent_output(&planned, i))
+        .collect::<Result<Vec<TxOut>>>()?;
+    let secp = Secp256k1::verification_only();
+    for i in 0..tx.input.len() {
+        satisfies(&secp, &tx, &prevouts, i)?;
+    }
+    Ok(())
+}
+
+/// The final fields of `signed` satisfy the coin input `i` of `current` spends, with every
+/// signature SIGHASH_ALL.
+fn prove_final_input<C: Verification>(
+    secp: &Secp256k1<C>,
+    current: &Psbt,
+    prevouts: &[TxOut],
+    i: usize,
+    signed: &Input,
+) -> Result<()> {
+    let mut tx = current.unsigned_tx.clone();
+    tx.input[i].witness = signed.final_script_witness.clone().unwrap_or_default();
+    tx.input[i].script_sig = signed.final_script_sig.clone().unwrap_or_default();
+    satisfies(secp, &tx, prevouts, i)?;
+    Ok(verify_input_sighash(current, &tx, i)?)
+}
+
+/// Run the script interpreter over input `i` of `tx`: every signature in its witness (or
+/// scriptSig) is checked against the output it spends.
+fn satisfies<C: Verification>(secp: &Secp256k1<C>, tx: &Transaction, prevouts: &[TxOut], i: usize) -> Result<()> {
+    let refused = || {
+        Error::Verify(format!(
+            "input {i}: the signed transaction does not satisfy the coin it spends — a \
+             signature is missing or does not verify. Nothing was kept"
+        ))
+    };
+    let txin = &tx.input[i];
+    let interpreter = Interpreter::from_txdata(
+        &prevouts[i].script_pubkey,
+        &txin.script_sig,
+        &txin.witness,
+        txin.sequence,
+        tx.lock_time,
+    )
+    .map_err(|_| refused())?;
+    let all = Prevouts::All(prevouts);
+    let proven = interpreter.iter(secp, tx, i, &all).all(|constraint| constraint.is_ok());
+    if proven { Ok(()) } else { Err(refused()) }
 }
 
 /// What an input spends, as far as checking a signature needs — read from the PSBT this
@@ -350,8 +422,9 @@ pub(crate) mod fixtures {
     use bdk_wallet::bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
     use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, SighashCache};
     use bdk_wallet::bitcoin::{ecdsa, Address, Amount, BlockHash, CompressedPublicKey, Network, NetworkKind, PublicKey};
-    use bdk_wallet::chain::BlockId;
-    use bdk_wallet::test_utils::{insert_checkpoint, receive_output_in_latest_block};
+    use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
+    use bdk_wallet::test_utils::{insert_checkpoint, receive_output_in_latest_block, receive_output_to_address};
+    use bdk_wallet::KeychainKind;
 
     use crate::{MultisigPolicy, WatchWallet};
 
@@ -413,6 +486,25 @@ pub(crate) mod fixtures {
         (w, psbt)
     }
 
+    /// The same 2-of-3 wallet holding THREE coins on one address (an address group, ADR
+    /// 0001), and the unsigned PSBT that spends all three in one transaction.
+    pub(crate) fn funded_2of3_group_psbt(fee: u64) -> (WatchWallet, String) {
+        let mut w = WatchWallet::from_descriptor(&policy().to_descriptor(), NETWORK).unwrap();
+        insert_checkpoint(w.bdk_mut(), block(100));
+        let addr = w.bdk_mut().next_unused_address(KeychainKind::External).address;
+        let at = ConfirmationBlockTime { block_id: block(100), confirmation_time: 0 };
+        let ops: Vec<String> = [100_000u64, 60_000, 40_000]
+            .iter()
+            .map(|v| receive_output_to_address(w.bdk_mut(), addr.clone(), Amount::from_sat(*v), at).to_string())
+            .collect();
+        insert_checkpoint(w.bdk_mut(), block(105));
+        let secp = Secp256k1::new();
+        let dest_key = CompressedPublicKey(SecretKey::from_slice(&[9u8; 32]).unwrap().public_key(&secp));
+        let dest = Address::p2wpkh(&dest_key, NETWORK).to_string();
+        let psbt = w.build_spend_psbt(&ops, &[(dest, 200_000 - fee)], fee).unwrap();
+        (w, psbt)
+    }
+
     /// Sign every input of `psbt_b64` as `who` would in the coordinator: the key found by
     /// its fingerprint in the input's key origins, the real P2WSH sighash with `flag`.
     pub(crate) fn sign(psbt_b64: &str, who: &Signer, flag: EcdsaSighashType) -> Psbt {
@@ -447,7 +539,6 @@ mod tests {
     use crate::{finalize_psbt, verify_signed_blob};
     use bdk_wallet::bitcoin::absolute::LockTime;
     use bdk_wallet::bitcoin::blockdata::transaction::{TxIn, Version};
-    use bdk_wallet::bitcoin::consensus::encode::deserialize_hex;
     use bdk_wallet::bitcoin::secp256k1::SecretKey;
     use bdk_wallet::bitcoin::OutPoint;
 
@@ -638,6 +729,120 @@ mod tests {
         assert!(e.contains("no signature"), "{e}");
         let e = merge_signed_psbt(&unsigned, "not a psbt").unwrap_err().to_string();
         assert!(e.contains("cannot read the pasted PSBT"), "{e}");
+    }
+
+    /// An address group (ADR 0001): three coins of one address in one transaction. Each
+    /// cosigner signs every input, and the two pastes complete all three.
+    #[test]
+    fn three_coins_of_one_address_complete_with_two_cosigners() {
+        let [a, b, _] = cosigners();
+        let (_w, unsigned) = funded_2of3_group_psbt(1_000);
+        let first = merge_signed_psbt(&unsigned, &sign(&unsigned, &a, all()).to_string()).unwrap();
+        assert_eq!((first.have, first.need, first.final_tx_hex.as_deref()), (1, 2, None));
+        let done = merge_signed_psbt(&first.psbt_b64, &sign(&unsigned, &b, all()).to_string()).unwrap();
+        let hex = done.final_tx_hex.as_ref().expect("final tx");
+        let tx: Transaction = deserialize_hex(hex).unwrap();
+        assert_eq!(tx.input.len(), 3);
+        assert!(tx.input.iter().all(|i| i.witness.len() == 4), "[dummy, sig, sig, witness script] on every input");
+        verify_signed_blob(&unsigned, hex).unwrap();
+    }
+
+    /// A coordinator may hand back one input finalized and the others not. The finalized one
+    /// is proven before the partial is kept: a bad witness stored as final could never be
+    /// replaced by a good one, and the coins would be stuck.
+    #[test]
+    fn a_bad_final_witness_is_refused_while_other_inputs_are_still_incomplete() {
+        let [a, b, _] = cosigners();
+        let (_w, unsigned) = funded_2of3_group_psbt(1_000);
+        let both = sign(&sign(&unsigned, &a, all()).to_string(), &b, all());
+        let mut done = both.clone();
+        finalize_psbt(&mut done).unwrap();
+        for bad_at in 0..3 {
+            // Input `bad_at` is final and carries another input's witness; the rest hold one signature.
+            let mut pasted = sign(&unsigned, &a, all());
+            pasted.inputs[bad_at].partial_sigs.clear();
+            pasted.inputs[bad_at].final_script_witness = done.inputs[(bad_at + 1) % 3].final_script_witness.clone();
+            let e = err(&unsigned, &pasted);
+            assert!(e.contains("does not satisfy"), "input {bad_at}: {e}");
+            // Its own witness is taken, and the other cosigner completes the rest.
+            pasted.inputs[bad_at].final_script_witness = done.inputs[bad_at].final_script_witness.clone();
+            let kept = merge_signed_psbt(&unsigned, &pasted.to_string()).unwrap();
+            assert_eq!((kept.have, kept.need, kept.final_tx_hex.as_deref()), (1, 2, None));
+            let end = merge_signed_psbt(&kept.psbt_b64, &sign(&unsigned, &b, all()).to_string()).unwrap();
+            assert!(end.final_tx_hex.is_some(), "input {bad_at}");
+        }
+        // A final witness with SIGHASH_NONE signatures satisfies the script; its flag refuses it.
+        let mut none = sign(&sign(&unsigned, &a, EcdsaSighashType::None).to_string(), &b, EcdsaSighashType::None);
+        finalize_psbt(&mut none).unwrap();
+        let mut pasted = sign(&unsigned, &a, all());
+        pasted.inputs[1].partial_sigs.clear();
+        pasted.inputs[1].final_script_witness = none.inputs[1].final_script_witness.clone();
+        let e = err(&unsigned, &pasted);
+        assert!(e.contains("SIGHASH_ALL"), "{e}");
+    }
+
+    /// One bad signature on the second or third input refuses the whole paste.
+    #[test]
+    fn a_bad_signature_on_any_input_refuses_the_paste() {
+        let [a, _, _] = cosigners();
+        let (_w, unsigned) = funded_2of3_group_psbt(1_000);
+        for bad_at in 0..3 {
+            let mut pasted = sign(&unsigned, &a, all());
+            let other = pasted.inputs[(bad_at + 1) % 3].partial_sigs.clone();
+            pasted.inputs[bad_at].partial_sigs = other;
+            let e = err(&unsigned, &pasted);
+            assert!(e.contains(&format!("input {bad_at}")) && e.contains("does not verify"), "{e}");
+        }
+    }
+
+    /// The count is the smallest over the inputs, so a paste that signs only some of them
+    /// leaves it unchanged; `added` says there is still something new to keep.
+    #[test]
+    fn signatures_for_only_some_inputs_are_reported_as_added() {
+        let [a, b, _] = cosigners();
+        let (_w, unsigned) = funded_2of3_group_psbt(1_000);
+        let mut some = sign(&unsigned, &a, all());
+        some.inputs[2].partial_sigs.clear();
+        let first = merge_signed_psbt(&unsigned, &some.to_string()).unwrap();
+        assert_eq!((first.have, first.added), (0, true));
+        let again = merge_signed_psbt(&first.psbt_b64, &some.to_string()).unwrap();
+        assert_eq!((again.have, again.added), (0, false), "the same paste twice adds nothing");
+        // The missing one arrives alone, then the other cosigner completes the transaction.
+        let mut rest = sign(&unsigned, &a, all());
+        rest.inputs[0].partial_sigs.clear();
+        rest.inputs[1].partial_sigs.clear();
+        let full = merge_signed_psbt(&first.psbt_b64, &rest.to_string()).unwrap();
+        assert_eq!((full.have, full.added), (1, true));
+        let done = merge_signed_psbt(&full.psbt_b64, &sign(&unsigned, &b, all()).to_string()).unwrap();
+        assert!(done.added && done.final_tx_hex.is_some());
+    }
+
+    /// Every signature of a several-coin transaction is proven, not only its shape: a
+    /// missing one, or one taken from another input, on the second or third input.
+    #[test]
+    fn a_signed_transaction_is_proven_on_every_input() {
+        let [a, b, _] = cosigners();
+        let (_w, unsigned) = funded_2of3_group_psbt(1_000);
+        let mut done = sign(&sign(&unsigned, &a, all()).to_string(), &b, all());
+        finalize_psbt(&mut done).unwrap();
+        let good = done.extract_tx().unwrap();
+        prove_signed_tx(&unsigned, &serialize_hex(&good)).unwrap();
+        for bad_at in 0..3 {
+            let mut swapped = good.clone();
+            swapped.input[bad_at].witness = good.input[(bad_at + 1) % 3].witness.clone();
+            let hex = serialize_hex(&swapped);
+            verify_signed_blob(&unsigned, &hex).expect("shape and flag alone do not see it");
+            let e = prove_signed_tx(&unsigned, &hex).unwrap_err().to_string();
+            assert!(e.contains(&format!("input {bad_at}")) && e.contains("does not satisfy"), "{e}");
+
+            let mut missing = good.clone();
+            missing.input[bad_at].witness = Default::default();
+            assert!(prove_signed_tx(&unsigned, &serialize_hex(&missing)).is_err(), "input {bad_at} unsigned");
+        }
+        let mut fewer = good.clone();
+        fewer.input.pop();
+        let e = prove_signed_tx(&unsigned, &serialize_hex(&fewer)).unwrap_err().to_string();
+        assert!(e.contains("input count mismatch"), "{e}");
     }
 
     /// k = 1: a single-sig P2WPKH input signed by its device finalizes through the same

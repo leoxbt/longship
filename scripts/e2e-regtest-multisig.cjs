@@ -9,8 +9,11 @@
 //     three signer wallets (…-ms-{a,b,c}, blank, each importing the policy with its own tprv
 //     and the other two tpubs), a single-sig source wallet (…-ss-src) and a fourth key (…-key-d)
 //     outside the policy;
-//   - 5 multisig coins (--coins N) + 2 single-sig coins funded in one mined batch, so the plan
-//     MIXES sources (decision #20 item 5);
+//   - 5 multisig coins (--coins N) + 2 single-sig coins on addresses of their own, so the plan
+//     MIXES sources (decision #20 item 5), and three shared addresses (key-exposure): a multisig
+//     one with 3 coins, a multisig one and a single-sig one with 2 coins each that were spent
+//     from before. One address, one transaction: every coin of it is signed, merged, checked
+//     and sent together. Scenario 1 has "Send key-visible coins first" on, scenario 2 off;
 //   - import: the single-sig tpub through POST /wallets/old/import, the multisig through
 //     POST /wallets/old/import-multisig (scenario 1 pastes the multipath `<0;1>/*` form,
 //     scenario 2 the receive-only `/0/*` form — the change chain must come out as `/1/*`),
@@ -31,7 +34,10 @@
 //   - start, windows opened one at a time with /plan/reschedule, blocks mined, every tx
 //     confirmed on chain, the plan verified, the destination holding the planned outputs
 //     (= funded total − fees), and every tx's real vsize within the planned size (the fee
-//     rate paid is never under the planned rate).
+//     rate paid is never under the planned rate);
+//   - the BLOCKS, read with bitcoind only (scripts/fixtures/chain-audit.cjs): no transaction
+//     combines two addresses, each address left in one, key-visible ones first in scenario 1.
+//     The same reading of a bad history must find each of those faults first.
 //   A phase table prints at the end; the exit code is non-zero on any failed check.
 //
 //   --selftest-core   Core only, no longship binary: builds the 2-of-3 with three cosigner
@@ -60,6 +66,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
+const { chainAudit, keysShownIn, provesItCanFail } = require('./fixtures/chain-audit.cjs');
 
 // ---------- arguments & paths ----------
 const argv = process.argv.slice(2);
@@ -120,7 +127,7 @@ function cli(wallet, ...args) {
   let out;
   try {
     out = execFileSync(CLI, ['-regtest', `-datadir=${DATADIR}`, ...(wallet ? [`-rpcwallet=${wallet}`] : []), ...args.map(String)],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 }).trim();
   } catch (e) {
     throw new Error(redact(`bitcoin-cli ${args[0] === '-named' ? args[1] : args[0]}: ${(e.stderr || e.message || '').toString().trim().split('\n')[0]}`));
   }
@@ -215,14 +222,19 @@ const foreignPubkey = wallet => cli(wallet, 'getaddressinfo', cli(wallet, 'getne
 
 // ---------- PSBTs ----------
 const decode = psbt => cli(null, 'decodepsbt', psbt);
-const sigsOf = d => Object.keys(d.inputs[0].partial_signatures || {});
-const isFinal = d => !!d.inputs[0].final_scriptwitness;
+// The keys that signed the transaction: a signer signs every input or it has not signed.
+const sigsOf = d => {
+  const per = d.inputs.map(i => Object.keys(i.partial_signatures || {}));
+  if (per.some(keys => !sameSet(keys, per[0]))) throw new Error(`the inputs carry different signatures: ${per.map(k => k.length).join('/')}`);
+  return per[0];
+};
+const isFinal = d => d.inputs.every(i => !!i.final_scriptwitness);
 const processPsbt = (wallet, psbt, finalize) =>
   cli(wallet, '-named', 'walletprocesspsbt', `psbt=${psbt}`, 'sign=true', 'sighashtype=ALL', 'bip32derivs=true', `finalize=${finalize}`);
 // Binary edits Core will not make for us: a partial signature moved under a key outside the
 // policy ('foreign' — the pubkey of the first partial_sig record replaced), or a signature
 // with one bit of r flipped ('corrupt'; the DER framing stays valid). Same length either way,
-// so the record is edited in place. Every tx here spends one coin: the first input map is it.
+// so the record is edited in place, in the input map `at` (the first unless told).
 function readVarint(b, p) {
   const f = b[p];
   if (f < 0xfd) return [f, p + 1];
@@ -242,12 +254,12 @@ function readMap(b, p) {
     p += vlen;
   }
 }
-function tamperPartialSig(psbt, how, foreignPub) {
+function tamperPartialSig(psbt, how, foreignPub, at = 0) {
   const b = Buffer.from(psbt, 'base64');
   if (b.subarray(0, 5).toString('hex') !== '70736274ff') throw new Error('not a PSBT');
-  const [, afterGlobal] = readMap(b, 5);
-  const [input0] = readMap(b, afterGlobal);
-  const rec = input0.find(e => e.type === 0x02 && e.keyLen === 34);
+  let [input, next] = readMap(b, 5);
+  for (let i = 0; i <= at; i++) [input, next] = readMap(b, next);
+  const rec = input.find(e => e.type === 0x02 && e.keyLen === 34);
   if (!rec) throw new Error('no partial signature to tamper with');
   if (how === 'foreign') Buffer.from(foreignPub, 'hex').copy(b, rec.keyAt + 1);
   else b[rec.valAt + 10] ^= 0x01;
@@ -257,7 +269,10 @@ function tamperPartialSig(psbt, how, foreignPub) {
 // ---------- the longship server ----------
 let TOKEN, server, RUN;
 async function api(p, opts = {}) {
-  const r = await fetch(`http://127.0.0.1:${PORT}/api${p}`, { ...opts, headers: { 'x-longship-token': TOKEN, 'content-type': 'application/json', ...(opts.headers || {}) } });
+  // Every vault route wants the open vault session named (vault-and-scan-follow-ups 06): the
+  // generation /vault/status gives, read for each request so a lock, an open and a restart are followed.
+  const session = await fetch(`http://127.0.0.1:${PORT}/api/vault/status`, { headers: { 'x-longship-token': TOKEN } }).then(s => s.json()).catch(() => ({}));
+  const r = await fetch(`http://127.0.0.1:${PORT}/api${p}`, { ...opts, headers: { 'x-longship-token': TOKEN, 'x-longship-vault': String(session.generation), 'content-type': 'application/json', ...(opts.headers || {}) } });
   const text = await r.text();
   let body; try { body = JSON.parse(text); } catch { body = text; }
   if (!r.ok && !opts.allowError) throw new Error(`${opts.method || 'GET'} ${p} → ${r.status} ${typeof body === 'object' ? JSON.stringify(body) : body}`);
@@ -313,10 +328,13 @@ function walletTx(txid, wallets) {
 
 // ---------- scenarios ----------
 const SCENARIOS = [
-  { id: 1, name: '2-of-3 → single-sig', dest: 'single', sourceForm: 'multipath' },
-  { id: 2, name: '2-of-3 → new 2-of-3', dest: 'multisig', sourceForm: 'receive-only' },
+  { id: 1, name: '2-of-3 → single-sig', dest: 'single', sourceForm: 'multipath', visibleFirst: true, groupModes: ['union', 'finalized'] },
+  { id: 2, name: '2-of-3 → new 2-of-3', dest: 'multisig', sourceForm: 'receive-only', visibleFirst: false, groupModes: ['sequential', 'batch'] },
 ];
-// How each multisig tx is signed (index in plan order; the rest are 'sequential').
+// The addresses that hold several coins; `spent` ones are spent from before the plan.
+const SHARED = [{ kind: 'multisig', coins: 3, spent: false }, { kind: 'multisig', coins: 2, spent: true }, { kind: 'single', coins: 2, spent: true }];
+// How each multisig tx of one coin is signed (index in plan order; the rest are 'sequential');
+// those of a shared address are signed as the scenario's `groupModes` say, the 3-coin one first.
 const MODES = ['sequential', 'union', 'finalized', 'batch'];
 
 function coinAmounts(n, base) {
@@ -349,18 +367,41 @@ async function runScenario(sc) {
   check('the three signers derive the same policy', [msA, msB, msC].every(w => { const i = cli(w, 'getaddressinfo', recv0[0]); return i.ismine && i.solvable; }), `${A.fp}/${B.fp}/${C.fp} · multipath import ${multipathSupported() ? 'yes' : 'no (two chains)'}`);
   const msAmts = coinAmounts(COINS, 310_000), ssAmts = coinAmounts(SINGLE_COINS, 260_000);
   const msAddrs = deriveAddrs(keys, 0, 0, COINS - 1);
-  const pay = {}, fundedSats = new Map();
-  msAddrs.forEach((a, i) => { pay[a] = btc8(msAmts[i]); fundedSats.set(a, msAmts[i]); });
-  for (const s of ssAmts) { const a = cli(ssSrc, 'getnewaddress', '', 'bech32'); pay[a] = btc8(s); fundedSats.set(a, s); }
-  cli('miner', 'sendmany', '', JSON.stringify(pay));
+  const pay = {}, meant = new Map();   // address → the amounts paid to it
+  msAddrs.forEach((a, i) => { pay[a] = btc8(msAmts[i]); meant.set(a, [msAmts[i]]); });
+  for (const s of ssAmts) { const a = cli(ssSrc, 'getnewaddress', '', 'bech32'); pay[a] = btc8(s); meant.set(a, [s]); }
+  // The shared addresses: the multisig ones follow the single ones in the receive chain.
+  const sharedMs = deriveAddrs(keys, 0, COINS, COINS + 1);
+  const shared = SHARED.map((x, i) => ({ ...x, address: x.kind === 'multisig' ? sharedMs.shift() : cli(ssSrc, 'getnewaddress', '', 'bech32'), amounts: coinAmounts(x.coins, 420_000 + i * 230_000) }));
+  // First the ones whose key must show: one coin each, spent again with Core alone.
+  const spent = shared.filter(x => x.spent);
+  cli('miner', 'sendmany', '', JSON.stringify(Object.fromEntries(spent.map(x => [x.address, '0.00200000']))));
+  const fundedFrom = await mine(1), away = cli('miner', 'getnewaddress', '', 'bech32');
+  for (const x of spent) {
+    const w = x.kind === 'multisig' ? msA : ssSrc, [u] = cli(w, 'listunspent', 1, 9999999, JSON.stringify([x.address]));
+    let psbt = cli(w, '-named', 'walletcreatefundedpsbt', `inputs=${JSON.stringify([{ txid: u.txid, vout: u.vout }])}`, `outputs=${JSON.stringify([{ [away]: u.amount }])}`,
+      `options=${JSON.stringify({ add_inputs: false, subtractFeeFromOutputs: [0], fee_rate: 2 })}`).psbt;
+    for (const signer of x.kind === 'multisig' ? [msA, msB] : [ssSrc]) psbt = processPsbt(signer, psbt, false).psbt;
+    cli(null, 'sendrawtransaction', cli(null, 'finalizepsbt', psbt).hex);
+  }
   await mine(1);
+  must('nothing is left from before', cli(msA, 'listunspent', 0).length === 0 && cli(ssSrc, 'listunspent', 0).length === 0);
+  // Then every coin of the plan; Core pays an address once per transaction.
+  cli('miner', 'sendmany', '', JSON.stringify(pay));
+  for (let k = 0; k < 3; k++) cli('miner', 'sendmany', '', JSON.stringify(Object.fromEntries(shared.filter(x => k < x.coins).map(x => [x.address, btc8(x.amounts[k])]))));
+  for (const x of shared) meant.set(x.address, x.amounts);
+  const planFrom = (await mine(1)) + 1, addresses = [...meant.keys()];
   const msUnspent = cli(msA, 'listunspent'), ssUnspent = cli(ssSrc, 'listunspent');
-  const totalSats = [...fundedSats.values()].reduce((a, b) => a + b, 0);
-  must('funding confirmed: multisig + single-sig coins', msUnspent.length === COINS && ssUnspent.length === SINGLE_COINS,
+  const totalSats = [...meant.values()].flat().reduce((a, b) => a + b, 0);
+  const coinsOf = kind => shared.filter(x => x.kind === kind).reduce((a, x) => a + x.coins, 0);
+  must('funding confirmed: multisig + single-sig coins', msUnspent.length === COINS + coinsOf('multisig') && ssUnspent.length === SINGLE_COINS + coinsOf('single'),
     `${msUnspent.length} multisig + ${ssUnspent.length} single-sig, ${btc8(totalSats)} BTC`);
   const msOutpoints = new Set(msUnspent.map(u => `${u.txid}:${u.vout}`));
   const allOutpoints = new Set([...msOutpoints, ...ssUnspent.map(u => `${u.txid}:${u.vout}`)]);
-  const N = COINS + SINGLE_COINS;
+  const coinAt = new Map([...msUnspent, ...ssUnspent].map(u => [`${u.txid}:${u.vout}`, { address: u.address, sats: sats(u.amount) }]));
+  const visible = keysShownIn(cli, fundedFrom, planFrom - 1, addresses);
+  must('the blocks show a spend from exactly the addresses spent from', sameSet([...visible], spent.map(x => x.address)), `${visible.size} of ${addresses.length} addresses`);
+  const N = addresses.length, COINS_ALL = coinAt.size;
 
   // ---- longship: vault, connection ----
   setPhase(`${tag} vault`);
@@ -415,9 +456,10 @@ async function runScenario(sc) {
   // ---- sync ----
   setPhase(`${tag} sync`);
   const sync = await post('/wallets/old/sync');
-  check('sync finds every coin of both sources', sync.utxos === N && sync.total_sats === totalSats, `${sync.utxos} coins, ${btc8(sync.total_sats)} BTC`);
+  check('sync finds every coin of both sources', sync.utxos === COINS_ALL && sync.total_sats === totalSats, `${sync.utxos} coins, ${btc8(sync.total_sats)} BTC`);
   const utxos = await api('/wallets/old/utxos');
-  check('API coins match bitcoin-cli listunspent', utxos.length === N && utxos.every(u => allOutpoints.has(u.outpoint) && fundedSats.get(u.address) === u.amount_sats), `${utxos.length} outpoints`);
+  check('API coins match bitcoin-cli listunspent', utxos.length === COINS_ALL && utxos.every(u => coinAt.get(u.outpoint)?.address === u.address && coinAt.get(u.outpoint).sats === u.amount_sats), `${utxos.length} outpoints`);
+  check('each coin\'s key exposure is what the blocks show', utxos.every(u => u.key_visible === visible.has(u.address)), `${utxos.filter(u => u.key_visible).length} visible, ${utxos.filter(u => u.key_visible === false).length} hidden`);
 
   // ---- destination ----
   setPhase(`${tag} destination`);
@@ -435,13 +477,21 @@ async function runScenario(sc) {
   setPhase(`${tag} plan`);
   // An explicit band, as the UI sends one: regtest electrs has no fee estimate, and a fixed
   // band is also what the vsize check below divides by.
-  const gen = await post('/plan/generate', { dial: 2, fee_range_sat_per_vb: [2, 4] });
+  const gen = await post('/plan/generate', { dial: 2, fee_range_sat_per_vb: [2, 4], key_visible_first: sc.visibleFirst });
   const detail = await api('/plan/detail');
-  must('one transaction per coin, both kinds', detail.tx_count === N && detail.txs.every(t => t.inputs.length === 1) && sameSet(detail.txs.map(t => t.inputs[0].outpoint), [...allOutpoints]),
+  const addressesOf = t => [...new Set(t.inputs.map(i => coinAt.get(i.outpoint)?.address))];
+  must('one transaction per address with every coin on it, both kinds', detail.tx_count === N && detail.txs.every(t => { const a = addressesOf(t); return a.length === 1 && t.inputs.length === meant.get(a[0])?.length; })
+    && sameSet(detail.txs.flatMap(t => t.inputs.map(i => i.outpoint)), [...allOutpoints]),
     `${detail.tx_count} txs · skipped ${JSON.stringify(gen.skipped || gen.skipped_coins || null)}`);
   await post('/plan/review');
   const kindOf = new Map(detail.txs.map(t => [t.id, msOutpoints.has(t.inputs[0].outpoint) ? 'multisig' : 'single']));
-  const msIds = detail.txs.filter(t => kindOf.get(t.id) === 'multisig').map(t => t.id);
+  check('the plan keeps the switch', detail.key_visible_first === sc.visibleFirst, String(detail.key_visible_first));
+  // The multisig sends of one coin in plan order, then those of the shared addresses.
+  const inputsOf = new Map(detail.txs.map(t => [t.id, t.inputs.length]));
+  const msAll = detail.txs.filter(t => kindOf.get(t.id) === 'multisig').map(t => t.id);
+  const msOne = msAll.filter(id => inputsOf.get(id) === 1), msShared = msAll.filter(id => inputsOf.get(id) > 1).sort((a, b) => inputsOf.get(b) - inputsOf.get(a));
+  must('both shared multisig addresses are one send each', msShared.map(id => inputsOf.get(id)).join() === '3,2', msShared.map(id => `#${id} ${inputsOf.get(id)} inputs`).join(', '));
+  const msIds = [...msOne, ...msShared];
   const ssIds = detail.txs.filter(t => kindOf.get(t.id) === 'single').map(t => t.id);
 
   // ---- build ----
@@ -457,6 +507,8 @@ async function runScenario(sc) {
   const unsignedOf = new Map();
   for (const id of [...msIds, ...ssIds]) unsignedOf.set(id, (await api(`/txs/${id}/psbt`)).psbt);
   {
+    const g = decode(unsignedOf.get(msShared[0]));
+    check('multisig PSBT of 3 coins: each input has its witness script, key origins and utxo forms', g.inputs.length === 3 && g.inputs.every(i => !!i.witness_script && (i.bip32_derivs || []).length === N_KEYS && !!i.witness_utxo && !!i.non_witness_utxo), `${g.inputs.length} inputs`);
     const d = decode(unsignedOf.get(msIds[0])), in0 = d.inputs[0];
     check('multisig PSBT: witness script, all 3 key origins, both utxo forms', !!in0.witness_script && (in0.bip32_derivs || []).length === N_KEYS && !!in0.witness_utxo && !!in0.non_witness_utxo,
       `witness_script ${!!in0.witness_script} · bip32_derivs ${(in0.bip32_derivs || []).length} · witness_utxo ${!!in0.witness_utxo} · non_witness_utxo ${!!in0.non_witness_utxo}`);
@@ -483,6 +535,13 @@ async function runScenario(sc) {
   check('a PSBT run through a 4th wallet (no signature of the policy) advances nothing', r.status >= 400 || r.body.signatures?.have === 0, `${r.status} ${errText(r)}`);
   r = await postFull(`/txs/${Y}/submit-signed`, { psbt: tamperPartialSig(ySigned, 'corrupt') });
   check('a signature that does not verify → refused', r.status >= 400 && r.status < 500, `${r.status} ${errText(r)}`);
+  {
+    // The same on a send of several coins: one bad signature on its LAST input is enough.
+    const G = msShared[0], gSigned = processPsbt(msA, unsignedOf.get(G), false).psbt;
+    r = await postFull(`/txs/${G}/submit-signed`, { psbt: tamperPartialSig(gSigned, 'corrupt', null, 2) });
+    const g = decode((await api(`/txs/${G}/psbt`)).psbt), gRow = (await api('/txs')).find(t => t.id === G);
+    check('3 coins, the last input\'s signature does not verify → refused, nothing merged', r.status >= 400 && r.status < 500 && gRow.signatures?.have === 0 && sigsOf(g).length === 0, `${r.status} ${errText(r)}`);
+  }
   txs = await api('/txs');
   const yRow = txs.find(t => t.id === Y);
   check('nothing merged by the refusals', yRow.state === 'awaiting_signature' && yRow.signatures?.have === 0 && (dy => sigsOf(dy).length === 0 && !isFinal(dy) && dy.tx.txid === decode(unsignedOf.get(Y)).tx.txid)(decode((await api(`/txs/${Y}/psbt`)).psbt)), `${yRow.state} ${JSON.stringify(yRow.signatures)}`);
@@ -496,7 +555,7 @@ async function runScenario(sc) {
   const signedOk = (res, id) => res.state === 'signed' && res.signatures?.have === K && res.signatures?.need === K && res.expected_txid === decode(unsignedOf.get(id)).tx.txid;
   let partialSubmits = 0;
   for (const [i, id] of msIds.entries()) {
-    const mode = MODES[i] || 'sequential';
+    const mode = i < msOne.length ? MODES[i] || 'sequential' : sc.groupModes[i - msOne.length];
     const p0 = unsignedOf.get(id);
     const sa = processPsbt(msA, p0, false);
     if (!check(`#${id} ${mode}: ms-a adds one partial signature`, !sa.complete && sigsOf(decode(sa.psbt)).length === 1 && !isFinal(decode(sa.psbt)))) continue;
@@ -550,8 +609,11 @@ async function runScenario(sc) {
   // ---- start, send, confirm ----
   setPhase(`${tag} send + confirm`);
   await post('/plan/start');
-  let remaining = txs.map(t => t.id), sentN = 0;
+  let remaining = txs.map(t => t.id), sentN = 0, visibleLeft = sc.visibleFirst;
+  const keyVisibleLeft = () => [msA, ssSrc].some(w => cli(w, 'listunspent', 0, 9999999, JSON.stringify([...visible])).length);
   while (remaining.length) {
+    // One block between the two parts, so the blocks alone show which part went first.
+    if (visibleLeft && !keyVisibleLeft()) { await mine(1); visibleLeft = false; }
     const id = await openOneWindow();
     await waitSent(id);
     sentN++;
@@ -559,11 +621,21 @@ async function runScenario(sc) {
     remaining = (await api('/txs')).filter(x => x.state === 'signed').map(x => x.id);
     log(`  sent ${sentN}/${N} · ${remaining.length} left`);
   }
-  await mine(1);
+  const finalHeight = await mine(1);
   await until(async () => (await journey()).txs.every(t => t.state === 'confirmed'), 'every transaction to confirm', 60000);
   const jAll = await journey();
   const oldWallets = [msA, ssSrc];
   check('every tx confirmed where bitcoind says', jAll.txs.every(t => { const w = walletTx(t.txid, oldWallets); return w && w.confirmations >= 1 && w.blockheight === t.block?.height; }), `${jAll.txs.length} txs`);
+
+  // ---- what the blocks say, without asking longship ----
+  setPhase(`${tag} the chain itself`);
+  const audit = chainAudit({ cli, addresses, fundedFrom, planFrom, to: finalHeight, visibleFirst: sc.visibleFirst });
+  const kinds = k => audit.faults.filter(f => f.kind === k).map(f => f.detail).join('; ');
+  check('the blocks hold one spend per address', audit.sends.length === N && !kinds('not-sent') && !kinds('address-split'), kinds('not-sent') || kinds('address-split') || `${audit.sends.length} transactions`);
+  check('no transaction combines two addresses', !kinds('combined'), kinds('combined') || `inputs ${audit.sends.map(x => x.outpoints.length).join(',')}`);
+  check('every coin of the plan is spent in them', sameSet(audit.sends.flatMap(x => x.outpoints), [...allOutpoints]), `${COINS_ALL} coins`);
+  const heights = v => audit.sends.filter(x => audit.visible.has(x.addresses[0]) === v).map(x => x.height).join(',');
+  if (sc.visibleFirst) check('key-visible coins went first', !kinds('order'), kinds('order') || `key-visible in blocks ${heights(true)}; then ${heights(false)}`);
 
   // ---- outcome ----
   setPhase(`${tag} verified`);
@@ -601,7 +673,7 @@ async function runScenario(sc) {
   setPhase(`${tag} privacy`);
   const diag = await api('/events/export/diagnostic', { allowError: true });
   const diagText = typeof diag === 'string' ? diag : JSON.stringify(diag);
-  const secrets = [...keys.map(c => c.tpub), ...msAddrs, ...detailEnd.txs.map(t => t.txid)];
+  const secrets = [...keys.map(c => c.tpub), ...addresses, ...detailEnd.txs.map(t => t.txid)];
   check('diagnostic export carries no cosigner xpub, address or txid', diagText.length > 0 && !secrets.some(s => diagText.includes(s)), `${diagText.length} chars`);
   if (!KEEP_SERVER) await stopServer();
 }
@@ -668,7 +740,7 @@ async function selftestCore() {
 }
 
 async function main() {
-  log(SELFTEST ? `Core selftest on regtest · wallets e2e-msst-${STAMP}-*` : `live multisig-source run on regtest · ${COINS}+${SINGLE_COINS} coins · port ${PORT} · heartbeat ${TICK}s · wallets e2e-ms-${STAMP}-*`);
+  log(SELFTEST ? `Core selftest on regtest · wallets e2e-msst-${STAMP}-*` : `live multisig-source run on regtest · ${COINS}+${SINGLE_COINS} coins alone and ${SHARED.reduce((a, x) => a + x.coins, 0)} on ${SHARED.length} shared addresses · port ${PORT} · heartbeat ${TICK}s · wallets e2e-ms-${STAMP}-*`);
   fs.rmSync(OUT, { recursive: true, force: true });
   fs.mkdirSync(OUT, { recursive: true });
   setPhase('preflight');
@@ -680,6 +752,11 @@ async function main() {
   mineTo = cli('miner', 'getnewaddress');
   if (SELFTEST) return selftestCore();
   must('longship binary present', fs.existsSync(BIN), BIN + ' (cargo build -p longship)');
+  setPhase('chain checks can fail');
+  created.push(`e2e-ms-${STAMP}-control`);
+  const bad = await provesItCanFail({ cli, wallet: `e2e-ms-${STAMP}-control`, mine });
+  check('a bad history is caught: combined, split, out of order, not sent', bad.on.join() === 'address-split,combined,not-sent,order', bad.on.join(' · '));
+  check('the order counts only for a plan that promises it', bad.off.join() === 'address-split,combined,not-sent', bad.off.join(' · '));
   for (const sc of SCENARIOS) {
     if (ONLY && String(sc.id) !== ONLY) continue;
     log(`---- scenario ${sc.id}: ${sc.name} (source pasted ${sc.sourceForm}) ----`);
