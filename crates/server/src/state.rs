@@ -1988,8 +1988,8 @@ impl AppState {
 
     /// The first line of every session in the audit trail (D92): which build opened the
     /// vault and under which sending configuration — what a reader of an exported log needs
-    /// before any send event makes sense. A `vault.opened` with no `vault.locked` before it
-    /// means the previous session ended without a lock (the process stopped). Called on
+    /// before any send event makes sense. A `vault.opened` with no `vault.locked` or
+    /// `app.stopped` ([`Self::log_stopped`]) before it means the previous session was cut off. Called on
     /// every install, and by [`crate::run`] for a vault the process booted with (`--db`).
     pub(crate) fn log_vault_opened(&self) {
         let cs = self.chain_settings();
@@ -2013,7 +2013,7 @@ impl AppState {
         };
         let detail = format!(
             "app={} build={} network={} scheduler={scheduler} send_via={} send_over_tor={tor} newnym={newnym} \
-             read_via={reads} failed_opens_before={}",
+             read_via={reads} failed_opens_before={} stops=logged",
             env!("CARGO_PKG_VERSION"),
             build_stamp().unwrap_or_else(|| "unknown".into()),
             format!("{:?}", self.network()).to_lowercase(),
@@ -2029,6 +2029,18 @@ impl AppState {
                 [detail],
             );
         }
+    }
+
+    /// The process was asked to stop (D194): the open vault's last line says so, so a later
+    /// reader can tell a stop from a crash. The vault is not locked: its saved key stays, and
+    /// a plan that was sending goes on after the restart (D123).
+    pub(crate) fn log_stopped(&self) {
+        let Ok(store) = self.store_guard() else { return };
+        crate::trail::flush_into(self, &store, unix_now(), true);
+        let _ = store.conn().execute(
+            "INSERT INTO events (kind, detail) VALUES ('app.stopped', ?1)",
+            ["the app was asked to stop (by the system, StartOS, Docker or Ctrl-C)"],
+        );
     }
 
     /// Crash recovery, run every time a store becomes live (audit §7 note 18): a crash right

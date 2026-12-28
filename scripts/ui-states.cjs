@@ -2756,6 +2756,7 @@ async function runJob(browser, job) {
     beforeUnlock = null,
     initScript = null,
     listless = false, // the page cannot read the vault list
+    fakeClock = false, // the browser's clock and timers are the job's to move
   }) => {
     const subFx = scenario(scenarioName, { now: NOW, ...scenarioOpts, ...(fail ? { fail } : {}) });
     if (mutateFx) mutateFx(subFx);
@@ -2765,6 +2766,7 @@ async function runJob(browser, job) {
     await attachRoutes(subCtx, { fx: subFx, delays, session, getUnlocked: () => subUnlocked, setUnlocked: v => { subUnlocked = v; }, trackFonts: false });
     if (initScript) await subCtx.addInitScript(initScript);
     const subPage = await subCtx.newPage();
+    if (fakeClock) await subPage.clock.install();
     const errLabel = label || scenarioName;
     subPage.on('pageerror', e => pageErrors.push(`${errLabel}: ${e.message}`));
     subPage.on('console', m => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) consoleErrors.push(`${errLabel}: ${m.text()}`); });
@@ -7009,6 +7011,83 @@ async function runJob(browser, job) {
         await page.clock.fastForward(60000);
         await page.evaluate(() => new Promise(done => requestAnimationFrame(done)));
         eq(tests.length, 4, `${where}: the first try and three retries, then none`);
+      }
+      // D193: a page whose token the server no longer takes asks for a new one and stops asking the
+      // server: its timers stay quiet, and a press brings the question back without a request.
+      if (job.checkDeadToken && screen === 'overview') {
+        const where = 'dead token';
+        const { subCtx, subPage: p } = await openSubPage({ label: job.id, fakeClock: true, autoUnlock: true, mutateFx: f => {
+          f.routes['/api/settings/price'] = () => ({ mode: 'fetch', source_label: 'host', configured: true });
+          f.routes['/api/price'] = () => ({ usd: 100000, mode: 'fetch', source: 'host', at: NOW });
+        } });
+        try {
+          const asked = [];
+          const settle = () => p.evaluate(() => new Promise(done => { const c = new MessageChannel(); let n = 20; c.port1.onmessage = () => (--n ? c.port2.postMessage(0) : done()); c.port2.postMessage(0); }));
+          const pass = async (ms, times) => { for (let i = 0; i < times; i++) { await p.clock.fastForward(ms); await settle(); } };
+          p.on('request', q => { const u = new URL(q.url()); if (u.pathname.startsWith('/api/')) asked.push(u.pathname); });
+          await p.waitForFunction(() => liveTimer && priceTimer, null, { timeout: 5000 }); // loaded: both timers run
+          await settle(); asked.length = 0;
+          await pass(15000, 1);
+          check(asked.includes('/api/engine/status'), `${where}: a page that is let in asks for its status (${asked})`);
+          await pass(600000, 1);
+          check(asked.includes('/api/price'), `${where}: and for the price (${asked})`);
+          await p.route('**/api/**', r => r.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"missing or invalid X-Longship-Token header"}' }));
+          await pass(15000, 1);
+          await p.waitForSelector('#dlg-in', { timeout: 5000 });
+          await settle();
+          asked.length = 0;
+          await pass(15000, 4); await pass(600000, 3);
+          same(asked, [], `${where}: nothing is asked while the page waits for a token`);
+          await p.locator('#dlg-no').click();
+          await pass(15000, 4); await pass(600000, 3);
+          same(asked, [], `${where}: nor after the question was closed`);
+          eq(await p.locator('#dlg-in').count(), 0, `${where}: and no timer opens it again`);
+          await p.locator('#nav .nv[data-s="activity"]').click();
+          await p.waitForSelector('#dlg-in', { timeout: 5000 }).catch(() => { throw new Failure(`${where}: a press asks for the token again`); });
+          same(asked, [], `${where}: without a request`);
+          await p.locator('#dlg-no').click();
+          // The downloads do not go through the page's request function.
+          for (const name of ['exportLabels()', "downloadBackup(null,'activity-export-status')"]) {
+            await p.evaluate(call => { (0, eval)(call); }, name);
+            await p.waitForSelector('#dlg-in', { timeout: 5000 }).catch(() => { throw new Failure(`${where}: ${name} asks for the token again`); });
+            same(asked, [], `${where}: ${name} sends no request`);
+            await p.locator('#dlg-no').click();
+            await settle();
+          }
+          // Coming back to the tab is no press.
+          await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+          await settle();
+          eq(await p.locator('#dlg-in').count(), 0, `${where}: coming back to the tab opens no question`);
+        } finally { await subCtx.close(); }
+      }
+      // The same with a server search on screen: its own timer stops too.
+      if (job.checkDeadTokenSearch && screen === 'overview') {
+        const where = 'dead token during a server search';
+        const { subCtx, subPage: p } = await openSubPage({ label: job.id, fakeClock: true, autoUnlock: true });
+        try {
+          await p.waitForFunction(() => liveTimer, null, { timeout: 5000 });
+          await p.route('**/api/**', r => r.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"missing or invalid X-Longship-Token header"}' }));
+          await p.evaluate(() => watchDiscovery());
+          await p.clock.fastForward(2500);
+          await p.waitForSelector('#dlg-in', { timeout: 5000 });
+          eq(await p.evaluate(() => discoveryPoll), null, `${where}: the search is no longer watched`);
+        } finally { await subCtx.close(); }
+      }
+      // The vault list: Open with a dead token asks for the token, a wrong password does not.
+      if (job.checkDeadTokenOpen && screen === 'welcome') {
+        const where = 'dead token at the vault list';
+        for (const dead of [false, true]) {
+          const { subCtx, subPage: p } = await openSubPage({ label: job.id });
+          try {
+            await p.route('**/api/vault/open', r => r.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: dead ? 'missing or invalid X-Longship-Token header' : 'wrong password' }) }));
+            if (dead) await p.route('**/api/vault/status', r => r.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"missing or invalid X-Longship-Token header"}' }));
+            const checked = p.waitForResponse(r => r.url().endsWith('/api/vault/status'), { timeout: 5000 });
+            await p.evaluate(() => { api('/vault/open', { method: 'POST', body: '{}' }).catch(() => {}); });
+            await checked;
+            if (dead) await p.waitForSelector('#dlg-in', { timeout: 5000 }).catch(() => { throw new Failure(`${where}: the token is asked for`); });
+            else eq(await p.evaluate(() => [tokenRefused, tokenPromptOpen].join()), 'false,false', `${where}: a wrong password does not cost the tab its token`);
+          } finally { await subCtx.close(); }
+        }
       }
       // first-box-run 09: Save & test as a list of checks: testing, works and failed.
       if (job.checkConnChecklist && screen === 'connection') {
@@ -11936,6 +12015,9 @@ function buildJobs() {
       ],
     });
     jobs.push({ id: 'connection-detect-same-server', fx: fxSameServer, context: { colorScheme: 'dark' }, checkDetectSameServer: true, screens: ['welcome', 'overview', 'connection'] });
+    jobs.push({ id: 'dead-token-stays-quiet', fx: scenario('running-mixed', { now: NOW }), context: { colorScheme: 'dark' }, checkDeadToken: true, screens: ['welcome', 'overview'] });
+    jobs.push({ id: 'dead-token-stops-search', fx: scenario('running-mixed', { now: NOW }), context: { colorScheme: 'dark' }, checkDeadTokenSearch: true, screens: ['welcome', 'overview'] });
+    jobs.push({ id: 'dead-token-at-the-vault-list', fx: scenario('running-mixed', { now: NOW }), context: { colorScheme: 'dark' }, checkDeadTokenOpen: true, screens: ['welcome'] });
     const fxStalePage = scenario('running-mixed', { now: NOW, detectCandidates: threeCandidates, detectTried: threeTried });
     jobs.push({ id: 'connection-detect-stale-page', fx: fxStalePage, context: { colorScheme: 'dark' }, checkDetectStalePage: true, screens: ['welcome', 'overview', 'connection'] });
     const fxSaveFailure = scenario('running-mixed', { now: NOW, detectCandidates: threeCandidates, detectTried: threeTried });

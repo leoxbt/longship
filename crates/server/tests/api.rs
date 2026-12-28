@@ -9477,6 +9477,93 @@ async fn diagnostic_export_keeps_the_errors_and_leaves_the_migration_out() {
     assert!(full.contains(&txid) && full.contains("mode=diagnostic"));
 }
 
+/// D192: the diagnostic log does not say how many transactions the migration has. Two vaults
+/// that differ only in that number give the same file: the send checks, the broadcast
+/// server's contacts, the page's messages and the scheduler's lines.
+#[tokio::test]
+async fn the_diagnostic_log_does_not_count_the_migration() {
+    async fn shared(sends: usize) -> serde_json::Value {
+        let (base, tok, state, _dir) = start_offline().await;
+        let t0: i64 = 1_791_305_572;
+        {
+            let s = state.store_guard().unwrap();
+            let add = |kind: &str, detail: String| {
+                s.conn().execute("INSERT INTO events (kind, detail, created_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![kind, detail, t0]).unwrap();
+            };
+            for id in 1..=sends {
+                // To one pool server each time, without Tor and outside its window: every check fails.
+                add("tx.broadcast", format!("id={id} txid={id:064x} via=pool.onion:50001 via_kind=pool tor=no own_circuit=no sent_at={} \
+                    since_prev_send=60 window={}..{} trigger=heartbeat failures_before=0", t0 + 900, t0, t0 + 60));
+            }
+            let ids: Vec<usize> = (1..=sends).collect();
+            add("ui.error_shown", format!("Trezor batch: {sends} signed & held, 1 failed"));
+            add("ui.error_shown", format!("stopped after tx #{sends} — {sends} signed & held"));
+            add("api.refused", format!("POST /api/txs/build-all status=409 ms=7 error={sends} transactions are already signed (os error 11)"));
+            add("scheduler.backlog", format!("{sends} txs due; sending 1 per beat — catch-up paced to preserve the stagger"));
+            add("scheduler.broadcast_paced", format!("due={sends} wait_secs=30 — nothing sent this beat"));
+            add("scheduler.broadcast_failures", format!("marked_failed={ids:?} strikes={sends}"));
+            add("log.warn", format!("[server::scheduler] signed txs past their broadcast window ids={ids:?} · seen 3 times"));
+            // Warnings that count in a field, and one that names the last row.
+            for field in ["skipped", "due", "rows", "reorged", "conflicted", "contested", "planned_tx_id"] {
+                add("log.warn", format!("[server::scheduler] something about the sends {field}={sends}"));
+            }
+            add("plan.redraw", format!("plan_id=2 dial=balanced coins={sends} new_plan_id=3 — replaced before Start"));
+            for _ in 0..sends {
+                add("engine.tick", "broadcasted=1 deferred=0 rotated=true circuit=\"new\"".into());
+            }
+            add("app.digest", format!("since={t0} until={} beats=60 beats_failed=0 | pool.onion:50001 tor ok={sends} failed=1", t0 + 3_600));
+        }
+        api_get(&base, &tok, "events/export/diagnostic").await
+    }
+    /// What was seeded above, without what the running app adds (its own session and digest).
+    fn seeded(doc: &serde_json::Value) -> serde_json::Value {
+        let kinds = ["ui.error_shown", "api.refused", "scheduler.backlog", "scheduler.broadcast_paced", "scheduler.broadcast_failures", "log.warn", "tx.broadcast",
+            "plan.redraw", "engine.tick"];
+        let of = |rows: &serde_json::Value| -> Vec<serde_json::Value> {
+            rows.as_array().unwrap().iter()
+                .filter(|r| kinds.contains(&r["kind"].as_str().unwrap()) || r["detail"].as_str().unwrap().contains("onion-01"))
+                .cloned().collect()
+        };
+        let contacts: Vec<&serde_json::Value> = doc["network_contacts"].as_array().unwrap().iter().filter(|c| c["server"] == "onion-01").collect();
+        serde_json::json!({ "checks": doc["checks"], "attention": of(&doc["attention"]["items"]), "events": of(&doc["events"]), "contacts": contacts })
+    }
+    let (seven, twelve) = (seeded(&shared(7).await), seeded(&shared(12).await));
+    assert_eq!(seven, twelve);
+    // A list too long for one line is cut before its end: it still loses its members.
+    assert_eq!(seven, seeded(&shared(400).await));
+
+    // What it still says: which checks failed, and for some sends or all of them.
+    assert_eq!(seven["checks"]["sends_not_over_tor"], "all");
+    assert_eq!(seven["checks"]["first_sends_outside_window"], "all");
+    assert_eq!(seven["checks"]["same_server_twice_in_a_row"], "some");
+    assert_eq!(seven["checks"]["sends_without_route_recorded"], "none");
+    let text = seven.to_string();
+    for kept in ["Trezor batch: <n> signed & held, <n> failed", "status=409 ms=7", "(os error 11)", "seen 3 times",
+                 "onion-01 tor failed=1", "at least one send was sent outside its window"] {
+        assert!(text.contains(kept), "{kept}: {text}");
+    }
+    assert_eq!(seven["contacts"][0]["connections_failed"], 1);
+}
+
+/// D192: a send by the node's own private broadcast is not counted as one that missed Tor
+/// (D119 judges it nowhere else either); the file says that is how the sends went.
+#[tokio::test]
+async fn the_diagnostic_log_does_not_blame_a_private_broadcast_for_missing_tor() {
+    let (base, tok, state, _dir) = start_offline().await;
+    {
+        let s = state.store_guard().unwrap();
+        for id in 1..=3 {
+            s.conn().execute("INSERT INTO events (kind, detail) VALUES ('tx.broadcast', ?1)", [format!(
+                "id={id} txid={id:064x} via=127.0.0.1:1 via_kind=node private_broadcast=declared tor=no own_circuit=no sent_at=150 window=100..200")]).unwrap();
+        }
+    }
+    let checks = api_get(&base, &tok, "events/export/diagnostic").await["checks"].clone();
+    assert_eq!(checks["sends_by_private_broadcast"], "all");
+    assert_eq!(checks["sends_not_over_tor"], "none");
+    assert_eq!(checks["sends_without_own_circuit_request"], "none");
+}
+
 /// D113, by hand: run a real exported activity log through the diagnostic filter and look
 /// at what would be shared. `LONGSHIP_DIAG_SAMPLE=<full export.json>` (stays on this
 /// machine); the result is written next to it as `<name>.diagnostic.json`.

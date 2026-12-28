@@ -360,7 +360,34 @@ pub(crate) const DOCKER_NEW_LINK_TEXT: &str = "Every restart of longship makes a
 pub(crate) const DOCKER_CONTINUE_OFF_TEXT: &str = "Automatic continue is off: after a restart of longship or of this computer, nothing is sent until you open the vault again with its password. Sends that came due meanwhile move forward together, with the gaps between them kept. To let a plan go on by itself, see the line for it, and its risk, in <code>compose.yaml</code>.";
 pub(crate) const DOCKER_CONTINUE_ON_TEXT: &str = "Automatic continue is on: after a restart of longship or of this computer, a vault whose plan was sending opens again by itself, locked, and the plan goes on. The cost: while a plan sends, the vault’s key is saved beside the vault, so whoever takes this computer or its disk can open that vault, read it, and send the signed transactions that still wait, all at once. They cannot move your coins anywhere else. The key is removed when the plan finishes, when it is paused, or when the vault is closed or erased, and a downloaded backup never holds it.";
 
-/// Run the server on `bind:port`. Blocks until shutdown.
+/// How long a stop waits for its line in the vault's log. Docker kills after 10 s.
+const STOP_LINE_WAIT: Duration = Duration::from_secs(5);
+
+/// Resolves when the process is asked to stop: SIGTERM (StartOS, Docker, the system) or
+/// Ctrl-C. A signal that cannot be listened for keeps its default, which ends the process.
+/// It listens from the call on, not from the first wait: a stop asked for in between is not lost.
+fn asked_to_stop() -> impl std::future::Future<Output = ()> {
+    #[cfg(unix)]
+    let signals = {
+        use tokio::signal::unix::{signal, SignalKind};
+        signal(SignalKind::terminate()).and_then(|term| Ok((term, signal(SignalKind::interrupt())?)))
+    };
+    async move {
+        #[cfg(unix)]
+        match signals {
+            Ok((mut term, mut int)) => tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} },
+            Err(_) => std::future::pending().await,
+        }
+        #[cfg(not(unix))]
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Run the server on `bind:port`. Returns when the process is asked to stop: the caller then
+/// ends it at once. A beat in the middle of its work is cut as by a kill, and the durable
+/// leases resolve it on the next start (crates/engine).
 ///
 /// The token URL is printed ONLY when stdout is a terminal. Redirected stdout (a launcher's
 /// log file, a process manager's journal) persists with the capturer's permissions and
@@ -386,6 +413,11 @@ pub async fn run(
     port: u16,
     tick: Option<Duration>,
 ) -> std::io::Result<()> {
+    // Both before a session starts in the vault's log (D194): a port that is taken must not
+    // leave one behind, and a stop during the start must end it with its line.
+    let addr = SocketAddr::from((bind, port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let stop = asked_to_stop();
     if let Some(interval) = tick {
         scheduler::spawn(state.clone(), interval);
         println!(
@@ -404,10 +436,9 @@ pub async fn run(
         state.log_vault_opened();
     }
     // D123: the vault whose plan was sending when the process last stopped opens by itself,
-    // screen-locked, BEFORE the listener exists — no request ever sees it unlocked.
+    // screen-locked, BEFORE a request is answered — none ever sees it unlocked.
     resume::resume_after_restart(&state).await;
     let app = build_router(state.clone());
-    let addr = SocketAddr::from((bind, port));
     if !bind.is_loopback() && !state.is_docker() {
         eprintln!(
             "\n  ⚠ WARNING: binding {bind} (not localhost). Do this ONLY behind a TLS/Tor \
@@ -415,7 +446,6 @@ pub async fn run(
              API call in cleartext.\n"
         );
     }
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     let host = if bind.is_loopback() { "127.0.0.1".to_string() } else { bind.to_string() };
     tracing::info!(%addr, "longship server listening");
     // The fragment token is the ONLY gate on this API — print it only where a human is
@@ -435,5 +465,19 @@ pub async fn run(
              --token-file PATH to get it, or run from a terminal.)\n"
         );
     }
-    axum::serve(listener, app).await
+    tokio::select! {
+        served = axum::serve(listener, app) => served,
+        () = stop => {
+            // In its own thread and with a limit: a beat can hold the store, and whoever asked
+            // kills the process when it takes long. The line is then missing, nothing else.
+            let (done, written) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                state.log_stopped();
+                let _ = done.send(());
+            });
+            let _ = tokio::time::timeout(STOP_LINE_WAIT, written).await;
+            tracing::info!("longship was asked to stop");
+            Ok(())
+        }
+    }
 }

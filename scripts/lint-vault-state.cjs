@@ -39,6 +39,7 @@ const path = require('node:path');
 const PAGE_OWN = {
   tok: 'the access token of this tab',
   tokenPromptOpen: 'whether the token dialog is open',
+  tokenRefused: 'whether the server refused the token of this tab; only a reload brings another',
   uiReported: 'script errors already reported, so one is not reported twice',
   uiReportCount: 'how many script errors were reported in this window of time',
   uiReportWindow: 'when that window of time began',

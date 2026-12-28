@@ -18,6 +18,9 @@
 //! - **No wall-clock time anywhere.** Times are offsets from the vault's first event, to the
 //!   minute. A failed send attempt sits seconds before the send that worked; with a date on
 //!   it, anyone holding the network's first-seen times could match it to a transaction.
+//! - **No number of transactions** (D192). Lines that speak about the migration ([`counts_sends`])
+//!   lose their counts, a list of row numbers loses its members, and a broadcast server its
+//!   number of connections: one send is one connection.
 //! - **A last check on the whole document** ([`leaks`]) refuses the download if a txid-length
 //!   hex run, an onion address, an address, an extended key or the vault's name survived.
 
@@ -28,13 +31,13 @@ pub(crate) const KEEP: &[&str] = &[
     // The app's own errors and warnings, what it refused or failed, what the page hit.
     "log.error", "log.warn", "api.refused", "api.failed", "ui.error", "ui.error_shown",
     // Sessions and the heartbeat.
-    "vault.opened", "vault.locked", "vault.log_exported", "vault.backup_downloaded", "app.digest",
+    "app.stopped", "vault.opened", "vault.locked", "vault.log_exported", "vault.backup_downloaded", "app.digest",
     // D122: the screen locked while the plan sends in the background, and opened again.
     "vault.screen_locked", "vault.screen_unlocked",
     // D123: the key saved on the box so the plan keeps sending after a restart, and the
     // vault opening by itself after one.
     "vault.resume_key_saved", "vault.resume_key_removed", "vault.resumed_after_restart",
-    "engine.paused", "engine.resumed", "engine.pause_restored", "engine.tick", "engine.tick_refused",
+    "engine.paused", "engine.resumed", "engine.pause_restored", "engine.tick_refused",
     "engine.recovered_building",
     "scheduler.backend_unreachable", "scheduler.backend_restored", "scheduler.downtime",
     "scheduler.catch_up", "scheduler.backlog", "scheduler.broadcast_paced",
@@ -97,6 +100,8 @@ const LEFT_OUT: &[&str] = &[
     "plan.generated", "plan.reviewed", "plan.started", "plan.rescheduled", "plan.repaced", "plan.selection",
     "plan.whole_coins", "plan.dust_skipped", "plan.stale_addresses_skipped",
     "plan.unconfirmed_skipped", "plan.address_split", "plan.verified", "plan.complete", "plan.completed",
+    // One row per send made by hand.
+    "engine.tick",
     "scheduler.broadcast", "scheduler.confirmed", "engine.spent_inputs_pruned",
     "wallet.imported", "wallet.imported_trezor", "wallet.replaced", "wallet.discover",
     "wallet.synced", "wallet.utxos_pruned", "wallet.same_fingerprint", "wallet.multisig_verified",
@@ -119,6 +124,18 @@ const LEFT_OUT: &[&str] = &[
 pub(crate) fn keeps(kind: &str) -> bool {
     KEEP.contains(&kind)
 }
+
+/// The kinds whose text can say how many transactions there are: what the page and the app
+/// answered about them, and what happened to them. The lines about connections and the
+/// heartbeat are not here; their numbers are what diagnosing needs.
+fn counts_sends(kind: &str) -> bool {
+    ["ui.", "api.", "tx.", "plan.", "engine."].iter().any(|p| kind.starts_with(p))
+        || ["scheduler.catch_up", "scheduler.backlog", "scheduler.broadcast_paced",
+            "scheduler.broadcast_failures", "scheduler.expired_signed"].contains(&kind)
+}
+
+/// Fields of those kinds that hold such a count.
+const SEND_COUNT_KEYS: &[&str] = &["due", "deferred", "strikes", "coins"];
 
 /// Fields whose value is kept as written: counts, durations, statuses and the app's own
 /// source locations — nothing a user's wallet or timing can be read from.
@@ -209,9 +226,39 @@ impl Scrubber {
         Some(name)
     }
 
-    /// One event detail (or any free text), scrubbed.
+    /// The detail of an event of this kind, scrubbed, with what counts the migration's
+    /// transactions left out.
+    pub(crate) fn event(&mut self, kind: &str, detail: &str) -> String {
+        if kind == "app.digest" {
+            return self.digest(detail);
+        }
+        if counts_sends(kind) {
+            let counts = |field: &str| field.is_empty() || field == "error" || SEND_COUNT_KEYS.contains(&field);
+            return self.text(&without_counts(&without_number_lists(detail), counts));
+        }
+        if kind.starts_with("log.") {
+            // The app's own warnings count in fields (`skipped=12`) and name rows in them;
+            // the text's own numbers stay ("seen 3 times").
+            return self.text(&without_counts(&without_number_lists(detail), |field| !field.is_empty()));
+        }
+        self.text(detail)
+    }
+
+    /// An hourly digest: the servers that failed ([`digest_failures_only`]). Only a server
+    /// balances are read from keeps its successes; on any other they can be the hour's sends.
+    fn digest(&mut self, detail: &str) -> String {
+        digest_failures_only(detail).split(" | ").enumerate().map(|(i, segment)| {
+            let segment = self.text(segment);
+            if i == 0 || segment.starts_with("node ") || segment.starts_with("node-") {
+                return segment;
+            }
+            segment.split(' ').filter(|t| !t.starts_with("ok=")).collect::<Vec<_>>().join(" ")
+        }).collect::<Vec<_>>().join(" | ")
+    }
+
+    /// Any free text, scrubbed.
     pub(crate) fn text(&mut self, text: &str) -> String {
-        let mut text = text.to_string();
+        let mut text = without_number_lists(text);
         for name in &self.names_quoted {
             for (from, to) in [
                 (format!("'{name}'"), "'<vault>'"),
@@ -496,6 +543,49 @@ fn is_decimal(w: &str) -> bool {
     }
 }
 
+/// `[3, 4, 5]` → `[<n>]`: a list of row numbers says which transactions, and how many.
+fn without_number_lists(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..=open]);
+        rest = &rest[open + 1..];
+        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',' || c == ' ');
+        let list = rest[..rest.len() - after.len()].contains(|c: char| c.is_ascii_digit());
+        // A list cut by a length limit has no end: how long it was must not show either.
+        let cut = after.strip_prefix('…').or(after.is_empty().then_some(after));
+        if list && (after.starts_with(']') || cut.is_some()) {
+            out.push_str("<n>]");
+            rest = cut.unwrap_or_else(|| &after[1..]);
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Every whole number standing as a word (`53 signed`, `tx #12`, `3/53`) or as the value of a
+/// field → `<n>`, where `counts` says so of the field's name (empty for a word of the text).
+/// An error's own number stays (`os error 11`).
+fn without_counts(text: &str, counts: impl Fn(&str) -> bool) -> String {
+    let mut after_error = false;
+    text.split(' ').map(|word| {
+        let keep = std::mem::replace(&mut after_error, word.trim_start_matches('(').eq_ignore_ascii_case("error"));
+        // `error=53 transactions …`: the field's text starts with the number.
+        let (field, value) = word.split_once('=').map_or(("", word), |(k, v)| (k, v));
+        if !counts(field) {
+            return word.to_string();
+        }
+        let start = value.len() - value.trim_start_matches(['(', '#', '\'', '"']).len();
+        let end = value.trim_end_matches([')', ',', ';', ':', '.', '!', '?', '%', '\'', '"']).len();
+        let number = start < end && value[start..end].split('/').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if keep || !number {
+            return word.to_string();
+        }
+        let equals = if field.is_empty() { "" } else { "=" };
+        format!("{field}{equals}{}<n>{}", &value[..start], &value[end..])
+    }).collect::<Vec<_>>().join(" ")
+}
+
 /// An hourly digest without the servers that answered every time: each send and each
 /// mempool look is one more Tor connection to a pool server, so the full list would show in
 /// which hours the migration was active. A server that failed stays — that is the
@@ -637,6 +727,27 @@ mod tests {
         // How many servers an hour saw is how busy the migration was that hour.
         assert_eq!(Scrubber::new(&[], vec![]).text("beats=60 contacts=38"), "beats=60 contacts=<removed>");
         assert_eq!(digest_failures_only("beats=60"), "beats=60");
+    }
+
+    /// D192: how many transactions there are leaves; what went wrong stays.
+    #[test]
+    fn a_line_about_the_migration_loses_its_counts() {
+        let mut s = Scrubber::new(&["10.0.3.1:1".to_string()], vec![]);
+        for (kind, detail, shared) in [
+            ("ui.error_shown", "Trezor batch: 19 signed & held, 1 failed", "Trezor batch: <n> signed & held, <n> failed"),
+            ("ui.error_shown", "stopped after tx #12 (3/53).", "stopped after tx #<n> (<n>)."),
+            ("ui.error_shown", "This app is 2.5.1, it needs 2.6.0", "This app is 2.5.1, it needs 2.6.0"),
+            ("api.failed", "POST /api/x status=502 ms=15 error=53 sends (os error 11)", "POST /api/x status=502 ms=15 error=<n> sends (os error 11)"),
+            ("scheduler.broadcast_paced", "due=7 — nothing sent", "due=<n> — nothing sent"),
+            ("scheduler.broadcast_failures", "marked_failed=[3, 4] strikes=2", "marked_failed=[<n>] strikes=<n>"),
+            ("log.warn", "[server::scheduler] past their window ids=[3, 4] · seen 3 times", "[server::scheduler] past their window ids=[<n>] · seen 3 times"),
+            ("log.warn", "[server::scheduler] past their window ids=[1, 2, 3…", "[server::scheduler] past their window ids=[<n>]"),
+            ("log.warn", "[server::scheduler] held skipped=12 note=os error 11", "[server::scheduler] held skipped=<n> note=os error 11"),
+            ("scheduler.backend_restored", "answers again after 2 failed beat(s)", "answers again after 2 failed beat(s)"),
+            ("app.digest", "beats=60 | 10.0.3.1:1 direct ok=5 failed=2 | a.onion:1 tor ok=7 failed=1", "beats=60 | node direct ok=5 failed=2 | onion-01 tor failed=1"),
+        ] {
+            assert_eq!(s.event(kind, detail), shared, "{kind}");
+        }
     }
 
     #[test]

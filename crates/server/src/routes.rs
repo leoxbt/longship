@@ -4392,6 +4392,11 @@ impl ReadOutages {
     }
 }
 
+/// An event's text as an attention item shows it.
+fn attention_detail(detail: &str) -> String {
+    collapse_long_hex(&detail.chars().take(240).collect::<String>())
+}
+
 /// The two things a reader wants before any detail (D93): **what needs a look** — every
 /// event of a kind in [`ATTENTION`], every send that failed one of its checks, every
 /// session that ended without a lock, every hour with too few beats or a
@@ -4416,10 +4421,9 @@ pub(crate) fn attention_report(
 
     let mut items: Vec<serde_json::Value> = Vec::new();
     let mut item = |level: &str, event_id: i64, at: i64, at_utc: &str, kind: &str, why: String, detail: &str| {
-        let short: String = detail.chars().take(240).collect();
         items.push(serde_json::json!({
             "level": level, "event_id": event_id, "at": at, "at_utc": at_utc, "kind": kind,
-            "why": why, "detail": collapse_long_hex(&short),
+            "why": why, "detail": attention_detail(detail),
         }));
     };
     // Servers balances are (or were) read from: a direct connection to one of them is
@@ -4427,6 +4431,8 @@ pub(crate) fn attention_report(
     let mut read_servers: std::collections::BTreeSet<String> = ctx.read_server.iter().cloned().collect();
     let mut contacts: std::collections::BTreeMap<(String, String), (u64, u64)> = std::collections::BTreeMap::new();
     let mut session_open = false;
+    // D194: whether the version that opened the session writes `app.stopped`.
+    let mut records_stops = false;
     let mut mean_gap: Option<u64> = None;
     let mut outages = ReadOutages::default();
     for (id, kind, detail, at, at_utc) in &rows {
@@ -4445,10 +4451,14 @@ pub(crate) fn attention_report(
                 outages.cut();
                 let f = event_fields(detail);
                 if session_open {
-                    item("note", *id, *at, at_utc, kind,
-                        "the session before this one ended without a lock (the app or the machine stopped)".into(), detail);
+                    item("note", *id, *at, at_utc, kind, if records_stops {
+                        "the session before this one was cut off: the app crashed or was killed, or the machine lost power"
+                    } else {
+                        "the session before this one ended without a lock (the app or the machine stopped; that version did not record why)"
+                    }.into(), detail);
                 }
                 session_open = true;
+                records_stops = f.get("stops").is_some_and(|v| *v == "logged");
                 if let Some(server) = f.get("read_via") {
                     read_servers.insert(server.to_string());
                 }
@@ -4458,7 +4468,7 @@ pub(crate) fn attention_report(
                         format!("{n} refused attempt(s) to open a vault came before this one"), detail);
                 }
             }
-            "vault.locked" => {
+            "vault.locked" | "app.stopped" => {
                 session_open = false;
                 outages.cut();
             }
@@ -4625,7 +4635,7 @@ const EXPORT_READING_GUIDE: [&str; 12] = [
     "Two different .onion servers are always reached over two different rendezvous circuits. Tor keeps the entry side (your guard) the same on purpose.",
     "newnym: 'ok' = Tor accepted a new-identity signal before the send; 'rate_limited' = Tor refuses a second one within about 10 s; 'off' = no control port is configured (always the case on StartOS).",
     "since_prev_send / window / sent_at: seconds since the previous send by any path, the window the transaction was scheduled in, and the clock reading when its bytes were released. All times are this machine's clock, in UTC.",
-    "A vault.opened with no vault.locked before it means the previous session ended without a lock (the app or the machine stopped).",
+    "A session ends with vault.locked or app.stopped (the app was asked to stop: by the system, StartOS, Docker or Ctrl-C). A vault.opened with neither before it means the previous session was cut off: the app crashed or was killed, or the machine lost power. Versions before 0.2.1 did not write app.stopped; a vault.opened of a version that does says stops=logged.",
     "Raw signed transactions are not in this file: any run of more than 64 hex characters was replaced by its length. They remain in the encrypted vault.",
 ];
 
@@ -4787,7 +4797,7 @@ const DIAGNOSTIC_READING_GUIDE: &[&str] = &[
     "Left out: every transaction (ids, amounts, fees, addresses, how many and when), the plan, the wallets and their keys, the vault's name, the price, and every successful send and confirmation. Kept: the app's errors and warnings, what it refused or failed to answer, errors the page showed, the heartbeat, connections to the node, Tor and the broadcast servers, and every failed or held send — without saying which transaction it was.",
     "t: time since this vault's first event (+days hours:minutes). There is no date and no time of day in this file, so it cannot be lined up with the network's records of when transactions appeared — or with the box's own logs. For that, use the full log, and keep it to yourself.",
     "Servers are named by kind and number — 'node' is where balances are read from, 'onion-03' a Tor server, 'lan-01' an address on your network, 'host-02' any other — the same name for the same server throughout this file. <removed> marks a field whose value was taken out; <n> a number, <hex> an id, <address> an address, <time> a date or clock time.",
-    "attention: what needs a look, newest first ('problem' = something went wrong; 'note' = something unusual the app handled). checks: the send checks, as counts of what failed. network_contacts: every server contacted, with how and how often.",
+    "attention: what needs a look, newest first ('problem' = something went wrong; 'note' = something unusual the app handled). checks: the send checks, each for none, some or all of the sends, never how many. tor_required is whether this network asks for Tor (mainnet); a send by the node's own private broadcast, which the user declared and this app cannot see, is not counted as one without Tor. network_contacts: every server contacted, with how and how often; for a broadcast server only the failures, because its successes would count the sends.",
 ];
 
 /// GET /events/export/diagnostic — the activity log with the migration left out (D113):
@@ -4822,11 +4832,12 @@ pub async fn export_diagnostics(
     secrets.dedup();
 
     let conn = store.conn();
-    let mut stmt = conn.prepare("SELECT kind, detail, created_at FROM events ORDER BY id")?;
-    let rows: Vec<(String, String, i64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get(2)?)))?
+    let mut stmt = conn.prepare("SELECT kind, detail, created_at, id FROM events ORDER BY id")?;
+    let rows: Vec<(String, String, i64, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
     let origin = rows.iter().map(|r| r.2).min().unwrap_or(now as i64);
+    let detail_of: std::collections::HashMap<i64, &str> = rows.iter().map(|r| (r.3, r.1.as_str())).collect();
     // Every server balances were read from is `node`, whichever came first in the text.
     let mut read_servers: Vec<String> = ctx.read_server.iter().cloned().collect();
     read_servers.extend(rows.iter().filter(|r| r.0 == "vault.opened")
@@ -4835,36 +4846,42 @@ pub async fn export_diagnostics(
     let mut scrub = crate::diagnostics::Scrubber::new(&read_servers, secrets);
 
     let events: Vec<serde_json::Value> = rows.iter()
-        .filter(|(kind, _, _)| crate::diagnostics::keeps(kind))
-        .map(|(kind, detail, at)| serde_json::json!({
+        .filter(|(kind, ..)| crate::diagnostics::keeps(kind))
+        .map(|(kind, detail, at, _)| serde_json::json!({
             "t": crate::diagnostics::offset(*at, origin),
             "kind": kind,
-            "detail": scrub.text(&if kind == "app.digest" { crate::diagnostics::digest_failures_only(detail) } else { detail.clone() }),
+            "detail": scrub.event(kind, detail),
         }))
         .collect();
 
     let (sends, checks) = send_report(&store, ctx.tor_required)?;
     let (attention, contacts) = attention_report(&store, &sends, &ctx)?;
     // Only the kinds this file keeps — plus the send checks (`tx.broadcast`), which say a
-    // send broke a rule without saying which transaction it was.
+    // send broke a rule without saying which transaction it was. Each broken rule is one item
+    // with no time: one for every send would count them (D192).
+    let mut said = std::collections::BTreeSet::new();
     let items: Vec<serde_json::Value> = attention["items"].as_array().into_iter().flatten()
         .filter(|i| i["kind"].as_str().is_some_and(|k| k == "tx.broadcast" || crate::diagnostics::keeps(k)))
-        .map(|i| {
+        .filter_map(|i| {
+            let kind = i["kind"].as_str().unwrap_or("");
             let why = i["why"].as_str().unwrap_or("");
-            let why = match why.strip_prefix("transaction #") {
-                Some(rest) => format!("a send {}", rest.split_once(' ').map(|(_, r)| r).unwrap_or("")),
-                None => why.to_string(),
-            };
+            if let Some(rest) = why.strip_prefix("transaction #") {
+                let why = format!("at least one send {}", rest.split_once(' ').map(|(_, r)| r).unwrap_or(""));
+                return said.insert(why.clone()).then(|| serde_json::json!({
+                    "level": i["level"], "kind": kind, "t": null, "why": why, "detail": "",
+                }));
+            }
             let at = i["at"].as_i64().filter(|a| *a > 0);
-            serde_json::json!({
-                "level": i["level"], "kind": i["kind"],
+            // Scrubbed whole and cut after: where a cut falls would tell how long a list was.
+            let short = i["detail"].as_str().unwrap_or("");
+            let whole = i["event_id"].as_i64().and_then(|id| detail_of.get(&id).copied())
+                .filter(|whole| attention_detail(whole) == short).unwrap_or(short);
+            Some(serde_json::json!({
+                "level": i["level"], "kind": kind,
                 "t": at.map(|a| crate::diagnostics::offset(a, origin)),
-                "why": scrub.text(&why),
-                "detail": scrub.text(&match (i["kind"].as_str(), i["detail"].as_str().unwrap_or("")) {
-                    (Some("app.digest"), d) => crate::diagnostics::digest_failures_only(d),
-                    (_, d) => d.to_string(),
-                }),
-            })
+                "why": scrub.text(why),
+                "detail": attention_detail(&scrub.event(kind, whole)),
+            }))
         })
         .collect();
     let problems = items.iter().filter(|i| i["level"] == "problem").count();
@@ -4874,14 +4891,21 @@ pub async fn export_diagnostics(
         serde_json::json!({
             "server": scrub.server(server).unwrap_or_else(|| scrub.text(server)),
             "role": c["role"], "transport": c["transport"], "over_tor": c["over_tor"],
-            "connections_ok": c["connections_ok"], "connections_failed": c["connections_failed"],
+            // One send is one connection to a broadcast server (D192).
+            "connections_ok": if c["role"] == "broadcast pool" { serde_json::Value::Null } else { c["connections_ok"].clone() },
+            "connections_failed": c["connections_failed"],
         })
     }).collect();
     let n = |key: &str| checks[key].as_u64().unwrap_or(0);
+    // How many of the sends, without the number (D192).
+    let share = |part: u64, of: u64| if part == 0 { "none" } else if part < of { "some" } else { "all" };
+    let (sent, recorded, private) = (n("sends"), n("sends_with_route_recorded"), n("sends_by_private_broadcast"));
+    // D119: the node's private broadcast has a Tor or I2P hop of its own, which is not judged.
+    let tor_judged = recorded.saturating_sub(private);
     let build: Option<String> = crate::state::build_stamp().map(|b| b.chars().take(7).collect());
     let doc = serde_json::json!({
         "format": "longship-diagnostic-log",
-        "format_version": 1,
+        "format_version": 2,
         "warning": "NOT ENCRYPTED, but made to be shared: no transaction ids, addresses, amounts, keys, server names, dates or times of day. It still shows the app version, the network, how the app connects, and the text of its errors.",
         "app": { "version": env!("CARGO_PKG_VERSION"), "build": build },
         "network": network,
@@ -4906,11 +4930,13 @@ pub async fn export_diagnostics(
         },
         "checks": {
             "tor_required": checks["tor_required"],
-            "same_server_twice_in_a_row": n("same_server_twice_in_a_row"),
-            "sends_without_route_recorded": n("sends").saturating_sub(n("sends_with_route_recorded")),
-            "sends_not_over_tor": n("sends_with_route_recorded").saturating_sub(n("sends_over_tor")),
-            "sends_without_own_circuit_request": n("sends_with_route_recorded").saturating_sub(n("sends_on_own_circuit_request")),
-            "first_sends_outside_window": n("first_sends_outside_window"),
+            "same_server_twice_in_a_row": share(n("same_server_twice_in_a_row"), recorded),
+            "sends_without_route_recorded": share(sent.saturating_sub(recorded), sent),
+            "sends_by_private_broadcast": share(private, recorded),
+            "sends_not_over_tor": share(tor_judged.saturating_sub(n("sends_over_tor")), tor_judged),
+            "sends_without_own_circuit_request": share(tor_judged.saturating_sub(n("sends_on_own_circuit_request")), tor_judged),
+            "first_sends_outside_window": share(n("first_sends_outside_window"),
+                n("first_sends_inside_window") + n("first_sends_outside_window")),
             "needs_attention": checks["needs_attention"],
         },
         "network_contacts": network_contacts,
@@ -11346,6 +11372,24 @@ mod tests {
         assert_eq!(all.len(), 1, "{all:?}");
         assert_eq!(all[0]["why"], "the server balances are read from stopped answering 3 times, the longest for 18m 0s");
         assert_eq!((all[0]["level"].as_str(), all[0]["at"].as_i64()), (Some("note"), Some(9_000)), "dated by the newest");
+    }
+
+    /// D194: a session that stopped on request is nothing to look at. One with no stop on
+    /// record was cut off, when its version records stops; an older one cannot tell.
+    #[test]
+    fn a_session_that_was_cut_off_is_told_from_one_that_was_stopped() {
+        let whys = |events: &[(&str, &str)]| -> Vec<String> {
+            let (_d, s) = report_store(events);
+            let (attention, _) = attention_report(&s, &[], &ReportContext::default()).unwrap();
+            attention["items"].as_array().unwrap().iter().map(|i| i["why"].as_str().unwrap().to_string()).collect()
+        };
+        let (new, old) = (("vault.opened", "app=0.2.1 stops=logged"), ("vault.opened", "app=0.2.0"));
+        assert_eq!(whys(&[new, ("app.stopped", "the app was asked to stop"), new]), Vec::<String>::new());
+        assert_eq!(whys(&[new, ("vault.locked", ""), new]), Vec::<String>::new());
+        assert_eq!(whys(&[new, new]),
+            ["the session before this one was cut off: the app crashed or was killed, or the machine lost power"]);
+        assert_eq!(whys(&[old, new]),
+            ["the session before this one ended without a lock (the app or the machine stopped; that version did not record why)"]);
     }
 
     /// D93: the attention list is what a reader looks at first — events of the kinds worth

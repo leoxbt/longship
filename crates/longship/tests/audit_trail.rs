@@ -122,3 +122,59 @@ async fn a_warning_raised_every_beat_reaches_the_vault_once_and_the_export_expla
     assert!(whys.contains(&"a beat could not reach the network"), "{whys:?}");
     assert_eq!(export["attention"]["problems"], 0, "a server that is down is a note, not a fault of the app: {}", export["attention"]);
 }
+
+/// D194: what StartOS, Docker and Ctrl-C send is an orderly stop, and the vault's log says so:
+/// the process ends by itself, and the last line of the session is the stop. A kill leaves none.
+#[cfg(unix)]
+#[test]
+fn a_stop_that_was_asked_for_is_the_last_line_of_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("stop.db");
+    drop(store::Store::open(&db, PASS).unwrap());
+    let run_until = |signal: &str| -> Option<i32> {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_longship"))
+            .env("LONGSHIP_PASSPHRASE", PASS)
+            .args(["--db", db.to_str().unwrap(), "--vault-dir", dir.path().join("vaults").to_str().unwrap(),
+                   "--network", "regtest", "--electrum", "tcp://127.0.0.1:1", "--port", &port.to_string(), "--tick-secs", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn longship");
+        wait_for_boot(&mut child);
+        let mut server = Spawned(child);
+        assert!(Command::new("kill").args([signal, &server.0.id().to_string()]).status().unwrap().success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = server.0.try_wait().unwrap() { return status.code() }
+            assert!(std::time::Instant::now() < deadline, "still running 20 s after {signal}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let last_kind = || -> String {
+        let s = store::Store::open(&db, PASS).unwrap();
+        s.conn().query_row("SELECT kind FROM events ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap()
+    };
+    for signal in ["-TERM", "-INT"] {
+        assert_eq!(run_until(signal), Some(0), "{signal}");
+        assert_eq!(last_kind(), "app.stopped", "{signal}");
+    }
+    assert_eq!(run_until("-KILL"), None);
+    assert_ne!(last_kind(), "app.stopped");
+
+    // A start that finds its port taken ends before it opens a session: the next reader of the
+    // log would take that session for one that was cut off.
+    let sessions = || -> i64 {
+        let s = store::Store::open(&db, PASS).unwrap();
+        s.conn().query_row("SELECT count(*) FROM events WHERE kind = 'vault.opened'", [], |r| r.get(0)).unwrap()
+    };
+    let (before, taken) = (sessions(), std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let refused = Command::new(env!("CARGO_BIN_EXE_longship"))
+        .env("LONGSHIP_PASSPHRASE", PASS)
+        .args(["--db", db.to_str().unwrap(), "--vault-dir", dir.path().join("vaults").to_str().unwrap(),
+               "--network", "regtest", "--electrum", "tcp://127.0.0.1:1",
+               "--port", &taken.local_addr().unwrap().port().to_string(), "--tick-secs", "0"])
+        .output().unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(sessions(), before);
+}

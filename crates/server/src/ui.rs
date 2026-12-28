@@ -5153,7 +5153,7 @@ async function ensureToken(){
   if (!tok) return promptToken();
   try{
     const r = await fetch("/api/vault/status", { headers: { "X-Longship-Token": tok } });
-    if (r.status === 401) { sessionStorage.removeItem("longship_token"); tok=""; promptToken(); }
+    if (r.status === 401) { tok=""; refuseToken(); }
   }catch(e){ /* offline — leave as-is */ }
 }
 // One token dialog at a time. After a server restart, an already-open tab holds a DEAD
@@ -5161,6 +5161,24 @@ async function ensureToken(){
 // prompt the tab sits silently dead — clicks "do nothing", which reads exactly like a
 // broken app. The guard keeps the burst of 401s from opening many dialogs.
 let tokenPromptOpen = false;
+// The server refused this page's token (D193). A token does not become valid again, and a new
+// one comes with a reload, so from here the page asks the server for nothing: its timers stop,
+// and `api` answers for the server and brings the question back when something is pressed.
+let tokenRefused = false;
+function refuseToken(){
+  tokenRefused = true;
+  sessionStorage.removeItem("longship_token");
+  stopLiveUpdates();
+  clearTimeout(priceTimer); priceTimer=null;
+  clearInterval(discoveryPoll); discoveryPoll=null;
+  promptToken();
+}
+// Before every request: with a refused token none is sent, the question comes back instead.
+function needToken(){
+  if(!tokenRefused) return;
+  promptToken();
+  throw Object.assign(new Error("This page needs the current access token."), {status:401});
+}
 async function promptToken(){
   if (tokenPromptOpen) return null;
   tokenPromptOpen = true;
@@ -5295,6 +5313,7 @@ function vaultRefused(status){
 async function api(path, opts={}) {
   const asked=viewGeneration, vaultClosed=()=>asked!==viewGeneration && !path.startsWith("/vault/");
   let r, body;
+  needToken();
   try{
     r = await fetch("/api"+path, { ...opts, headers: { ...H(), ...(opts.headers||{}) } });
     body = await r.json().catch(()=>({}));
@@ -5304,8 +5323,8 @@ async function api(path, opts={}) {
     // Stale token (server restarted): prompt immediately instead of failing quietly —
     // a tab of dead 401s looks identical to a broken app. A wrong vault PASSWORD is also a
     // 401 (deliberately indistinguishable from a corrupt file) and must not cost the tab
-    // its token (review 2026-10-04 #7).
-    if (r.status===401 && path!=="/vault/open"){ sessionStorage.removeItem("longship_token"); promptToken(); }
+    // its token (review 2026-10-04 #7): there the token is checked by itself.
+    if (r.status===401){ if(path==="/vault/open") ensureToken(); else refuseToken(); }
     if (vaultRefused(r.status)) return NO_ANSWER;
     throw Object.assign(new Error(body.error || (r.status+" "+r.statusText)), {status:r.status});
   }
@@ -5318,11 +5337,12 @@ async function downloadBackup(btn, statusId){
   say("");
   try{
     const file=await busy(btn, (async()=>{
+      needToken();
       const r=await forVault(fetch("/api/vault/backup", { headers: H() })); // not through `api`: bound to its vault here
       if(!r.ok){
         if(vaultRefused(r.status)) await NO_ANSWER;
         const body=await r.json().catch(()=>({}));
-        if(r.status===401){ sessionStorage.removeItem("longship_token"); promptToken(); }
+        if(r.status===401) refuseToken();
         throw new Error(body.error || (r.status+" "+r.statusText));
       }
       return { bytes:await forVault(r.arrayBuffer()),
@@ -5337,11 +5357,12 @@ async function downloadBackup(btn, statusId){
 async function exportLabels(){
   const btn=document.getElementById("wz-labels"); if(btn) btn.disabled=true;
   try{
+    needToken();
     const r = await forVault(fetch("/api/plan/labels", { headers: H() })); // not through `api`: bound to its vault here
     if(!r.ok){
       if(vaultRefused(r.status)) await NO_ANSWER;
       const body = await r.json().catch(()=>({}));
-      if(r.status===401){ sessionStorage.removeItem("longship_token"); promptToken(); }
+      if(r.status===401) refuseToken();
       throw new Error(body.error || (r.status+" "+r.statusText));
     }
     const text = await forVault(r.text());
@@ -5458,7 +5479,7 @@ function reportUi(kind,text){
     text=String(text||"").slice(0,600); if(!text || !(sessionStorage.getItem("longship_token")||tok)) return;
     // The log is the open vault's. At the vault list no vault session is held: there is no
     // log to write to, and the request would name no session and be refused (D156, D158).
-    if(vaultSession===null) return;
+    if(vaultSession===null || tokenRefused) return;
     const now=Date.now(), key=kind+"|"+text;
     if(now-uiReportWindow>600000){ uiReportWindow=now; uiReportCount=0; uiReported.clear(); }
     if(now-(uiReported.get(key)||0)<30000 || uiReportCount>=40) return;
@@ -6698,7 +6719,7 @@ function renderChip(){
   syncSidebarNav();
 }
 async function pollStatus(){
-  if(document.hidden) return;
+  if(document.hidden || tokenRefused) return;
   try{
     const s=await api("/engine/status");
     live.status=s; live.at=nowS();
@@ -6735,7 +6756,7 @@ function stopLiveUpdates(){ if(liveTimer){ clearInterval(liveTimer); liveTimer=n
 // only saves the user from reading a vault that is no longer open. A vault whose plan is
 // finished has no status poll that would find out.
 async function checkVaultSession(){
-  if(vaultSession===null || document.body.classList.contains("vault-gated")) return;
+  if(tokenRefused || vaultSession===null || document.body.classList.contains("vault-gated")) return;
   let s; try{ s=await api("/vault/status"); }catch(e){ return; } // offline: the next request says
   if(vaultSession===null || document.body.classList.contains("vault-gated")) return;
   if(!s.unlocked || s.generation!==vaultSession) showWelcome(true);
@@ -11600,11 +11621,12 @@ async function exportActivity(diagnostic=false){
   const btn=document.getElementById(diagnostic?"activity-export-diagnostic":"activity-export"), status=document.getElementById("activity-export-status");
   btn.disabled=true;
   try{
+    needToken();
     const r=await forVault(fetch(diagnostic?"/api/events/export/diagnostic":"/api/events/export", { headers: H() })); // not through `api`: bound to its vault here
     if(!r.ok){
       if(vaultRefused(r.status)) await NO_ANSWER;
       const body=await r.json().catch(()=>({}));
-      if(r.status===401){ sessionStorage.removeItem("longship_token"); promptToken(); }
+      if(r.status===401) refuseToken();
       throw new Error(body.error || (r.status+" "+r.statusText));
     }
     const text=await forVault(r.text());
@@ -12205,7 +12227,7 @@ async function refreshPrice(){
   let next=null, raw=null;
   if(priceSetting && priceSetting.mode!=="off"){
     try{ raw=await api("/price"); if(raw && isNum(raw.usd)) next=raw; }catch(e){ raw={error:e.message}; }
-    if(priceSetting.mode==="fetch") priceTimer=setTimeout(refreshPrice, 600000);
+    if(priceSetting.mode==="fetch" && !tokenRefused) priceTimer=setTimeout(refreshPrice, 600000);
   }
   // Only a different price changes the dollar text on the page (priceApply): its time and
   // source are in the status line.

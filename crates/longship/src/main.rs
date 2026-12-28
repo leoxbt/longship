@@ -551,6 +551,8 @@ async fn main() {
         eprintln!("server error: {e}");
         std::process::exit(1);
     }
+    // Not by returning: that waits for a beat that is asking a slow node.
+    std::process::exit(0);
 }
 
 /// Write the per-run token to `path` with owner-only permissions. On unix the file is
